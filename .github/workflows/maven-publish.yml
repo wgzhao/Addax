@@ -24,28 +24,54 @@ jobs:
       - name: version
         id: version
         run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-      # Step 3: generate change log
-      - name: changelog
-        id: changelog
+      # Step 3: build the release body
+      # The repository convention is to commit release-notes/<version>.md before
+      # tagging; when that file exists its English section is the release body.
+      # Otherwise fall back to a generic blurb plus the git log since the last tag.
+      - name: release body
+        id: release_body
         run: |
-          response=$(curl --silent -H "Accept: application/vnd.github.v3+json" https://api.github.com/repos/wgzhao/Addax/releases/latest)
-          last_tag=$(echo "$response" | grep \"tag_name\" | sed -E 's/.*"tag_name": "([^"]+)".*/\1/')
+          version="${GITHUB_REF_NAME#v}"
+          notes_file="release-notes/${version}.md"
+          body_file="${RUNNER_TEMP}/release-body.md"
 
-          if [ -z "$last_tag" ]; then
-            last_tag=$(git tag --sort=-version:refname | grep -Fvx "$GITHUB_REF_NAME" | head -n 1)
-          fi
-
-          if [ -n "$last_tag" ]; then
-            echo "Generating changelog from $last_tag to $GITHUB_REF_NAME"
-            CHANGELOG=$(git log --oneline "${last_tag}..HEAD" | sed 's/^/- /')
+          if [ -f "$notes_file" ]; then
+            echo "Using the curated release notes in $notes_file"
+            # the files hold the English notes first, then a Chinese section after a horizontal rule
+            awk '/^---[[:space:]]*$/{exit} {print}' "$notes_file" > "$body_file"
           else
-            echo "Generating changelog from the beginning to $GITHUB_REF_NAME"
-            CHANGELOG=$(git log --oneline HEAD | sed 's/^/- /')
+            echo "No $notes_file, falling back to the changelog since the last tag"
+            response=$(curl --silent -H "Accept: application/vnd.github.v3+json" https://api.github.com/repos/wgzhao/Addax/releases/latest)
+            last_tag=$(echo "$response" | grep \"tag_name\" | sed -E 's/.*"tag_name": "([^"]+)".*/\1/')
+
+            if [ -z "$last_tag" ]; then
+              last_tag=$(git tag --sort=-version:refname | grep -Fvx "$GITHUB_REF_NAME" | head -n 1)
+            fi
+
+            if [ -n "$last_tag" ]; then
+              echo "Generating changelog from $last_tag to $GITHUB_REF_NAME"
+              CHANGELOG=$(git log --oneline "${last_tag}..HEAD" | sed 's/^/- /')
+            else
+              echo "Generating changelog from the beginning to $GITHUB_REF_NAME"
+              CHANGELOG=$(git log --oneline HEAD | sed 's/^/- /')
+            fi
+
+            {
+              echo "# Addax ${version} has released! 🎉"
+              echo
+              echo "We are pleased to announce version ${version}, which focuses on improving stability and performance by addressing several bugs and implementing minor code refinements."
+              echo "This release continues Addax's role as the actively maintained successor to Alibaba's DataX (frozen since 2023)."
+              echo "Below are the key updates in this release:"
+              echo
+              echo "## 📜 Changes"
+              echo
+              echo "$CHANGELOG"
+            } > "$body_file"
           fi
 
           {
-            echo "changelog<<EOF"
-            echo "$CHANGELOG"
+            echo "body<<EOF"
+            cat "$body_file"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
       # - name: 1. Import GPG key
@@ -96,16 +122,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         if: github.ref_type == 'tag'
         with:
-          body: |
-            # Addax  ${{ steps.version.outputs.version }} has released! 🎉
-
-            We are pleased to announce version ${{ steps.version.outputs.version }}, which focuses on improving stability and performance by addressing several bugs and implementing minor code refinements.
-            This release continues Addax's role as the actively maintained successor to Alibaba's DataX (frozen since 2023).
-            Below are the key updates in this release:
-
-            ## 📜 Changes
-
-            ${{ steps.changelog.outputs.changelog }}
+          body: ${{ steps.release_body.outputs.body }}
           files: |
             target/addax-${{ steps.version.outputs.version }}.tar.gz
             target/addax-${{ steps.version.outputs.version }}.tar.gz.sha256sum.asc
