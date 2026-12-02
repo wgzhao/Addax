@@ -18,7 +18,7 @@ This is the most complete statement of what Addax is. Everything else is a subse
 
 Prefer **successor** over **fork**. Both are true, but "fork" frames Addax as a derivative and
 leaves the reader wondering why they should not use the original; "successor" frames it as the
-heir, which is the actual situation given DataX has been frozen since 2023.
+heir, which is still the practical situation given DataX has not published a release since 2023.
 
 | Surface | Where it lives |
 | --- | --- |

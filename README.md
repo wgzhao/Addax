@@ -6,7 +6,7 @@
     <b>Any source. Any target. Fast.</b>
 </p>
 <p align="center">
-Addax is an actively maintained successor to Alibaba's <a href="https://github.com/alibaba/datax">DataX</a>, which has been frozen since 2023 — a fast, versatile, open-source ETL (Extract, Transform, Load) tool supporting over 30 RDBMS and NoSQL data sources.
+Addax is an actively maintained successor to Alibaba's <a href="https://github.com/alibaba/datax">DataX</a> — a fast, versatile, open-source ETL (Extract, Transform, Load) tool supporting over 30 RDBMS and NoSQL data sources.
 It provides a growing ecosystem of plugins and offers easy-to-follow configuration for data integrations.
 </p>
 <p align="center">
