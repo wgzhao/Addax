@@ -25,8 +25,8 @@ heir, which is still the practical situation given DataX has not published a rel
 | GitHub About | repo settings — the only surface not version-controlled |
 | `pom.xml` | `<description>` |
 | `Dockerfile` | `LABEL description` |
-| `README.md` | opening paragraph under the badges |
-| `README_zh.md` | paragraph below the badges |
+| `README.md` | Chinese paragraph below the badges |
+| `README_en.md` | English opening paragraph under the badges |
 
 ## Layer 2 — Tagline
 
@@ -71,7 +71,7 @@ update is what caused the drift this file exists to prevent.
 - [ ] `logo-slogan.svg`, then re-render the social preview PNG and **re-upload it** in
       Settings → Social preview. Editing the SVG does not update the live preview.
 - [ ] `README.md`
-- [ ] `README_zh.md`
+- [ ] `README_en.md`
 - [ ] `pom.xml`
 - [ ] `Dockerfile`
 - [ ] `CONTRIBUTING.md`
