@@ -469,17 +469,7 @@ public final class DBUtil
         result.add(null);
 
         try (var statement = conn.createStatement()) {
-            // Build query SQL based on database type
-            String queryColumnSql;
-            if (isTdengineConnection(conn)) {
-                // TDengine does not support the "1=2" clause
-                queryColumnSql = "SELECT " + column + " FROM " + tableName + " LIMIT 0";
-            }
-            else {
-                queryColumnSql = "SELECT " + column + " FROM " + tableName + " WHERE 1 = 2";
-            }
-
-            ResultSetMetaData metaData = statement.executeQuery(queryColumnSql).getMetaData();
+            ResultSetMetaData metaData = statement.executeQuery(buildColumnProbeSql(conn, tableName, column)).getMetaData();
             for (int i = 1; i <= metaData.getColumnCount(); i++) {
                 Map<String, Object> map = new HashMap<>();
                 map.put("name", metaData.getColumnName(i));
@@ -495,6 +485,42 @@ public final class DBUtil
         }
         catch (SQLException e) {
             throw AddaxException.asAddaxException(EXECUTE_FAIL, "Failed to obtain the fields of table " + tableName, e);
+        }
+    }
+
+    /**
+     * Builds a zero-row query used only to read column metadata. It never scans rows.
+     */
+    private static String buildColumnProbeSql(Connection conn, String tableName, String column)
+            throws SQLException
+    {
+        // TDengine does not support the "1=2" clause
+        return isTdengineConnection(conn)
+                ? "SELECT " + column + " FROM " + tableName + " LIMIT 0"
+                : "SELECT " + column + " FROM " + tableName + " WHERE 1 = 2";
+    }
+
+    /**
+     * Reads the JDBC nullability of a column without scanning any row.
+     * A NOT NULL column lets the split phase skip the NULL split key lookup entirely.
+     *
+     * @param conn Database connection
+     * @param tableName The table name
+     * @param column The column name, already quoted for the target database
+     * @return {@link ResultSetMetaData#columnNoNulls}, {@link ResultSetMetaData#columnNullable}
+     * or {@link ResultSetMetaData#columnNullableUnknown} when the driver cannot tell
+     */
+    public static int getColumnNullable(Connection conn, String tableName, String column)
+    {
+        try (Statement statement = conn.createStatement();
+                ResultSet rs = statement.executeQuery(buildColumnProbeSql(conn, tableName, column))) {
+            return rs.getMetaData().isNullable(1);
+        }
+        catch (SQLException e) {
+            // Unknown nullability is safe: the caller falls back to checking the data.
+            LOG.warn("Failed to determine nullability of column [{}] in table [{}], treating it as nullable.",
+                    column, tableName, e);
+            return ResultSetMetaData.columnNullableUnknown;
         }
     }
 
