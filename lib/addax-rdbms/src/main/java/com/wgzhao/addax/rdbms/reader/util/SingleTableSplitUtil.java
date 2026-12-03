@@ -36,6 +36,7 @@ import java.sql.Connection;
 import java.sql.JDBCType;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -168,28 +169,38 @@ public class SingleTableSplitUtil
         String driverClass = configuration.getString(Key.DRIVER_CLASS);
 
         LOG.info("Get split pk min and max value sql [{}] is running...", pkRangeSQL);
-        try (Connection conn = DBUtil.getConnection(dataBaseType, driverClass, jdbcURL, username, password);
-                ResultSet rs = DBUtil.query(conn, pkRangeSQL, 1)) {
-
+        try (Connection conn = DBUtil.getConnection(dataBaseType, driverClass, jdbcURL, username, password)) {
             MinMaxPackage minMaxPackage = new MinMaxPackage();
-            ResultSetMetaData rsMetaData = rs.getMetaData();
-            if (isLongType(rsMetaData.getColumnType(1))) {
-                minMaxPackage.setType(MinMaxPackage.PkType.LONG);
+            try (ResultSet rs = DBUtil.query(conn, pkRangeSQL, 1)) {
+                ResultSetMetaData rsMetaData = rs.getMetaData();
+                if (isLongType(rsMetaData.getColumnType(1))) {
+                    minMaxPackage.setType(MinMaxPackage.PkType.LONG);
+                }
+                else if (isFloatType(rsMetaData.getColumnType(1))) {
+                    minMaxPackage.setType(MinMaxPackage.PkType.FLOAT);
+                }
+                else {
+                    minMaxPackage.setType(MinMaxPackage.PkType.STRING);
+                }
+                while (DBUtil.asyncResultSetNext(rs)) {
+                    minMaxPackage.setMin(rs.getObject(1));
+                    minMaxPackage.setMax(rs.getObject(2));
+                }
             }
-            else if (isFloatType(rsMetaData.getColumnType(1))) {
-                minMaxPackage.setType(MinMaxPackage.PkType.FLOAT);
-            }
-            else {
-                minMaxPackage.setType(MinMaxPackage.PkType.STRING);
-            }
-            while (DBUtil.asyncResultSetNext(rs)) {
-                minMaxPackage.setMin(rs.getObject(1));
-                minMaxPackage.setMax(rs.getObject(2));
-                // count of NULL split keys gathered from the same scan
-                Object nullCount = rs.getObject(3);
-                if (nullCount != null && ((Number) nullCount).longValue() > 0) {
-                    LOG.info("the split key has null value.");
-                    configuration.set("pkExistsNull", true);
+
+            // MIN/MAX alone is an O(log N) index lookup, but adding a NULL-count aggregate
+            // degrades it into a full scan. Probe nullability first and only query NULLs
+            // when the column can actually contain them. A NOT NULL split key (the usual
+            // auto-increment primary key) never needs the extra query or an IS NULL slice.
+            if (minMaxPackage.getMin() != null) {
+                if (isSplitKeyNullable(conn, splitPK, table)) {
+                    if (splitKeyHasNullValue(conn, splitPK, table, where)) {
+                        LOG.info("The split key [{}] has null value.", splitPK);
+                        configuration.set("pkExistsNull", true);
+                    }
+                }
+                else {
+                    LOG.info("The split key [{}] is NOT NULL, skip null value check.", splitPK);
                 }
             }
 
@@ -200,6 +211,33 @@ public class SingleTableSplitUtil
         }
         catch (Exception e) {
             throw AddaxException.asAddaxException(CONFIG_ERROR, "Failed to split the table.", e);
+        }
+    }
+
+    /**
+     * Column nullability comes from JDBC metadata, so reading it executes a zero-row
+     * probe and never scans the table. Unknown nullability is treated as nullable to
+     * keep the NULL rows from being silently dropped.
+     */
+    private static boolean isSplitKeyNullable(Connection conn, String splitPK, String table)
+    {
+        return DBUtil.getColumnNullable(conn, table, splitPK) != ResultSetMetaData.columnNoNulls;
+    }
+
+    /**
+     * Checks whether the split key contains at least one NULL. The count query can use
+     * an index on the split key; it is only reached for nullable columns.
+     */
+    private static boolean splitKeyHasNullValue(Connection conn, String splitPK, String table, String where)
+            throws SQLException
+    {
+        String nullCheckSql = StringUtils.isBlank(where)
+                ? String.format("SELECT count(*) FROM %s WHERE %s IS NULL", table, splitPK)
+                : String.format("SELECT count(*) FROM %s WHERE (%s) AND %s IS NULL", table, where, splitPK);
+
+        LOG.info("Check null split key sql [{}] is running...", nullCheckSql);
+        try (ResultSet rs = DBUtil.query(conn, nullCheckSql, 1)) {
+            return DBUtil.asyncResultSetNext(rs) && rs.getLong(1) > 0;
         }
     }
 
@@ -330,8 +368,10 @@ public class SingleTableSplitUtil
     }
 
     /**
-     * Generates SQL query to get the minimum and maximum values of the primary key column
-     * plus the count of NULL split keys in a single table scan.
+     * Generates SQL query to get the minimum and maximum values of the primary key column.
+     * Keeping it free of other aggregates lets the database answer it with an index
+     * lookup (MIN/MAX optimization) instead of a full scan; NULL handling is done
+     * separately and only when the column is nullable.
      * MIN/MAX ignore NULL values by themselves, so no IS NOT NULL predicate is needed.
      *
      * @param splitPK The primary key column name (should be properly quoted)
@@ -341,9 +381,7 @@ public class SingleTableSplitUtil
      */
     public static String genPKSql(String splitPK, String table, String where)
     {
-        String pkRangeSQL = String.format(
-                "SELECT MIN(%s), MAX(%s), SUM(CASE WHEN %s IS NULL THEN 1 ELSE 0 END) FROM %s",
-                splitPK, splitPK, splitPK, table);
+        String pkRangeSQL = String.format("SELECT MIN(%s), MAX(%s) FROM %s", splitPK, splitPK, table);
 
         if (StringUtils.isNotBlank(where)) {
             return String.format("%s WHERE (%s)", pkRangeSQL, where);

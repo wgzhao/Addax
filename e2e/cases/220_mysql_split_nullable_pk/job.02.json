@@ -1,0 +1,58 @@
+{
+  "job": {
+    "setting": {
+      "speed": {
+        "channel": 3
+      },
+      "errorLimit": {
+        "record": 0
+      }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "mysqlreader",
+          "parameter": {
+            "username": "${mysql_user}",
+            "password": "${mysql_password}",
+            "column": [
+              "id",
+              "sk",
+              "note"
+            ],
+            "splitPk": "sk",
+            "where": "id > 5 OR id = 3",
+            "connection": {
+              "table": [
+                "e2e_split_null_src"
+              ],
+              "jdbcUrl": "${mysql_jdbc_url}"
+            }
+          }
+        },
+        "writer": {
+          "name": "mysqlwriter",
+          "parameter": {
+            "username": "${mysql_user}",
+            "password": "${mysql_password}",
+            "writeMode": "insert",
+            "column": [
+              "id",
+              "sk",
+              "note"
+            ],
+            "preSql": [
+              "delete from @table"
+            ],
+            "connection": {
+              "table": [
+                "e2e_split_null_dst_filtered"
+              ],
+              "jdbcUrl": "${mysql_jdbc_url}"
+            }
+          }
+        }
+      }
+    ]
+  }
+}
