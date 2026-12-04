@@ -20,11 +20,13 @@ package com.wgzhao.addax.core.element;
 import com.wgzhao.addax.core.spi.ErrorCode;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.util.Configuration;
-import org.apache.commons.lang3.time.DateFormatUtils;
 import org.apache.commons.lang3.time.FastDateFormat;
 
 import java.io.UnsupportedEncodingException;
 import java.text.ParseException;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.Date;
 import java.util.List;
 import java.util.TimeZone;
@@ -153,7 +155,10 @@ class DateCast
     static String dateFormat;
     static String timeFormat;
     static String timeZone;
-    static TimeZone timeZoner;
+    static ZoneId timeZoner;
+    static DateTimeFormatter datetimeFormatter;
+    static DateTimeFormatter dateFormatter;
+    static DateTimeFormatter timeFormatter;
 
     private DateCast() {}
 
@@ -163,22 +168,26 @@ class DateCast
         DateCast.timeFormat = configuration.getString("common.column.timeFormat", "HH:mm:ss");
         DateCast.dateFormat = configuration.getString("common.column.dateFormat", "yyyy-MM-dd");
         DateCast.timeZone = configuration.getString("common.column.timeZone", "GMT+8");
-        DateCast.timeZoner = TimeZone.getTimeZone(DateCast.timeZone);
+        // java.time formats an Instant directly from the epoch millis, without the
+        // GregorianCalendar/ZoneInfo objects that DateFormatUtils allocates per call
+        DateCast.timeZoner = TimeZone.getTimeZone(DateCast.timeZone).toZoneId();
+        DateCast.datetimeFormatter = DateTimeFormatter.ofPattern(DateCast.datetimeFormat).withZone(DateCast.timeZoner);
+        DateCast.dateFormatter = DateTimeFormatter.ofPattern(DateCast.dateFormat).withZone(DateCast.timeZoner);
+        DateCast.timeFormatter = DateTimeFormatter.ofPattern(DateCast.timeFormat).withZone(DateCast.timeZoner);
     }
 
     static String asString(final DateColumn column)
     {
-        if (null == column.asDate()) {
+        Long millis = column.asLong();
+        if (null == millis) {
             return null;
         }
 
+        Instant instant = Instant.ofEpochMilli(millis);
         return switch (column.getSubType()) {
-            case DATE -> DateFormatUtils.format(column.asDate(), DateCast.dateFormat,
-                    DateCast.timeZoner);
-            case TIME -> DateFormatUtils.format(column.asDate(), DateCast.timeFormat,
-                    DateCast.timeZoner);
-            case DATETIME -> DateFormatUtils.format(column.asDate(),
-                    DateCast.datetimeFormat, DateCast.timeZoner);
+            case DATE -> DateCast.dateFormatter.format(instant);
+            case TIME -> DateCast.timeFormatter.format(instant);
+            case DATETIME -> DateCast.datetimeFormatter.format(instant);
             default -> throw AddaxException
                     .asAddaxException(ErrorCode.CONVERT_NOT_SUPPORT,
                             "An unsupported type occurred for the date type. Currently, only DATE/TIME/DATETIME are supported.");

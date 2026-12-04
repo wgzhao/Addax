@@ -6,7 +6,9 @@
  * to you under the Apache License, Version 2.0 (the
  * "License"); you may not use this file except in compliance
  * with the License.  You may obtain a copy of the License at
+ *
  *   http://www.apache.org/licenses/LICENSE-2.0
+ *
  * Unless required by applicable law or agreed to in writing,
  * software distributed under the License is distributed on an
  * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
@@ -30,6 +32,12 @@ import java.util.Date;
 /**
  * A Column implementation for handling long values.
  * This class supports various constructors to initialize the column with different data types.
+ *
+ * <p>The raw value is stored as a boxed {@link Long} whenever it fits in a {@code long},
+ * and as a {@link BigInteger} only when it genuinely overflows the long range. This keeps the
+ * overwhelmingly common path allocation-free (no {@code BigInteger}/{@code int[]} magnitude)
+ * and lets {@link #asLong()} avoid the two {@code BigInteger.compareTo} calls that the overflow
+ * check used to pay on every read.
  */
 public class LongColumn
         extends Column
@@ -48,19 +56,32 @@ public class LongColumn
         }
 
         try {
-            BigInteger rawData = NumberUtils.createBigDecimal(data).toBigInteger();
-            super.setRawData(rawData);
-
-            /*
-             * When rawData is in the range [0-127], rawData.bitLength() < 8,
-             * causing its byteSize to be 0. For simplicity, we assume its length is data.length().
-             * super.setByteSize(rawData.bitLength() / 8)
-             */
+            // Fast path: a plain integer string within the long range parses directly,
+            // avoiding the BigDecimal/BigInteger round trip the legacy parse paid.
+            super.setRawData(Long.parseLong(data));
             super.setByteSize(data.length());
         }
-        catch (Exception e) {
-            throw AddaxException.asAddaxException(
-                    ErrorCode.CONVERT_NOT_SUPPORT, "Cannot convert the string '" + data + "' to Long.");
+        catch (NumberFormatException e) {
+            // Fall back to the exact legacy parse for fractions, exponents and out-of-range values.
+            try {
+                BigInteger rawData = NumberUtils.createBigDecimal(data).toBigInteger();
+                if (rawData.bitLength() < Long.SIZE) {
+                    super.setRawData(rawData.longValue());
+                }
+                else {
+                    super.setRawData(rawData);
+                }
+                /*
+                 * When rawData is in the range [0-127], rawData.bitLength() < 8,
+                 * causing its byteSize to be 0. For simplicity, we assume its length is data.length().
+                 * super.setByteSize(rawData.bitLength() / 8)
+                 */
+                super.setByteSize(data.length());
+            }
+            catch (Exception ex) {
+                throw AddaxException.asAddaxException(
+                        ErrorCode.CONVERT_NOT_SUPPORT, "Cannot convert the string '" + data + "' to Long.");
+            }
         }
     }
 
@@ -71,7 +92,7 @@ public class LongColumn
      */
     public LongColumn(Long data)
     {
-        this(null == data ? null : BigInteger.valueOf(data));
+        super(data, Column.Type.LONG, null == data ? 0 : 8);
     }
 
     /**
@@ -81,7 +102,7 @@ public class LongColumn
      */
     public LongColumn(Integer data)
     {
-        this(null == data ? null : BigInteger.valueOf(data));
+        this(null == data ? null : data.longValue());
     }
 
     /**
@@ -91,18 +112,16 @@ public class LongColumn
      */
     public LongColumn(BigInteger data)
     {
-        this(data, null == data ? 0 : 8);
-    }
-
-    /**
-     * Private constructor to initialize the column with BigInteger data and byte size.
-     *
-     * @param data The BigInteger data to initialize the column
-     * @param byteSize The byte size of the data
-     */
-    private LongColumn(BigInteger data, int byteSize)
-    {
-        super(data, Column.Type.LONG, byteSize);
+        super(null, Column.Type.LONG, null == data ? 0 : 8);
+        if (data != null) {
+            // Keep the primitive form when the value fits, so asLong()/asBigDecimal() stay cheap.
+            if (data.bitLength() < Long.SIZE) {
+                super.setRawData(data.longValue());
+            }
+            else {
+                super.setRawData(data);
+            }
+        }
     }
 
     /**
@@ -121,11 +140,15 @@ public class LongColumn
     @Override
     public BigInteger asBigInteger()
     {
-        if (null == this.getRawData()) {
+        Object rawData = this.getRawData();
+        if (null == rawData) {
             return null;
         }
 
-        return (BigInteger) this.getRawData();
+        if (rawData instanceof Long l) {
+            return BigInteger.valueOf(l);
+        }
+        return (BigInteger) rawData;
     }
 
     /**
@@ -152,14 +175,19 @@ public class LongColumn
     @Override
     public Long asLong()
     {
-        BigInteger rawData = (BigInteger) this.getRawData();
+        Object rawData = this.getRawData();
         if (null == rawData) {
             return null;
         }
 
-        OverFlowUtil.validateLongNotOverFlow(rawData);
+        if (rawData instanceof Long l) {
+            return l;
+        }
 
-        return rawData.longValue();
+        BigInteger integer = (BigInteger) rawData;
+        OverFlowUtil.validateLongNotOverFlow(integer);
+
+        return integer.longValue();
     }
 
     /**
@@ -170,11 +198,17 @@ public class LongColumn
     @Override
     public Double asDouble()
     {
-        if (null == this.getRawData()) {
+        Object rawData = this.getRawData();
+        if (null == rawData) {
             return null;
         }
 
-        BigDecimal decimal = this.asBigDecimal();
+        // A long always fits in a double (range-wise), so no overflow check is needed.
+        if (rawData instanceof Long l) {
+            return (double) l;
+        }
+
+        BigDecimal decimal = new BigDecimal((BigInteger) rawData);
         OverFlowUtil.validateDoubleNotOverFlow(decimal);
 
         return decimal.doubleValue();
@@ -188,11 +222,15 @@ public class LongColumn
     @Override
     public Boolean asBoolean()
     {
-        if (null == this.getRawData()) {
+        Object rawData = this.getRawData();
+        if (null == rawData) {
             return null;
         }
 
-        return this.asBigInteger().compareTo(BigInteger.ZERO) != 0;
+        if (rawData instanceof Long l) {
+            return l != 0;
+        }
+        return ((BigInteger) rawData).compareTo(BigInteger.ZERO) != 0;
     }
 
     /**
@@ -203,11 +241,15 @@ public class LongColumn
     @Override
     public BigDecimal asBigDecimal()
     {
-        if (null == this.getRawData()) {
+        Object rawData = this.getRawData();
+        if (null == rawData) {
             return null;
         }
 
-        return new BigDecimal(this.asBigInteger());
+        if (rawData instanceof Long l) {
+            return BigDecimal.valueOf(l);
+        }
+        return new BigDecimal((BigInteger) rawData);
     }
 
     /**

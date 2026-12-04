@@ -47,7 +47,8 @@ public class DoubleColumn
     public DoubleColumn(String data)
     {
         this(data, null == data ? 0 : data.length());
-        this.validate(data);
+        // The string is validated lazily by asBigDecimal()/asDouble() on first use; parsing it
+        // here only to fail fast would parse every value a second time on the write path.
     }
 
     /**
@@ -277,30 +278,4 @@ public class DoubleColumn
                 ErrorCode.CONVERT_NOT_SUPPORT, String.format(errorTemplate, "Timestamp"));
     }
 
-    /**
-     * Validates the string data to ensure it can be converted to a double.
-     *
-     * @param data The string data to validate
-     * @throws AddaxException if validation fails
-     */
-    private void validate(String data)
-    {
-        if (null == data) {
-            return;
-        }
-
-        if ("NaN".equalsIgnoreCase(data) || "-Infinity".equalsIgnoreCase(data)
-                || "Infinity".equalsIgnoreCase(data)) {
-            return;
-        }
-
-        try {
-            new BigDecimal(data);
-        }
-        catch (Exception e) {
-            throw AddaxException.asAddaxException(
-                    ErrorCode.CONVERT_NOT_SUPPORT,
-                    String.format("String[%s] cannot be converted to Double.", data));
-        }
-    }
 }
