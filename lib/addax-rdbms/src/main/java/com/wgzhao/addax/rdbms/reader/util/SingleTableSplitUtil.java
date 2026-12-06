@@ -52,8 +52,9 @@ public class SingleTableSplitUtil
 {
     private static final Logger LOG = LoggerFactory.getLogger(SingleTableSplitUtil.class);
 
+    // Sorted by ASCII code ('0'-'9', 'A'-'Z', '_', 'a'-'z') as required by Arrays.binarySearch
     private static final char[] ALLOWED_CHARS =
-            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_".toCharArray();
+            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz".toCharArray();
 
     private SingleTableSplitUtil()
     {

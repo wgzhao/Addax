@@ -224,8 +224,10 @@ public class GetPrimaryKeyUtil
                         """.formatted(schemaExpr, tableName);
             }
             case Oracle -> {
-                var ownerSource = schema != null ? schema : (username != null ? username : "");
-                var normalizedSchema = ownerSource.toUpperCase();
+                var ownerSource = (schema != null && !schema.isEmpty()) ? schema : username;
+                var ownerExpr = (ownerSource != null && !ownerSource.isEmpty())
+                        ? "'" + ownerSource.toUpperCase() + "'"
+                        : "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')";
                 // Preserve exact case if quoted, otherwise convert to uppercase
                 var normalizedTableName = tableQuoted ? tableName : tableName.toUpperCase();
                 yield """
@@ -237,11 +239,11 @@ public class GetPrimaryKeyUtil
                             JOIN all_tab_columns cc ON acc.table_name = cc.table_name AND acc.column_name = cc.column_name
                         WHERE
                             ac.constraint_type IN ('P', 'U')
-                            AND ac.owner = '%s'
+                            AND ac.owner = %s
                             AND acc.table_name = '%s'
                             AND (SELECT COUNT(*) FROM all_cons_columns WHERE constraint_name = ac.constraint_name) = 1
                         ORDER BY ac.constraint_type ASC, cc.data_type ASC
-                        """.formatted(normalizedSchema, normalizedTableName);
+                        """.formatted(ownerExpr, normalizedTableName);
             }
             case SQLite -> """
                     SELECT name AS column_name,  `type` AS column_type, 'PRI' AS KEY_TYPE
