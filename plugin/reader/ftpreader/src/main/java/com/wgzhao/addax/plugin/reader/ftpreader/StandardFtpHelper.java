@@ -59,33 +59,56 @@ public class StandardFtpHelper
             ftpClient.setConnectTimeout(connection.timeout());
             ftpClient.setDefaultTimeout(connection.timeout());
             ftpClient.connect(connection.host(), connection.port());
-            ftpClient.login(connection.username(), connection.password());
+            if (!FTPReply.isPositiveCompletion(ftpClient.getReplyCode())) {
+                throw AddaxException.asAddaxException(CONNECT_ERROR,
+                        "Failed to connect to the ftp server " + connection.host() + ", reply: " + ftpClient.getReplyString());
+            }
+            if (!ftpClient.login(connection.username(), connection.password())) {
+                throw AddaxException.asAddaxException(CONNECT_ERROR,
+                        "Failed to login to the ftp server " + connection.host() + ", reply: " + ftpClient.getReplyString());
+            }
             ftpClient.setDataTimeout(Duration.ofMillis(connection.timeout()));
             if ("PASV".equals(connection.connectPattern())) {
-                ftpClient.enterRemotePassiveMode();
                 ftpClient.enterLocalPassiveMode();
             }
             else if ("PORT".equals(connection.connectPattern())) {
                 ftpClient.enterLocalActiveMode();
             }
-            int reply = ftpClient.getReplyCode();
-            if (!FTPReply.isPositiveCompletion(reply)) {
-                ftpClient.disconnect();
-                throw AddaxException.asAddaxException(CONNECT_ERROR,
-                        "Failed to connect to the ftp server " + connection.host());
-            }
             // always use binary transfer model
-            ftpClient.setFileType(BINARY_FILE_TYPE);
+            if (!ftpClient.setFileType(BINARY_FILE_TYPE)) {
+                throw AddaxException.asAddaxException(CONNECT_ERROR,
+                        "Failed to switch ftp server " + connection.host() + " to binary mode");
+            }
+        }
+        catch (AddaxException e) {
+            disconnectQuietly();
+            throw e;
         }
         catch (Exception e) {
+            disconnectQuietly();
             throw AddaxException.asAddaxException(CONNECT_ERROR,
                     "Failed to connect to the ftp server " + connection.host(), e);
+        }
+    }
+
+    private void disconnectQuietly()
+    {
+        if (ftpClient != null && ftpClient.isConnected()) {
+            try {
+                ftpClient.disconnect();
+            }
+            catch (IOException ignored) {
+                // best-effort cleanup after failed login
+            }
         }
     }
 
     @Override
     public void logoutFtpServer()
     {
+        if (ftpClient == null) {
+            return;
+        }
         if (ftpClient.isConnected()) {
             try {
                 ftpClient.logout();
@@ -142,13 +165,16 @@ public class StandardFtpHelper
 
                 PathMatcher matcher = compileWildcard(filePattern);
                 FTPFile[] ftpFiles = ftpClient.listFiles(parentDir);
+                String normalizedParent = parentDir.endsWith("/") ? parentDir : parentDir + "/";
                 int matched = 0;
-                for (FTPFile ftpFile : ftpFiles) {
-                    if (ftpFile.isFile() && matcher.matches(Path.of(ftpFile.getName()))) {
-                        String filePath = parentDir + "/" + ftpFile.getName();
-                        sourceFiles.add(filePath);
-                        matched++;
-                        LOG.debug("Added file (wildcard match): {}", filePath);
+                if (ftpFiles != null) {
+                    for (FTPFile ftpFile : ftpFiles) {
+                        if (ftpFile.isFile() && matcher.matches(Path.of(ftpFile.getName()))) {
+                            String filePath = normalizedParent + ftpFile.getName();
+                            sourceFiles.add(filePath);
+                            matched++;
+                            LOG.debug("Added file (wildcard match): {}", filePath);
+                        }
                     }
                 }
                 if (matched == 0) {
@@ -164,7 +190,8 @@ public class StandardFtpHelper
             }
 
             // Not a directory: it may still be a single file, which a listing confirms
-            if (ftpClient.listFiles(directoryPath).length > 0) {
+            FTPFile[] singleFile = ftpClient.listFiles(directoryPath);
+            if (singleFile != null && singleFile.length > 0) {
                 sourceFiles.add(directoryPath);
                 LOG.debug("Added file: {}", directoryPath);
             }
@@ -223,13 +250,19 @@ public class StandardFtpHelper
                 throw new IOException("Could not open stream for file: " + filePath);
             }
 
-            // Ensure FTP command is completed after stream is closed
+            // Ensure FTP command is completed exactly once even if wrappers close the stream multiple times
             return new FilterInputStream(inputStream)
             {
+                private boolean closed;
+
                 @Override
                 public void close()
                         throws IOException
                 {
+                    if (closed) {
+                        return;
+                    }
+                    closed = true;
                     try {
                         super.close();
                     }
