@@ -21,7 +21,6 @@
 
 package com.wgzhao.addax.rdbms.util;
 
-import java.util.TimeZone;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import static com.wgzhao.addax.core.base.Constant.SQL_RESERVED_WORDS;
@@ -101,7 +100,7 @@ public enum DataBaseType
     /** SAP HANA in-memory database platform */
     HANA("hana", "com.sap.db.jdbc.Driver");
 
-    private static final Pattern jdbcUrlPattern = Pattern.compile("jdbc:[\\w-]+:(?:thin:url=|//|thin:@|)([\\w\\d.,]+).*");
+    private static final Pattern jdbcUrlPattern = Pattern.compile("jdbc:[\\w-]+:(?:thin:url=|//|thin:@|)([\\w\\d.,-]+).*");
 
     /** Digit-only column names are never quoted */
     private static final Pattern DIGIT_ONLY = Pattern.compile("\\d+");
@@ -139,11 +138,11 @@ public enum DataBaseType
      */
     public static String parseIpFromJdbcUrl(String jdbcUrl)
     {
-        Matcher matcher = jdbcUrlPattern.matcher(jdbcUrl);
-        if (matcher.matches()) {
-            return matcher.group(1);
+        if (jdbcUrl == null) {
+            return null;
         }
-        return null;
+        Matcher matcher = jdbcUrlPattern.matcher(jdbcUrl);
+        return matcher.matches() ? matcher.group(1) : null;
     }
 
     /**
@@ -290,16 +289,19 @@ public enum DataBaseType
      */
     public String quoteColumnName(String columnName, boolean forceQuote)
     {
-        if (columnName == null || columnName.length() < 2) {
+        if (columnName == null || columnName.isEmpty() || "*".equals(columnName)) {
             return columnName;
         }
         if (forceQuote) {
             String quoted = quoteColumn(columnName);
             return quoted != null ? quoted : columnName;
         }
-        // If the column already has quote characters or is a wildcard, return directly
-        String quoteChar = "'`\"";
-        if (quoteChar.contains(String.valueOf(columnName.charAt(0))) || "*".equals(columnName)) {
+        if (columnName.length() < 2) {
+            return columnName;
+        }
+        // If the column already has quote characters, return directly
+        char firstChar = columnName.charAt(0);
+        if (firstChar == '\'' || firstChar == '`' || firstChar == '"') {
             return columnName;
         }
         // If the column is null string, means use null as column value
@@ -314,13 +316,16 @@ public enum DataBaseType
         if (!SQL_RESERVED_WORDS.contains(columnName.toUpperCase())) {
             return columnName;
         }
-        String columnName1 = quoteColumn(columnName);
-        return columnName1 != null ? columnName1 : columnName;
+        String quoted = quoteColumn(columnName);
+        return quoted != null ? quoted : columnName;
     }
 
     private String quoteColumn(String columnName)
     {
         if (this == MySql || this == Doris || this == Hive) {
+            if (columnName.length() >= 2 && columnName.startsWith("`") && columnName.endsWith("`")) {
+                return columnName;
+            }
             return "`" + columnName.replace("`", "``") + "`";
         }
         if (this == Presto || this == Trino || this == Oracle || this == PostgreSQL || this == DuckDB) {

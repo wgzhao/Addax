@@ -212,7 +212,7 @@ public class MinMaxPackage
             // the difference between min and max is less than splitNum
             return result;
         }
-        double step = Math.round((max - min) / splitNum);
+        double step = Math.floor((max - min) / splitNum);
         // exclude min and max
         for (long i = 1; i < splitNum; i++) {
             result.add(min + i * step);

@@ -211,24 +211,28 @@ public final class WriterUtil
 
     private static String doPostgresqlUpdate(String writeMode, List<String> columnHolders)
     {
-        String conflict = writeMode.replaceFirst("update", "").trim();
+        String conflict = writeMode.trim().replaceFirst("(?i)^update", "").trim();
+        if (conflict.length() < 2 || !conflict.startsWith("(") || !conflict.endsWith(")")) {
+            throw AddaxException.illegalConfigValue(Key.WRITE_MODE, writeMode);
+        }
         StringBuilder sb = new StringBuilder();
         sb.append(" ON CONFLICT ").append(conflict).append(" DO ");
 
         String conflictWithoutParentheses = conflict.substring(1, conflict.length() - 1).trim();
-        List<String> conflictColumns = Arrays.stream(conflictWithoutParentheses.split(","))
+        String[] conflictColumns = Arrays.stream(conflictWithoutParentheses.split(","))
                 .map(String::trim)
-                .toList();
+                .toArray(String[]::new);
 
-        if (columnHolders == null || columnHolders.isEmpty()) {
+        String updateClause = columnHolders == null ? "" : columnHolders.stream()
+                .filter(column -> !isKeyColumn(conflictColumns, column))
+                .map(column -> column + "=excluded." + column)
+                .collect(Collectors.joining(","));
+
+        if (updateClause.isEmpty()) {
             sb.append("NOTHING");
         }
         else {
-            sb.append("UPDATE SET ");
-            sb.append(columnHolders.stream()
-                    .filter(column -> !conflictColumns.contains(column))
-                    .map(column -> column + "=excluded." + column)
-                    .collect(Collectors.joining(",")));
+            sb.append("UPDATE SET ").append(updateClause);
         }
 
         return sb.toString();
@@ -333,10 +337,8 @@ public final class WriterUtil
      */
     public static String[] getStrings(String merge)
     {
-        merge = merge.replace("update", "");
-        merge = merge.replace("(", "");
-        merge = merge.replace(")", "");
-        merge = merge.replace(" ", "");
+        merge = merge.trim().replaceFirst("(?i)^update", "");
+        merge = merge.replace("(", "").replace(")", "").replace(" ", "");
         return merge.split(",");
     }
 
@@ -419,7 +421,12 @@ public final class WriterUtil
         if (!renderedPostSqls.isEmpty()) {
             LOG.info("Begin to preCheck postSqls:[{}].", StringUtils.join(renderedPostSqls, ";"));
             for (String sql : renderedPostSqls) {
-                DBUtil.sqlValid(sql, type);
+                try {
+                    DBUtil.sqlValid(sql, type);
+                }
+                catch (ParserException e) {
+                    throw RdbmsException.asPostSQLParserException(e, sql);
+                }
             }
         }
     }

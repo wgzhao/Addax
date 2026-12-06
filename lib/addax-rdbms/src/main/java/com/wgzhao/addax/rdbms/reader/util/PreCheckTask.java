@@ -81,18 +81,14 @@ public class PreCheckTask
             throws AddaxException
     {
         String jdbcUrl = this.connection.getString(Key.JDBC_URL);
-        List<Object> querySqls = this.connection.getList(Key.QUERY_SQL, Object.class);
-        List<Object> splitPkSqls = this.connection.getList(Key.SPLIT_PK_SQL, Object.class);
+        List<String> querySqls = this.connection.getList(Key.QUERY_SQL, String.class);
+        List<String> splitPkSqls = this.connection.getList(Key.SPLIT_PK_SQL, String.class);
         Connection conn = DBUtil.getConnectionWithoutRetry(this.dataBaseType, this.driverClass, jdbcUrl, this.userName, password);
-        int fetchSize = 1;
-        if (DataBaseType.MySql == dataBaseType) {
-            fetchSize = Integer.MIN_VALUE;
-        }
+        int fetchSize = DataBaseType.MySql == dataBaseType ? Integer.MIN_VALUE : 1;
         try {
             for (int i = 0; i < querySqls.size(); i++) {
-
                 String splitPkSql = null;
-                String querySql = querySqls.get(i).toString();
+                String querySql = querySqls.get(i);
 
                 ResultSet rs = null;
                 try {
@@ -111,8 +107,8 @@ public class PreCheckTask
                     DBUtil.closeDBResources(rs, null, null);
                 }
                 try {
-                    if (splitPkSqls != null && !splitPkSqls.isEmpty()) {
-                        splitPkSql = splitPkSqls.get(i).toString();
+                    if (splitPkSqls != null && i < splitPkSqls.size()) {
+                        splitPkSql = splitPkSqls.get(i);
                         DBUtil.sqlValid(splitPkSql, dataBaseType);
                     }
                 }
@@ -123,7 +119,7 @@ public class PreCheckTask
                     throw e;
                 }
                 catch (Exception e) {
-                    throw RdbmsException.asSplitPKException(e, splitPkSql, splitPkId.trim());
+                    throw RdbmsException.asSplitPKException(e, splitPkSql, splitPkId == null ? "" : splitPkId.trim());
                 }
             }
         }

@@ -56,40 +56,37 @@ public final class TableExpandUtil
 
         String[] tableArrays = tables.split(",");
 
-        String tableName;
         for (String tableArray : tableArrays) {
-            Matcher matcher = PATTERN.matcher(tableArray.trim());
+            String trimmed = tableArray.trim();
+            Matcher matcher = PATTERN.matcher(trimmed);
             if (!matcher.matches()) {
-                tableName = tableArray.trim();
-                splitTables.add(tableName);
+                splitTables.add(trimmed);
             }
             else {
                 String start = matcher.group(3).trim();
                 String end = matcher.group(4).trim();
-                
+                int startNum = Integer.parseInt(start);
+                int endNum = Integer.parseInt(end);
+
                 // Ensure start <= end
-                if (Integer.parseInt(start) > Integer.parseInt(end)) {
+                if (startNum > endNum) {
+                    int tempNum = startNum;
+                    startNum = endNum;
+                    endNum = tempNum;
                     String temp = start;
                     start = end;
                     end = temp;
                 }
-                
-                int paddingLength = start.length();
-                String schema = (matcher.group(1) == null) ? "" : matcher.group(1).trim();
-                
-                for (int k = Integer.parseInt(start); k <= Integer.parseInt(end); k++) {
-                    if (start.startsWith("0")) {
-                        // Preserve zero-padding format
-                        tableName = schema + matcher.group(2).trim()
-                                + String.format("%0" + paddingLength + "d", k)
-                                + matcher.group(5).trim();
-                    }
-                    else {
-                        tableName = schema + matcher.group(2).trim()
-                                + k
-                                + matcher.group(5).trim();
-                    }
-                    splitTables.add(tableName);
+
+                boolean zeroPad = start.startsWith("0");
+                String padFormat = zeroPad ? "%0" + start.length() + "d" : null;
+                String schema = matcher.group(1) == null ? "" : matcher.group(1).trim();
+                String prefix = schema + matcher.group(2).trim();
+                String suffix = matcher.group(5).trim();
+
+                for (int k = startNum; k <= endNum; k++) {
+                    String num = zeroPad ? String.format(padFormat, k) : Integer.toString(k);
+                    splitTables.add(prefix + num + suffix);
                 }
             }
         }

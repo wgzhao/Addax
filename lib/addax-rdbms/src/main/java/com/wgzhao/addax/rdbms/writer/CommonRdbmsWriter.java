@@ -43,6 +43,7 @@ import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -165,9 +166,13 @@ public class CommonRdbmsWriter
                 String driverClass = originalConfig.getString(Key.DRIVER_CLASS);
                 String ddl = originalConfig.getString("ddl");
                 Connection connection = DBUtil.getConnection(dataBaseType, driverClass, jdbcUrl, username, password);
-                LOG.info("Executing DDL: {}. context info:{}.", ddl, jdbcUrl);
-                WriterUtil.executeSqls(connection, Collections.singletonList(ddl));
-                DBUtil.closeDBResources(null, connection);
+                try {
+                    LOG.info("Executing DDL: {}. context info:{}.", ddl, jdbcUrl);
+                    WriterUtil.executeSqls(connection, Collections.singletonList(ddl));
+                }
+                finally {
+                    DBUtil.closeDBResources(null, connection);
+                }
             }
         }
 
@@ -201,10 +206,13 @@ public class CommonRdbmsWriter
                 if (!renderedPreSqls.isEmpty()) {
                     originalConfig.remove(Key.PRE_SQL);
                     Connection conn = DBUtil.getConnection(dataBaseType, driverClass, jdbcUrl, username, password);
-                    LOG.info("Begin to execute preSqls:[{}]. context info:{}.", StringUtils.join(renderedPreSqls, ";"), jdbcUrl);
-
-                    WriterUtil.executeSqls(conn, renderedPreSqls);
-                    DBUtil.closeDBResources(null, null, conn);
+                    try {
+                        LOG.info("Begin to execute preSqls:[{}]. context info:{}.", StringUtils.join(renderedPreSqls, ";"), jdbcUrl);
+                        WriterUtil.executeSqls(conn, renderedPreSqls);
+                    }
+                    finally {
+                        DBUtil.closeDBResources(null, null, conn);
+                    }
                 }
             }
 
@@ -247,9 +255,13 @@ public class CommonRdbmsWriter
                 if (!renderedPostSqls.isEmpty()) {
                     originalConfig.remove(Key.POST_SQL);
                     Connection conn = DBUtil.getConnection(this.dataBaseType, driverClass, jdbcUrl, username, password);
-                    LOG.info("Begin to execute postSqls:[{}]. context info:{}.", StringUtils.join(renderedPostSqls, ";"), jdbcUrl);
-                    WriterUtil.executeSqls(conn, renderedPostSqls);
-                    DBUtil.closeDBResources(null, null, conn);
+                    try {
+                        LOG.info("Begin to execute postSqls:[{}]. context info:{}.", StringUtils.join(renderedPostSqls, ";"), jdbcUrl);
+                        WriterUtil.executeSqls(conn, renderedPostSqls);
+                    }
+                    finally {
+                        DBUtil.closeDBResources(null, null, conn);
+                    }
                 }
             }
         }
@@ -347,6 +359,7 @@ public class CommonRdbmsWriter
         protected int[] bindingPrecisions;
         private String[] bindingTypeNames;
         private String[] bindingColumnNames;
+        private boolean[] bindingUnsigned;
 
         /** Prepared statement reused across batches; recreated only after a failed batch */
         private PreparedStatement batchStatement;
@@ -410,17 +423,18 @@ public class CommonRdbmsWriter
         public void prepare(Configuration writerSliceConfig)
         {
             Connection connection = DBUtil.getConnection(this.dataBaseType, this.driverClass, this.jdbcUrl, username, password);
+            try {
+                DBUtil.dealWithSessionConfig(connection, writerSliceConfig, this.dataBaseType, basicMessage);
 
-            DBUtil.dealWithSessionConfig(connection, writerSliceConfig, this.dataBaseType, basicMessage);
-
-            int tableNumber = writerSliceConfig.getInt(
-                    Key.TABLE_NUMBER);
-            if (tableNumber != 1) {
-                LOG.info("Begin to execute preSqls:[{}]. context info:{}.", StringUtils.join(this.preSqls, ";"), basicMessage);
-                WriterUtil.executeSqls(connection, preSqls);
+                int tableNumber = writerSliceConfig.getInt(Key.TABLE_NUMBER);
+                if (tableNumber != 1) {
+                    LOG.info("Begin to execute preSqls:[{}]. context info:{}.", StringUtils.join(this.preSqls, ";"), basicMessage);
+                    WriterUtil.executeSqls(connection, preSqls);
+                }
             }
-
-            DBUtil.closeDBResources(null, connection);
+            finally {
+                DBUtil.closeDBResources(null, connection);
+            }
         }
 
         /**
@@ -433,65 +447,61 @@ public class CommonRdbmsWriter
         public void startWriteWithConnection(RecordReceiver recordReceiver, TaskPluginCollector taskPluginCollector, Connection connection, boolean supportCommit)
         {
             this.taskPluginCollector = taskPluginCollector;
-            List<String> mergeColumns = new ArrayList<>();
-
-            if ((this.dataBaseType == DataBaseType.Oracle || this.dataBaseType == DataBaseType.SQLServer)
-                    && !"insert".equalsIgnoreCase(this.writeMode)) {
-                LOG.info("write {} using {} mode", this.dataBaseType, this.writeMode);
-                String[] keyColumns = WriterUtil.getStrings(this.writeMode);
-                List<String> columnsOne = new ArrayList<>();
-                List<String> columnsTwo = new ArrayList<>();
-                this.mergeKeyPositions = new boolean[this.columns.size()];
-                for (int k = 0; k < this.columns.size(); k++) {
-                    String column = this.columns.get(k);
-                    if (WriterUtil.isKeyColumn(keyColumns, column)) {
-                        columnsOne.add(column);
-                        this.mergeKeyPositions[k] = true;
-                    }
-                    else {
-                        columnsTwo.add(column);
-                    }
-                }
-                if (columnsOne.isEmpty()) {
-                    throw AddaxException.asAddaxException(CONFIG_ERROR,
-                            "None of the configured columns matches the update key columns declared in writeMode ["
-                                    + this.writeMode + "], configured columns: " + StringUtils.join(this.columns, ","));
-                }
-                int i = 0;
-                for (String column : columnsOne) {
-                    mergeColumns.add(i++, column);
-                }
-                for (String column : columnsTwo) {
-                    mergeColumns.add(i++, column);
-                }
-                // the merge template binds key columns, then non-key columns, then all columns again
-                List<Integer> order = new ArrayList<>(this.columns.size() * 2);
-                for (int k = 0; k < this.columns.size(); k++) {
-                    if (this.mergeKeyPositions[k]) {
-                        order.add(k);
-                    }
-                }
-                for (int k = 0; k < this.columns.size(); k++) {
-                    if (!this.mergeKeyPositions[k]) {
-                        order.add(k);
-                    }
-                }
-                for (int k = 0; k < this.columns.size(); k++) {
-                    order.add(k);
-                }
-                this.mergeRecordOrder = order.stream().mapToInt(Integer::intValue).toArray();
-            }
-            mergeColumns.addAll(this.columns);
-
-            this.resultSetMetaData = DBUtil.getColumnMetaData(connection, this.table, StringUtils.join(mergeColumns, ","));
-            ensureBindingArrays();
-
-            // combine the insert statement
-            calcWriteRecordSql();
-
             List<Record> writeBuffer = new ArrayList<>(this.batchSize);
-            int bufferBytes = 0;
             try {
+                List<String> mergeColumns = new ArrayList<>();
+                if ((this.dataBaseType == DataBaseType.Oracle || this.dataBaseType == DataBaseType.SQLServer)
+                        && !"insert".equalsIgnoreCase(this.writeMode)) {
+                    LOG.info("write {} using {} mode", this.dataBaseType, this.writeMode);
+                    String[] keyColumns = WriterUtil.getStrings(this.writeMode);
+                    List<String> columnsOne = new ArrayList<>();
+                    List<String> columnsTwo = new ArrayList<>();
+                    this.mergeKeyPositions = new boolean[this.columns.size()];
+                    for (int k = 0; k < this.columns.size(); k++) {
+                        String column = this.columns.get(k);
+                        if (WriterUtil.isKeyColumn(keyColumns, column)) {
+                            columnsOne.add(column);
+                            this.mergeKeyPositions[k] = true;
+                        }
+                        else {
+                            columnsTwo.add(column);
+                        }
+                    }
+                    if (columnsOne.isEmpty()) {
+                        throw AddaxException.asAddaxException(CONFIG_ERROR,
+                                "None of the configured columns matches the update key columns declared in writeMode ["
+                                        + this.writeMode + "], configured columns: " + StringUtils.join(this.columns, ","));
+                    }
+                    mergeColumns.addAll(columnsOne);
+                    mergeColumns.addAll(columnsTwo);
+                    // the merge template binds key columns, then non-key columns, then all columns again
+                    int colCount = this.columns.size();
+                    int[] order = new int[colCount * 2];
+                    int pos = 0;
+                    for (int k = 0; k < colCount; k++) {
+                        if (this.mergeKeyPositions[k]) {
+                            order[pos++] = k;
+                        }
+                    }
+                    for (int k = 0; k < colCount; k++) {
+                        if (!this.mergeKeyPositions[k]) {
+                            order[pos++] = k;
+                        }
+                    }
+                    for (int k = 0; k < colCount; k++) {
+                        order[pos++] = k;
+                    }
+                    this.mergeRecordOrder = order;
+                }
+                mergeColumns.addAll(this.columns);
+
+                this.resultSetMetaData = DBUtil.getColumnMetaData(connection, this.table, StringUtils.join(mergeColumns, ","));
+                ensureBindingArrays();
+
+                // combine the insert statement
+                calcWriteRecordSql();
+
+                int bufferBytes = 0;
                 Record record;
                 while ((record = recordReceiver.getFromReader()) != null) {
                     if (record.getColumnNumber() != this.columnNumber) {
@@ -515,9 +525,11 @@ public class CommonRdbmsWriter
                     writeBuffer.clear();
                 }
             }
+            catch (AddaxException e) {
+                throw e;
+            }
             catch (Exception e) {
-                throw AddaxException.asAddaxException(
-                        EXECUTE_FAIL, e);
+                throw AddaxException.asAddaxException(EXECUTE_FAIL, e);
             }
             finally {
                 writeBuffer.clear();
@@ -537,9 +549,7 @@ public class CommonRdbmsWriter
          */
         public void startWrite(RecordReceiver recordReceiver, Configuration writerSliceConfig, TaskPluginCollector taskPluginCollector)
         {
-            Connection connection = DBUtil.getConnection(dataBaseType, driverClass, jdbcUrl, username, password);
-            DBUtil.dealWithSessionConfig(connection, writerSliceConfig, dataBaseType, basicMessage);
-            startWriteWithConnection(recordReceiver, taskPluginCollector, connection, true);
+            startWrite(recordReceiver, writerSliceConfig, taskPluginCollector, true);
         }
 
         /**
@@ -553,7 +563,13 @@ public class CommonRdbmsWriter
         public void startWrite(RecordReceiver recordReceiver, Configuration writerSliceConfig, TaskPluginCollector taskPluginCollector, boolean supportCommit)
         {
             Connection connection = DBUtil.getConnection(dataBaseType, driverClass, jdbcUrl, username, password);
-            DBUtil.dealWithSessionConfig(connection, writerSliceConfig, dataBaseType, basicMessage);
+            try {
+                DBUtil.dealWithSessionConfig(connection, writerSliceConfig, dataBaseType, basicMessage);
+            }
+            catch (Throwable t) {
+                DBUtil.closeDBResources(null, null, connection);
+                throw t;
+            }
             startWriteWithConnection(recordReceiver, taskPluginCollector, connection, supportCommit);
         }
 
@@ -572,10 +588,13 @@ public class CommonRdbmsWriter
             }
 
             Connection connection = DBUtil.getConnection(dataBaseType, driverClass, jdbcUrl, username, password);
-
-            LOG.info("Begin to execute postSqls:[{}]. context info:{}.", StringUtils.join(postSqls, ";"), basicMessage);
-            WriterUtil.executeSqls(connection, postSqls);
-            DBUtil.closeDBResources(null, null, connection);
+            try {
+                LOG.info("Begin to execute postSqls:[{}]. context info:{}.", StringUtils.join(postSqls, ";"), basicMessage);
+                WriterUtil.executeSqls(connection, postSqls);
+            }
+            finally {
+                DBUtil.closeDBResources(null, null, connection);
+            }
         }
 
         /**
@@ -599,7 +618,7 @@ public class CommonRdbmsWriter
         protected void doBatchInsert(Connection connection, List<Record> buffer, boolean supportCommit)
                 throws SQLException
         {
-            PreparedStatement preparedStatement = null;
+            PreparedStatement preparedStatement;
             try {
                 if (supportCommit) {
                     connection.setAutoCommit(false);
@@ -610,21 +629,9 @@ public class CommonRdbmsWriter
                     batchStatement = connection.prepareStatement(writeRecordSql);
                 }
                 preparedStatement = batchStatement;
-                if (mergeRecordOrder != null) {
-                    // Oracle/SQLServer update: reorder each record to the merge parameter order
-                    // computed once in startWriteWithConnection
-
-                    for (Record record : buffer) {
-                        reorderRecord(record, mergeRecordOrder);
-                        preparedStatement = fillPreparedStatement(preparedStatement, record);
-                        preparedStatement.addBatch();
-                    }
-                }
-                else {
-                    for (Record record : buffer) {
-                        preparedStatement = fillPreparedStatement(preparedStatement, record);
-                        preparedStatement.addBatch();
-                    }
+                for (Record record : buffer) {
+                    preparedStatement = fillPreparedStatement(preparedStatement, record);
+                    preparedStatement.addBatch();
                 }
                 preparedStatement.executeBatch();
                 // free the batch buffer so the same statement serves the next batch
@@ -650,22 +657,6 @@ public class CommonRdbmsWriter
         }
 
         /**
-         * Reorders the columns of a record in place according to the given index order.
-         * The original columns are read into a temporary list first, because setColumn
-         * overwrites positions that later indexes may still reference.
-         */
-        private static void reorderRecord(Record record, int[] order)
-        {
-            List<Column> reordered = new ArrayList<>(order.length);
-            for (int pos : order) {
-                reordered.add(record.getColumn(pos));
-            }
-            for (int j = 0; j < reordered.size(); j++) {
-                record.setColumn(j, reordered.get(j));
-            }
-        }
-
-        /**
          * Fallback strategy: insert one by one when batch fails.
          *
          * @param connection the database connection to use for insertion
@@ -675,7 +666,12 @@ public class CommonRdbmsWriter
         {
             PreparedStatement preparedStatement = null;
             try {
-                connection.setAutoCommit(true);
+                try {
+                    connection.setAutoCommit(true);
+                }
+                catch (SQLFeatureNotSupportedException ignore) {
+                    // database does not support autoCommit toggling
+                }
                 preparedStatement = connection.prepareStatement(writeRecordSql);
 
                 for (Record record : buffer) {
@@ -714,8 +710,19 @@ public class CommonRdbmsWriter
         {
             LOG.debug("Record info: {}", record);
             ensureBindingArrays();
-            for (int i = 1, len = record.getColumnNumber(); i <= len; i++) {
-                preparedStatement = fillPreparedStatementColumnType(preparedStatement, i, bindingSqlTypes[i], record.getColumn(i - 1));
+            if (mergeRecordOrder != null) {
+                // Oracle/SQLServer merge binds parameters in key, non-key, all-columns order
+                // without mutating the record in place (keeps fallback doOneInsert and dirty records intact)
+                for (int i = 0; i < mergeRecordOrder.length; i++) {
+                    preparedStatement = fillPreparedStatementColumnType(
+                            preparedStatement, i + 1, bindingSqlTypes[i + 1], record.getColumn(mergeRecordOrder[i]));
+                }
+            }
+            else {
+                for (int i = 1, len = record.getColumnNumber(); i <= len; i++) {
+                    preparedStatement = fillPreparedStatementColumnType(
+                            preparedStatement, i, bindingSqlTypes[i], record.getColumn(i - 1));
+                }
             }
             return preparedStatement;
         }
@@ -735,6 +742,7 @@ public class CommonRdbmsWriter
             bindingPrecisions = new int[size];
             bindingTypeNames = new String[size];
             bindingColumnNames = new String[size];
+            bindingUnsigned = new boolean[size];
             for (int i = 1; i < size; i++) {
                 Map<String, Object> map = resultSetMetaData.get(i);
                 bindingSqlTypes[i] = (int) map.get("type");
@@ -742,6 +750,7 @@ public class CommonRdbmsWriter
                 bindingPrecisions[i] = (int) map.get("precision");
                 bindingTypeNames[i] = String.valueOf(map.get("typeName"));
                 bindingColumnNames[i] = String.valueOf(map.get("name"));
+                bindingUnsigned[i] = bindingTypeNames[i].toUpperCase().contains("UNSIGNED");
             }
         }
 
@@ -792,14 +801,14 @@ public class CommonRdbmsWriter
                         // validate client-side so an out-of-range value fails loudly as a dirty
                         // record instead of being clamped or rounded silently by the server
                         BigDecimal decimalValue = new BigDecimal(column.asString());
-                        String typeName = String.valueOf(this.resultSetMetaData.get(columnIndex).get("typeName"));
-                        BigDecimal lower = typeName.toUpperCase().contains("UNSIGNED") ? BigDecimal.ZERO : BIGINT_SIGNED_MIN;
-                        BigDecimal upper = typeName.toUpperCase().contains("UNSIGNED") ? BIGINT_UNSIGNED_MAX : BIGINT_SIGNED_MAX;
+                        boolean unsigned = bindingUnsigned[columnIndex];
+                        BigDecimal lower = unsigned ? BigDecimal.ZERO : BIGINT_SIGNED_MIN;
+                        BigDecimal upper = unsigned ? BIGINT_UNSIGNED_MAX : BIGINT_SIGNED_MAX;
                         if (decimalValue.stripTrailingZeros().scale() > 0
                                 || decimalValue.compareTo(lower) < 0
                                 || decimalValue.compareTo(upper) > 0) {
                             throw new SQLException("Value [" + column.asString() + "] of column " + columnIndex
-                                    + " is out of range for a " + typeName + " target column");
+                                    + " is out of range for a " + bindingTypeNames[columnIndex] + " target column");
                         }
                         preparedStatement.setBigDecimal(columnIndex, decimalValue);
                     }
@@ -810,15 +819,11 @@ public class CommonRdbmsWriter
 
                 case Types.NUMERIC:
                 case Types.DECIMAL:
-                    if (bindingScales[columnIndex] == 0) {
-                        if (column.getType() == Column.Type.STRING) {
-                            preparedStatement.setBigDecimal(columnIndex, new BigDecimal(column.asString()));
-                        } else {
-                            preparedStatement.setLong(columnIndex, column.asLong());
-                        }
+                    if (bindingScales[columnIndex] == 0 && column.getType() != Column.Type.STRING) {
+                        preparedStatement.setLong(columnIndex, column.asLong());
                     }
                     else {
-                        preparedStatement.setBigDecimal(columnIndex, new BigDecimal(column.asString()));
+                        preparedStatement.setBigDecimal(columnIndex, column.asBigDecimal());
                     }
                     break;
 
@@ -911,8 +916,8 @@ public class CommonRdbmsWriter
                     throw AddaxException.asAddaxException(
                             NOT_SUPPORT_TYPE,
                             "Not support the type: field name: " + bindingColumnNames[columnIndex]
-                                    + "The SQL type: " + bindingSqlTypes[columnIndex]
-                                    + "The Java type: " + bindingTypeNames[columnIndex]);
+                                    + ", The SQL type: " + bindingSqlTypes[columnIndex]
+                                    + ", The Java type: " + bindingTypeNames[columnIndex]);
             }
             return preparedStatement;
         }

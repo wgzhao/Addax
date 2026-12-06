@@ -117,9 +117,17 @@ public final class BitUtil
             throw AddaxException.asAddaxException(CONVERT_NOT_SUPPORT, "The bit value must not be null.");
         }
         String trimmed = bits.trim();
-        if (trimmed.isEmpty() || !trimmed.chars().allMatch(c -> c == '0' || c == '1')) {
+        int len = trimmed.length();
+        if (len == 0) {
             throw AddaxException.asAddaxException(CONVERT_NOT_SUPPORT,
                     "The value [" + bits + "] is not a bit value, only the characters 0 and 1 are accepted.");
+        }
+        for (int i = 0; i < len; i++) {
+            char c = trimmed.charAt(i);
+            if (c != '0' && c != '1') {
+                throw AddaxException.asAddaxException(CONVERT_NOT_SUPPORT,
+                        "The value [" + bits + "] is not a bit value, only the characters 0 and 1 are accepted.");
+            }
         }
         return new BigInteger(trimmed, 2);
     }
@@ -148,7 +156,8 @@ public final class BitUtil
     {
         checkWidth(value, precision);
         String bits = value.toString(2);
-        return "0".repeat(precision - bits.length()) + bits;
+        int pad = precision - bits.length();
+        return pad == 0 ? bits : "0".repeat(pad) + bits;
     }
 
     /**

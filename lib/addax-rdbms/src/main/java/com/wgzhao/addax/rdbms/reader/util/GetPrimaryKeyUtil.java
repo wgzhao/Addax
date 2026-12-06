@@ -49,6 +49,11 @@ import static com.wgzhao.addax.core.base.Key.USERNAME;
 public class GetPrimaryKeyUtil
 {
     private static final Logger LOG = LoggerFactory.getLogger(GetPrimaryKeyUtil.class);
+    private static final Set<JDBCType> NUMERIC_TYPES = Set.of(
+            JDBCType.SMALLINT, JDBCType.INTEGER, JDBCType.BIGINT,
+            JDBCType.FLOAT, JDBCType.REAL, JDBCType.DOUBLE,
+            JDBCType.DECIMAL, JDBCType.NUMERIC
+    );
 
     private GetPrimaryKeyUtil()
     {
@@ -74,9 +79,10 @@ public class GetPrimaryKeyUtil
         String password = readConf.getString(PASSWORD, null);
         String driverClass = readConf.getString(DRIVER_CLASS);
         String schema = null;
-        if (table.contains(".")) {
-            schema = table.split("\\.")[0];
-            table = table.split("\\.")[1];
+        int dotIndex = table.indexOf('.');
+        if (dotIndex >= 0) {
+            schema = table.substring(0, dotIndex);
+            table = table.substring(dotIndex + 1);
         }
 
         sql = getPrimaryKeyQuery(dataBaseType, schema, table, username);
@@ -113,24 +119,19 @@ public class GetPrimaryKeyUtil
         }
 
         LOG.warn("The table {} contains a multiply candidate keys. try to choose numeric type key if present", table);
-        JDBCType jdbcType;
-        Set<JDBCType> numericTypes = Set.of(JDBCType.SMALLINT, JDBCType.INTEGER, JDBCType.BIGINT, JDBCType.FLOAT, JDBCType.REAL, JDBCType.DOUBLE, JDBCType.DECIMAL, JDBCType.NUMERIC);
         for (String[] column : columns) {
-            // JDBCType not support INT type, it exists in MySQL
-            if ("INT".equals(column[1])) {
-                // better choice
+            String colType = column[1] == null ? "" : column[1].toUpperCase();
+            // JDBCType does not include INT (used by MySQL/SQLite)
+            if ("INT".equals(colType)) {
                 return column[0];
             }
             try {
-                jdbcType = JDBCType.valueOf(column[1]);
+                if (NUMERIC_TYPES.contains(JDBCType.valueOf(colType))) {
+                    return column[0];
+                }
             }
             catch (IllegalArgumentException e) {
                 LOG.warn("The column type {} does not map to JDBCType", column[1]);
-                continue;
-            }
-            if (numericTypes.contains(jdbcType)) {
-                // better choice
-                return column[0];
             }
         }
         // last choice
@@ -154,6 +155,9 @@ public class GetPrimaryKeyUtil
             return null;
         }
 
+        // Preserve whether Oracle table name was quoted before unquoting
+        boolean tableQuoted = tableName != null && tableName.length() >= 2
+                && tableName.startsWith("\"") && tableName.endsWith("\"");
         // unquote table name for databases that are case-insensitive unless quoted
         tableName = dataBaseType.unQuote(tableName);
         schema = dataBaseType.unQuote(schema);
@@ -220,9 +224,10 @@ public class GetPrimaryKeyUtil
                         """.formatted(schemaExpr, tableName);
             }
             case Oracle -> {
-                var normalizedSchema = schema == null ? username.toUpperCase() : schema.toUpperCase();
+                var ownerSource = schema != null ? schema : (username != null ? username : "");
+                var normalizedSchema = ownerSource.toUpperCase();
                 // Preserve exact case if quoted, otherwise convert to uppercase
-                var normalizedTableName = tableName.startsWith("\"") ? tableName : tableName.toUpperCase();
+                var normalizedTableName = tableQuoted ? tableName : tableName.toUpperCase();
                 yield """
                         SELECT acc.column_name, upper(cc.data_type) AS COLUMN_TYPE,
                         CASE WHEN ac.constraint_type = 'P' THEN 'PRI' ELSE 'UNI' END AS KEY_TYPE
