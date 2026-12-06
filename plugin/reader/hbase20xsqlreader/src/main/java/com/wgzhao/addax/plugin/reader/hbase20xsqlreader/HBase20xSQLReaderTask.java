@@ -54,10 +54,11 @@ import static com.wgzhao.addax.core.spi.ErrorCode.NOT_SUPPORT_TYPE;
 public class HBase20xSQLReaderTask
 {
     private static final Logger LOG = LoggerFactory.getLogger(HBase20xSQLReaderTask.class);
+    private static final int DEFAULT_FETCH_SIZE = 1000;
 
     private final Configuration readerConfig;
-    private int taskGroupId;
-    private int taskId;
+    private final int taskGroupId;
+    private final int taskId;
 
     /** Hbase20xsqlreadertask. */
     public HBase20xSQLReaderTask(Configuration config, int taskGroupId, int taskId)
@@ -77,95 +78,113 @@ public class HBase20xSQLReaderTask
                 readerConfig.getString(HBaseKey.SERIALIZATION_NAME, HBaseConstant.DEFAULT_SERIALIZATION));
         Statement statement = null;
         ResultSet resultSet = null;
+        PerfRecord queryPerfRecord = new PerfRecord(taskGroupId, taskId, PerfRecord.PHASE.SQL_QUERY);
         try {
-            long rsNextUsedTime = 0;
-            long lastTime = System.nanoTime();
             statement = conn.createStatement();
-            // 统计查询时间
-            PerfRecord queryPerfRecord = new PerfRecord(taskGroupId, taskId, PerfRecord.PHASE.SQL_QUERY);
+            statement.setFetchSize(DEFAULT_FETCH_SIZE);
             queryPerfRecord.start();
-
             resultSet = statement.executeQuery(querySql);
+            queryPerfRecord.end();
+
             ResultSetMetaData meta = resultSet.getMetaData();
             int columnNum = meta.getColumnCount();
-            // 统计的result_Next时间
+            int[] columnTypes = new int[columnNum + 1];
+            for (int i = 1; i <= columnNum; i++) {
+                columnTypes[i] = meta.getColumnType(i);
+            }
+
             PerfRecord allResultPerfRecord = new PerfRecord(taskGroupId, taskId, PerfRecord.PHASE.RESULT_NEXT_ALL);
             allResultPerfRecord.start();
+            long rsNextUsedTime = 0;
+            long lastTime = System.nanoTime();
 
             while (resultSet.next()) {
-                Record record = recordSender.createRecord();
                 rsNextUsedTime += (System.nanoTime() - lastTime);
+                Record record = recordSender.createRecord();
                 for (int i = 1; i <= columnNum; i++) {
-                    Column column = this.convertPhoenixValueToAddaxColumn(meta.getColumnType(i), resultSet.getObject(i));
+                    Column column = this.convertPhoenixValueToAddaxColumn(columnTypes[i], resultSet, i);
                     record.addColumn(column);
                 }
-                lastTime = System.nanoTime();
                 recordSender.sendToWriter(record);
+                lastTime = System.nanoTime();
             }
             allResultPerfRecord.end(rsNextUsedTime);
             LOG.info("Finished read record by Sql: [{}].", querySql);
         }
         catch (SQLException e) {
+            queryPerfRecord.end();
             throw AddaxException.asAddaxException(
-                    EXECUTE_FAIL, "查询Phoenix数据出现异常，请检查服务状态或与HBase管理员联系！", e);
+                    EXECUTE_FAIL, "Failed to query Phoenix via QueryServer.", e);
         }
         finally {
             helper.closeJdbc(conn, statement, resultSet);
         }
     }
 
-    private Column convertPhoenixValueToAddaxColumn(int sqlType, Object value)
+    private Column convertPhoenixValueToAddaxColumn(int sqlType, ResultSet rs, int index)
+            throws SQLException
     {
-        Column column;
-        if (value == null) {
-            return new StringColumn(null);
-        }
         switch (sqlType) {
             case Types.CHAR:
             case Types.VARCHAR:
-                column = new StringColumn((String) value);
-                break;
+            case Types.NCHAR:
+            case Types.NVARCHAR:
+            case Types.LONGVARCHAR:
+                return new StringColumn(rs.getString(index));
             case Types.BINARY:
             case Types.VARBINARY:
-                column = new BytesColumn((byte[]) value);
-                break;
-            case Types.BOOLEAN:
-                column = new BoolColumn((Boolean) value);
-                break;
-            case Types.INTEGER:
-                column = new LongColumn((Integer) value);
-                break;
+            case Types.LONGVARBINARY:
+                return new BytesColumn(rs.getBytes(index));
+            case Types.BOOLEAN: {
+                boolean value = rs.getBoolean(index);
+                return rs.wasNull() ? new BoolColumn((Boolean) null) : new BoolColumn(value);
+            }
             case Types.TINYINT:
-                column = new LongColumn(((Byte) value).longValue());
-                break;
             case Types.SMALLINT:
-                column = new LongColumn(((Short) value).longValue());
-                break;
+            case Types.INTEGER:
             case Types.BIGINT:
-                column = new LongColumn((Long) value);
-                break;
+            case HBaseConstant.TYPE_UNSIGNED_TINYINT:
+            case HBaseConstant.TYPE_UNSIGNED_SMALLINT:
+            case HBaseConstant.TYPE_UNSIGNED_INTEGER:
+            case HBaseConstant.TYPE_UNSIGNED_LONG: {
+                Object value = rs.getObject(index);
+                if (value == null) {
+                    return new LongColumn((Long) null);
+                }
+                return value instanceof Number n ? new LongColumn(n.longValue()) : new LongColumn(value.toString());
+            }
             case Types.FLOAT:
-                column = new DoubleColumn((Float.valueOf(value.toString())));
-                break;
-            case Types.DECIMAL:
-                column = new DoubleColumn((BigDecimal) value);
-                break;
+            case Types.REAL:
             case Types.DOUBLE:
-                column = new DoubleColumn((Double) value);
-                break;
+            case Types.NUMERIC:
+            case Types.DECIMAL: {
+                Object value = rs.getObject(index);
+                if (value == null) {
+                    return new DoubleColumn((Double) null);
+                }
+                if (value instanceof BigDecimal bd) {
+                    return new DoubleColumn(bd);
+                }
+                return new DoubleColumn(value.toString());
+            }
             case Types.DATE:
-                column = new DateColumn((Date) value);
-                break;
+            case HBaseConstant.TYPE_UNSIGNED_DATE: {
+                Date value = rs.getDate(index);
+                return value == null ? new DateColumn() : new DateColumn(value);
+            }
             case Types.TIME:
-                column = new DateColumn((Time) value);
-                break;
+            case HBaseConstant.TYPE_UNSIGNED_TIME: {
+                Time value = rs.getTime(index);
+                return value == null ? new DateColumn() : new DateColumn(value);
+            }
             case Types.TIMESTAMP:
-                column = new DateColumn((Timestamp) value);
-                break;
+            case HBaseConstant.TYPE_UNSIGNED_TIMESTAMP: {
+                Timestamp value = rs.getTimestamp(index);
+                return value == null ? new DateColumn() : new DateColumn(value);
+            }
             default:
                 throw AddaxException.asAddaxException(
-                        NOT_SUPPORT_TYPE, "遇到不可识别的phoenix类型，" + "sqlType :" + sqlType);
+                        NOT_SUPPORT_TYPE, "Unsupported Phoenix SQL type: " + sqlType);
         }
-        return column;
     }
 }

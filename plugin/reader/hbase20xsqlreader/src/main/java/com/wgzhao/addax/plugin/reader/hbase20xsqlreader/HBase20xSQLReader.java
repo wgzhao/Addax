@@ -34,14 +34,12 @@ public class HBase20xSQLReader
     public static class Job
             extends Reader.Job
     {
-        private Configuration originalConfig;
         private HBase20SQLReaderHelper readerHelper;
 
         @Override
         public void init()
         {
-            this.originalConfig = this.getPluginJobConf();
-            this.readerHelper = new HBase20SQLReaderHelper(this.originalConfig);
+            this.readerHelper = new HBase20SQLReaderHelper(this.getPluginJobConf());
             readerHelper.validateParameter();
         }
 
@@ -54,7 +52,9 @@ public class HBase20xSQLReader
         @Override
         public void destroy()
         {
-            // do nothing
+            if (readerHelper != null) {
+                readerHelper.close();
+            }
         }
     }
 
@@ -62,14 +62,12 @@ public class HBase20xSQLReader
     public static class Task
             extends Reader.Task
     {
-        private Configuration readerConfig;
         private HBase20xSQLReaderTask hbase20xSQLReaderTask;
 
         @Override
         public void init()
         {
-            this.readerConfig = super.getPluginJobConf();
-            hbase20xSQLReaderTask = new HBase20xSQLReaderTask(readerConfig, super.getTaskGroupId(), super.getTaskId());
+            hbase20xSQLReaderTask = new HBase20xSQLReaderTask(super.getPluginJobConf(), super.getTaskGroupId(), super.getTaskId());
         }
 
         @Override
