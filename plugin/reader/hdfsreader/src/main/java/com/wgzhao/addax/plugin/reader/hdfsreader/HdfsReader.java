@@ -28,6 +28,7 @@ import com.wgzhao.addax.storage.reader.StorageReaderUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -36,6 +37,7 @@ import java.util.Set;
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.EXECUTE_FAIL;
 import static com.wgzhao.addax.core.spi.ErrorCode.ILLEGAL_VALUE;
+import static com.wgzhao.addax.core.spi.ErrorCode.IO_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.NOT_SUPPORT_TYPE;
 import static com.wgzhao.addax.core.spi.ErrorCode.REQUIRED_VALUE;
 
@@ -199,9 +201,14 @@ public class HdfsReader
 
                 switch (specifiedFileType) {
                     case HdfsConstant.TEXT, HdfsConstant.CSV -> {
-                        var inputStream = dfsUtil.getInputStream(sourceFile);
-                        StorageReaderUtil.readFromStream(inputStream, sourceFile, taskConfig,
-                                recordSender, getTaskPluginCollector());
+                        try (var inputStream = dfsUtil.getInputStream(sourceFile)) {
+                            StorageReaderUtil.readFromStream(inputStream, sourceFile, taskConfig,
+                                    recordSender, getTaskPluginCollector());
+                        }
+                        catch (IOException e) {
+                            throw AddaxException.asAddaxException(IO_ERROR,
+                                    "Failed to close HDFS input stream for file [" + sourceFile + "].", e);
+                        }
                     }
                     case HdfsConstant.ORC ->
                             dfsUtil.orcFileStartRead(sourceFile, recordSender, getTaskPluginCollector());

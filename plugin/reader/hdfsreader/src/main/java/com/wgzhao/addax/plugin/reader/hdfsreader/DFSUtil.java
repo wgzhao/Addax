@@ -20,10 +20,7 @@
 package com.wgzhao.addax.plugin.reader.hdfsreader;
 
 import com.alibaba.fastjson2.JSON;
-import com.alibaba.fastjson2.JSONObject;
 import com.alibaba.fastjson2.JSONWriter;
-import com.google.common.base.Splitter;
-import com.google.common.collect.Iterables;
 import com.wgzhao.addax.core.base.Constant;
 import com.wgzhao.addax.core.base.Key;
 import com.wgzhao.addax.core.element.ColumnEntry;
@@ -89,11 +86,13 @@ public class DFSUtil
         this.columns = StorageReaderUtil.getListColumnEntry(taskConfig, COLUMN);
         this.nullFormat = taskConfig.getString(NULL_FORMAT);
         Configuration hadoopSiteParams = taskConfig.getConfiguration(Key.HADOOP_CONFIG);
-        JSONObject hadoopSiteParamsAsJsonObject = JSON.parseObject(taskConfig.getString(Key.HADOOP_CONFIG));
         if (null != hadoopSiteParams) {
             Set<String> paramKeys = hadoopSiteParams.getKeys();
             for (String each : paramKeys) {
-                hadoopConf.set(each, hadoopSiteParamsAsJsonObject.getString(each));
+                String value = hadoopSiteParams.getString(each);
+                if (value != null) {
+                    hadoopConf.set(each, value);
+                }
             }
         }
 
@@ -103,36 +102,42 @@ public class DFSUtil
 
         hadoopConf.set(HdfsConstant.HDFS_DEFAULT_KEY, taskConfig.getString(Key.DEFAULT_FS));
 
-        //是否有Kerberos认证
         this.haveKerberos = taskConfig.getBool(Key.HAVE_KERBEROS, false);
         if (haveKerberos) {
             this.kerberosKeytabFilePath = taskConfig.getString(Key.KERBEROS_KEYTAB_FILE_PATH);
             this.kerberosPrincipal = taskConfig.getString(Key.KERBEROS_PRINCIPAL);
             this.hadoopConf.set(HdfsConstant.HADOOP_SECURITY_AUTHENTICATION_KEY, "kerberos");
-            // fix Failed to specify server's Kerberos principal name
             String KEY_PRINCIPAL = "dfs.namenode.kerberos.principal";
             if (Objects.equals(hadoopConf.get(KEY_PRINCIPAL, ""), "")) {
-                // get REALM
-                String serverPrincipal = "nn/_HOST@" + Iterables.get(Splitter.on('@').split(this.kerberosPrincipal), 1);
+                int atIdx = this.kerberosPrincipal == null ? -1 : this.kerberosPrincipal.indexOf('@');
+                if (atIdx < 0 || atIdx == this.kerberosPrincipal.length() - 1) {
+                    throw AddaxException.asAddaxException(CONFIG_ERROR,
+                            "Invalid kerberosPrincipal [" + this.kerberosPrincipal + "]: missing '@REALM'.");
+                }
+                String serverPrincipal = "nn/_HOST@" + this.kerberosPrincipal.substring(atIdx + 1);
                 hadoopConf.set(KEY_PRINCIPAL, serverPrincipal);
             }
         }
         this.kerberosAuthentication(this.kerberosPrincipal, this.kerberosKeytabFilePath);
 
-        // fix com.alibaba.fastjson2.JSONException: level too large : 2048
-        LOG.debug("hadoopConfig details:{}", JSON.toJSONString(this.hadoopConf, JSONWriter.Feature.ReferenceDetection));
+        if (LOG.isDebugEnabled()) {
+            // fix com.alibaba.fastjson2.JSONException: level too large : 2048
+            LOG.debug("hadoopConfig details:{}", JSON.toJSONString(this.hadoopConf, JSONWriter.Feature.ReferenceDetection));
+        }
     }
 
     private void kerberosAuthentication(String kerberosPrincipal, String kerberosKeytabFilePath)
     {
         if (haveKerberos && StringUtils.isNotBlank(kerberosPrincipal) && StringUtils.isNotBlank(kerberosKeytabFilePath)) {
-            UserGroupInformation.setConfiguration(hadoopConf);
-            try {
-                UserGroupInformation.loginUserFromKeytab(kerberosPrincipal, kerberosKeytabFilePath);
-            }
-            catch (Exception e) {
-                String message = String.format("Kerberos auth failed with %s using %s", kerberosPrincipal, kerberosKeytabFilePath);
-                throw AddaxException.asAddaxException(LOGIN_ERROR, message, e);
+            synchronized (DFSUtil.class) {
+                UserGroupInformation.setConfiguration(hadoopConf);
+                try {
+                    UserGroupInformation.loginUserFromKeytab(kerberosPrincipal, kerberosKeytabFilePath);
+                }
+                catch (Exception e) {
+                    String message = String.format("Kerberos auth failed with %s using %s", kerberosPrincipal, kerberosKeytabFilePath);
+                    throw AddaxException.asAddaxException(LOGIN_ERROR, message, e);
+                }
             }
         }
     }
@@ -178,12 +183,11 @@ public class DFSUtil
             FileSystem hdfs = FileSystem.get(hadoopConf);
             if (hdfsPath.contains("*") || hdfsPath.contains("?")) {
                 Path path = new Path(hdfsPath);
-                FileStatus[] stats = hdfs.globStatus(path);
+                FileStatus[] stats = hdfs.globStatus(path, hiddenFileFilter);
+                if (stats == null) {
+                    return;
+                }
                 for (FileStatus f : stats) {
-                    if (f.getPath().getName().startsWith(".")) {
-                        LOG.warn("The  [{}] is a hidden directory or file, ignore it.", f.getPath());
-                        continue;
-                    }
                     if (f.isFile()) {
                         addSourceFileIfNotEmpty(f);
                     }
@@ -284,23 +288,16 @@ public class DFSUtil
     {
         LOG.info("Begin to read the sequence file [{}].", sourceSequenceFilePath);
 
-        // Resolve the column layout once per file; doing it per record (as the removed
-        // Configuration-based entry point did) deserializes the same JSON config on
-        // every row and dominates the read cost on large sequence files.
-        List<ColumnEntry> columns = StorageReaderUtil.getListColumnEntry(readerSliceConfig, Key.COLUMN);
-        String nullFormat = readerSliceConfig.getString(Key.NULL_FORMAT);
         char fieldDelimiter = readerSliceConfig.getChar(Key.FIELD_DELIMITER, Constant.DEFAULT_FIELD_DELIMITER);
 
         Path seqFilePath = new Path(sourceSequenceFilePath);
         try (SequenceFile.Reader reader = new SequenceFile.Reader(this.hadoopConf, SequenceFile.Reader.file(seqFilePath))) {
-            //获取SequenceFile.Reader实例
-            //获取key 与 value
             Writable key = (Writable) ReflectionUtils.newInstance(reader.getKeyClass(), this.hadoopConf);
             Text value = new Text();
             while (reader.next(key, value)) {
                 String record = value.toString();
                 if (StringUtils.isNotBlank(record)) {
-                    StorageReaderUtil.transportOneRecord(recordSender, columns, record, fieldDelimiter, nullFormat,
+                    StorageReaderUtil.transportOneRecord(recordSender, this.columns, record, fieldDelimiter, this.nullFormat,
                             taskPluginCollector);
                 }
             }
