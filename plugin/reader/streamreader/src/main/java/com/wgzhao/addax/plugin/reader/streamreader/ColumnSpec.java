@@ -31,18 +31,18 @@ import com.wgzhao.addax.core.element.StringColumn;
 import com.wgzhao.addax.core.element.TimestampColumn;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.util.Configuration;
-import org.apache.commons.lang3.RandomStringUtils;
+import com.wgzhao.addax.plugin.reader.streamreader.util.CommonUtil;
 import org.apache.commons.lang3.StringUtils;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.time.DateTimeException;
-import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoField;
 import java.time.temporal.ChronoUnit;
@@ -116,9 +116,9 @@ public record ColumnSpec(Type type, Rule rule)
      * A date sequence of a {@link Type#DATE} column, the value is
      * {@code base + n * step * unit}, where {@code n} is the ordinal of the record inside the whole job.
      *
-     * @param baseMillis the start date, in epoch milliseconds
+     * @param base the start date-time in the system default time zone
      */
-    public record DateIncrement(long baseMillis, long step, ChronoUnit unit) implements Rule
+    public record DateIncrement(ZonedDateTime base, long step, ChronoUnit unit) implements Rule
     {
     }
 
@@ -260,7 +260,11 @@ public record ColumnSpec(Type type, Rule rule)
 
     private static ConstantValue constantValue(Type type, String dateFormat, String value)
     {
-        return new ConstantValue(value, Type.DATE == type ? parseDate(value, dateFormat).getTime() : 0L);
+        // "null" denotes SQL NULL and must not be parsed as a date literal
+        long dateMillis = Type.DATE == type && !NULL_VALUE.equals(value)
+                ? parseDateTime(value, dateFormat).toInstant().toEpochMilli()
+                : 0L;
+        return new ConstantValue(value, dateMillis);
     }
 
     private static String dateFormat(Configuration column, Type type)
@@ -287,8 +291,7 @@ public record ColumnSpec(Type type, Rule rule)
             return new LongColumn(increment.start() + ordinal * increment.step());
         }
         if (this.rule instanceof DateIncrement increment) {
-            Date date = Date.from(Instant.ofEpochMilli(increment.baseMillis())
-                    .atZone(ZoneId.systemDefault())
+            Date date = Date.from(increment.base()
                     .plus(ordinal * increment.step(), increment.unit())
                     .toInstant());
             return new DateColumn(date);
@@ -318,11 +321,10 @@ public record ColumnSpec(Type type, Rule rule)
     private Column randomColumn(Random random, RandomGenerator rng)
     {
         return switch (this.type) {
-            case STRING -> new StringColumn(RandomStringUtils.insecure().nextAlphanumeric(nextLength(random, rng)));
-            case BYTES -> new BytesColumn(RandomStringUtils.insecure().nextAlphanumeric(nextLength(random, rng))
-                    .getBytes(StandardCharsets.UTF_8));
+            case STRING -> new StringColumn(CommonUtil.randomAlphanumeric(rng, nextLength(random, rng)));
+            case BYTES -> new BytesColumn(CommonUtil.randomAlphanumericBytes(rng, nextLength(random, rng)));
             case LONG -> new LongColumn(rng.nextLong(random.min(), random.max() + 1));
-            case DOUBLE -> new DoubleColumn(nextDouble(random, rng));
+            case DOUBLE -> nextDoubleColumn(random, rng);
             case DATE -> new DateColumn(new Date(rng.nextLong(random.min(), random.max() + 1)));
             case BOOL -> new BoolColumn(nextBool(random, rng));
             // the configured bounds are meaningless for a timestamp, a reasonable range is used instead
@@ -335,13 +337,13 @@ public record ColumnSpec(Type type, Rule rule)
         return (int) rng.nextLong(random.min(), random.max() + 1);
     }
 
-    private static double nextDouble(Random random, RandomGenerator rng)
+    private static DoubleColumn nextDoubleColumn(Random random, RandomGenerator rng)
     {
         double value = rng.nextDouble(random.min(), random.max() + 1);
-        if (random.scale() > 0) {
-            return BigDecimal.valueOf(value).setScale(random.scale(), RoundingMode.HALF_UP).doubleValue();
+        if (random.scale() >= 0) {
+            return new DoubleColumn(BigDecimal.valueOf(value).setScale(random.scale(), RoundingMode.HALF_UP));
         }
-        return value;
+        return new DoubleColumn(value);
     }
 
     private static boolean nextBool(Random random, RandomGenerator rng)
@@ -382,8 +384,8 @@ public record ColumnSpec(Type type, Rule rule)
         long min;
         long max;
         if (Type.DATE == type) {
-            min = parseDate(fields[0].trim(), dateFormat).getTime();
-            max = parseDate(fields[1].trim(), dateFormat).getTime();
+            min = parseDateTime(fields[0].trim(), dateFormat).toInstant().toEpochMilli();
+            max = parseDateTime(fields[1].trim(), dateFormat).toInstant().toEpochMilli();
         }
         else {
             min = parseLong(fields[0], StreamConstant.RANDOM);
@@ -449,7 +451,7 @@ public record ColumnSpec(Type type, Rule rule)
             ChronoUnit unit = 3 == fields.length && StringUtils.isNotBlank(fields[2])
                     ? parseUnit(fields[2])
                     : ChronoUnit.DAYS;
-            return new DateIncrement(parseDate(fields[0].trim(), dateFormat).getTime(), step, unit);
+            return new DateIncrement(parseDateTime(fields[0].trim(), dateFormat), step, unit);
         }
         throw AddaxException.asAddaxException(NOT_SUPPORT_TYPE,
                 String.format("The %s type can not support the increment function.", type));
@@ -476,7 +478,7 @@ public record ColumnSpec(Type type, Rule rule)
         }
     }
 
-    private static Date parseDate(String value, String dateFormat)
+    private static ZonedDateTime parseDateTime(String value, String dateFormat)
     {
         try {
             TemporalAccessor parsed = DateTimeFormatter.ofPattern(dateFormat).parse(value);
@@ -488,9 +490,9 @@ public record ColumnSpec(Type type, Rule rule)
                         value, dateFormat));
             }
             LocalDateTime dateTime = LocalDateTime.of(LocalDate.from(parsed), null == time ? LocalTime.MIDNIGHT : time);
-            return Date.from(dateTime.atZone(ZoneId.systemDefault()).toInstant());
+            return dateTime.atZone(ZoneId.systemDefault());
         }
-        catch (DateTimeException e) {
+        catch (DateTimeException | IllegalArgumentException e) {
             throw AddaxException.asAddaxException(ILLEGAL_VALUE,
                     String.format("The date value [%s] does not match the date format [%s].", value, dateFormat), e);
         }

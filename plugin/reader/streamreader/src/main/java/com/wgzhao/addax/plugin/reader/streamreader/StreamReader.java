@@ -20,6 +20,7 @@
 package com.wgzhao.addax.plugin.reader.streamreader;
 
 import com.wgzhao.addax.core.base.Key;
+import com.wgzhao.addax.core.element.Column;
 import com.wgzhao.addax.core.element.Record;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordSender;
@@ -173,7 +174,7 @@ public class StreamReader
         /** The total number of slices of the job. */
         private int sliceCount;
 
-        /** True when every column of the record is a constant, the record is built only once. */
+        /** True when every column of the record is a constant, so columns can be built once and reused. */
         private boolean fixedValue;
 
         // SplittableRandom is in java.base; jdk.random is missing from jlink-trimmed JREs.
@@ -197,8 +198,14 @@ public class StreamReader
         public void startRead(RecordSender recordSender)
         {
             if (this.fixedValue) {
-                Record record = buildOneRecord(recordSender, 0L);
+                Column[] constantColumns = buildConstantColumns();
                 for (long i = 0; i < this.sliceRecordCount; i++) {
+                    // Allocate a fresh Record per row because transformers mutate Record in place
+                    // while downstream writer threads concurrently consume previously enqueued rows.
+                    Record record = recordSender.createRecord();
+                    for (Column column : constantColumns) {
+                        record.addColumn(column);
+                    }
                     recordSender.sendToWriter(record);
                 }
                 return;
@@ -209,6 +216,24 @@ public class StreamReader
                 recordSender.sendToWriter(buildOneRecord(recordSender, ordinal));
                 ordinal += this.sliceCount;
             }
+        }
+
+        private Column[] buildConstantColumns()
+        {
+            Column[] constantColumns = new Column[this.columns.size()];
+            try {
+                for (int i = 0; i < this.columns.size(); i++) {
+                    constantColumns[i] = this.columns.get(i).toColumn(0L, this.rng);
+                }
+            }
+            catch (AddaxException e) {
+                throw e;
+            }
+            catch (Exception e) {
+                throw AddaxException.asAddaxException(ILLEGAL_VALUE,
+                        "Failed to build record.", e);
+            }
+            return constantColumns;
         }
 
         @Override

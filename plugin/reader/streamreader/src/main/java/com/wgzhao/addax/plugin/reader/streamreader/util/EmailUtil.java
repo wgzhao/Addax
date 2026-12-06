@@ -21,8 +21,6 @@
 
 package com.wgzhao.addax.plugin.reader.streamreader.util;
 
-import org.apache.commons.lang3.RandomStringUtils;
-
 import java.util.random.RandomGenerator;
 
 /** Email Util. */
@@ -39,7 +37,7 @@ public final class EmailUtil
     /** Nextemail. */
     public static String nextEmail(RandomGenerator rng)
     {
-        return RandomStringUtils.insecure().nextAlphanumeric(rng.nextInt(3, USER_LENGTH))
+        return CommonUtil.randomAlphanumeric(rng, rng.nextInt(3, USER_LENGTH))
                 + "@"
                 + CommonUtil.randChoose(rng, EMAIL_DOMAIN);
     }

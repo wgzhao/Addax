@@ -72,9 +72,9 @@ public enum Generator
     /** A job title. */
     JOB(Type.STRING, rng -> new StringColumn(JobUtil.nextJob(rng))),
     /** A latitude in [-90, 90) with 7 decimal places, also known as {@code lat}. */
-    LATITUDE(Type.DOUBLE, rng -> new DoubleColumn(GeoUtil.latitude(rng).doubleValue())),
+    LATITUDE(Type.DOUBLE, rng -> new DoubleColumn(GeoUtil.latitude(rng))),
     /** A longitude in [-180, 180) with 7 decimal places, also known as {@code lng}. */
-    LONGITUDE(Type.DOUBLE, rng -> new DoubleColumn(GeoUtil.longitude(rng).doubleValue())),
+    LONGITUDE(Type.DOUBLE, rng -> new DoubleColumn(GeoUtil.longitude(rng))),
     /** A domestic name. */
     NAME(Type.STRING, rng -> new StringColumn(PersonUtil.nextName(rng))),
     /** A domestic mobile phone number. */

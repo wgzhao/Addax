@@ -333,6 +333,9 @@ public final class IdCardUtil
     private static final char[] FEMALE_NUM = {'0', '2', '4', '6', '8'};
     private static final char[] MALE_NUM = {'1', '3', '5', '7', '9'};
 
+    private static final int[] WEIGHTS = {7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2};
+    private static final char[] CHECK_CODES = {'1', '0', 'X', '9', '8', '7', '6', '5', '4', '3', '2'};
+
     private static final DateTimeFormatter BIRTH_FORMAT = DateTimeFormatter.ofPattern("yyyyMMdd");
 
     private static LocalDate randomBirth(RandomGenerator rng)
@@ -347,21 +350,15 @@ public final class IdCardUtil
      * ID Card checksum
      *
      * @param s id card without checksum
-     * @return checksum
+     * @return checksum character
      */
-    private static String checkSum(String s)
+    private static char checkSum(CharSequence s)
     {
-        int[] c = {7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2};
-        char[] r = {'1', '0', 'X', '9', '8', '7', '6', '5', '4', '3', '2'};
-        int[] n = new int[17];
-        int result = 0;
-        for (int i = 0; i < n.length; i++) {
-            n[i] = Integer.parseInt(s.charAt(i) + "");
+        int sum = 0;
+        for (int i = 0; i < WEIGHTS.length; i++) {
+            sum += WEIGHTS[i] * (s.charAt(i) - '0');
         }
-        for (int i = 0; i < n.length; i++) {
-            result += c[i] * n[i];
-        }
-        return r[result % 11] + "";
+        return CHECK_CODES[sum % 11];
     }
 
     /** Nextidcard. */
@@ -370,12 +367,12 @@ public final class IdCardUtil
         StringBuilder sb = new StringBuilder(18);
         // the 6 digits area code, the 8 digits birthday and a 3 digits sequence code
         sb.append(CommonUtil.randChoose(rng, AREA_CODES));
-        sb.append(BIRTH_FORMAT.format(randomBirth(rng)));
-        sb.append(rng.nextInt(0, 10)).append(rng.nextInt(0, 10));
+        BIRTH_FORMAT.formatTo(randomBirth(rng), sb);
+        sb.append((char) ('0' + rng.nextInt(10))).append((char) ('0' + rng.nextInt(10)));
         // the 17th digit is the last digit of the sequence code and encodes the gender
         char[] gender = rng.nextBoolean() ? MALE_NUM : FEMALE_NUM;
         sb.append(gender[rng.nextInt(gender.length)]);
-        sb.append(checkSum(sb.toString()));
+        sb.append(checkSum(sb));
         return sb.toString();
     }
 }

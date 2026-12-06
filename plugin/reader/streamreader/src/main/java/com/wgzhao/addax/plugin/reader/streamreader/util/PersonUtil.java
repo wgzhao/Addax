@@ -66,14 +66,7 @@ public final class PersonUtil
     /** Nextname. */
     public static String nextName(RandomGenerator rng)
     {
-        StringBuilder sb = new StringBuilder();
-        sb.append(CommonUtil.randChoose(rng, LAST_NAMES));
-        if (rng.nextDouble() < FEMALE_RATIO) {
-            sb.append(CommonUtil.randChoose(rng, FIRST_NAMES_FEMALE));
-        }
-        else {
-            sb.append(CommonUtil.randChoose(rng, FIRST_NAMES_MALE));
-        }
-        return sb.toString();
+        String[] firstNames = rng.nextDouble() < FEMALE_RATIO ? FIRST_NAMES_FEMALE : FIRST_NAMES_MALE;
+        return CommonUtil.randChoose(rng, LAST_NAMES) + CommonUtil.randChoose(rng, firstNames);
     }
 }

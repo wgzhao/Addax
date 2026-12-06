@@ -21,8 +21,6 @@
 
 package com.wgzhao.addax.plugin.reader.streamreader.util;
 
-import org.apache.commons.lang3.RandomStringUtils;
-
 import java.util.random.RandomGenerator;
 
 /** Phone Util. */
@@ -44,6 +42,6 @@ public final class PhoneUtil
     /** Nextphonenumber. */
     public static String nextPhoneNumber(RandomGenerator rng)
     {
-        return CommonUtil.randChoose(rng, PHONE_NUMBER_PREFIXES) + RandomStringUtils.insecure().nextNumeric(8);
+        return CommonUtil.randChoose(rng, PHONE_NUMBER_PREFIXES) + CommonUtil.randomNumeric(rng, 8);
     }
 }

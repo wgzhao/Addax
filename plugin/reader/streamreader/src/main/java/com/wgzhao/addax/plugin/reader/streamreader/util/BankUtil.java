@@ -21,8 +21,6 @@
 
 package com.wgzhao.addax.plugin.reader.streamreader.util;
 
-import org.apache.commons.lang3.RandomStringUtils;
-
 import java.util.random.RandomGenerator;
 
 /**
@@ -74,24 +72,20 @@ public final class BankUtil
      */
     public static String nextBank(RandomGenerator rng)
     {
-        return BANKS[rng.nextInt(BANKS.length)];
+        return CommonUtil.randChoose(rng, BANKS);
     }
 
     /** Nextdebitcard. */
     public static String nextDebitCard(RandomGenerator rng)
     {
-        StringBuilder sb = new StringBuilder();
-        sb.append(CommonUtil.randChoose(rng, DEBIT_CARD_PREFIXES));
-        sb.append(RandomStringUtils.insecure().nextNumeric(DEBIT_CARD_LENGTH - sb.length()));
-        return sb.toString();
+        String prefix = CommonUtil.randChoose(rng, DEBIT_CARD_PREFIXES);
+        return prefix + CommonUtil.randomNumeric(rng, DEBIT_CARD_LENGTH - prefix.length());
     }
 
     /** Nextcreditcard. */
     public static String nextCreditCard(RandomGenerator rng)
     {
-        StringBuilder sb = new StringBuilder();
-        sb.append(CommonUtil.randChoose(rng, CREDIT_CARD_PREFIXES));
-        sb.append(RandomStringUtils.insecure().nextNumeric(CREDIT_CARD_LENGTH - sb.length()));
-        return sb.toString();
+        String prefix = CommonUtil.randChoose(rng, CREDIT_CARD_PREFIXES);
+        return prefix + CommonUtil.randomNumeric(rng, CREDIT_CARD_LENGTH - prefix.length());
     }
 }

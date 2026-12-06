@@ -21,8 +21,6 @@
 
 package com.wgzhao.addax.plugin.reader.streamreader.util;
 
-import org.apache.commons.lang3.RandomStringUtils;
-
 import java.util.random.RandomGenerator;
 
 /** Stock Util. */
@@ -41,7 +39,7 @@ public final class StockUtil
     /** Nextstockcode. */
     public static String nextStockCode(RandomGenerator rng)
     {
-        return CommonUtil.randChoose(rng, CODE_PREFIXES) + RandomStringUtils.insecure().nextNumeric(4);
+        return CommonUtil.randChoose(rng, CODE_PREFIXES) + CommonUtil.randomNumeric(rng, 4);
     }
 
     /** Nextstockaccount. */

@@ -32,6 +32,9 @@ import java.util.random.RandomGenerator;
  */
 public final class CommonUtil
 {
+    private static final char[] ALPHANUMERIC =
+            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".toCharArray();
+
     private CommonUtil() {}
 
     /**
@@ -46,13 +49,16 @@ public final class CommonUtil
      */
     public static String randomDigitalString(RandomGenerator rng, int length)
     {
-        return randomDigitalString(rng, length, 0, 10);
+        if (length < 1) {
+            return null;
+        }
+        return randomNumeric(rng, length);
     }
 
     /** Randomdigitalstring. */
     public static String randomDigitalString(RandomGenerator rng, int length, int origin, int bound)
     {
-        if (length < 1 || bound < origin) {
+        if (length < 1 || bound <= origin) {
             return null;
         }
         StringBuilder sb = new StringBuilder(length);
@@ -62,32 +68,47 @@ public final class CommonUtil
         return sb.toString();
     }
 
+    /** Generate a random ASCII decimal digit string using the caller's generator. */
+    public static String randomNumeric(RandomGenerator rng, int length)
+    {
+        if (length <= 0) {
+            return "";
+        }
+        char[] buf = new char[length];
+        for (int i = 0; i < length; i++) {
+            buf[i] = (char) ('0' + rng.nextInt(10));
+        }
+        return new String(buf);
+    }
+
+    /** Generate a random ASCII alphanumeric string using the caller's generator. */
+    public static String randomAlphanumeric(RandomGenerator rng, int length)
+    {
+        if (length <= 0) {
+            return "";
+        }
+        char[] buf = new char[length];
+        for (int i = 0; i < length; i++) {
+            buf[i] = ALPHANUMERIC[rng.nextInt(ALPHANUMERIC.length)];
+        }
+        return new String(buf);
+    }
+
+    /** Generate random ASCII alphanumeric bytes directly without intermediate String encoding. */
+    public static byte[] randomAlphanumericBytes(RandomGenerator rng, int length)
+    {
+        if (length <= 0) {
+            return new byte[0];
+        }
+        byte[] buf = new byte[length];
+        for (int i = 0; i < length; i++) {
+            buf[i] = (byte) ALPHANUMERIC[rng.nextInt(ALPHANUMERIC.length)];
+        }
+        return buf;
+    }
+
     /** Randchoose. */
     public static String randChoose(RandomGenerator rng, String[] container)
-    {
-        return container[rng.nextInt(container.length)];
-    }
-
-    /** Randchoose. */
-    public static int randChoose(RandomGenerator rng, int[] container)
-    {
-        return container[rng.nextInt(container.length)];
-    }
-
-    /** Randchoose. */
-    public static long randChoose(RandomGenerator rng, long[] container)
-    {
-        return container[rng.nextInt(container.length)];
-    }
-
-    /** Randchoose. */
-    public static double randChoose(RandomGenerator rng, double[] container)
-    {
-        return container[rng.nextInt(container.length)];
-    }
-
-    /** Randchoose. */
-    public static String[] randChoose(RandomGenerator rng, String[][] container)
     {
         return container[rng.nextInt(container.length)];
     }
