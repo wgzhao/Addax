@@ -44,9 +44,9 @@ public class SubCommonRdbmsReader
     {
 
         /** Task. */
-        public Task(DataBaseType dataBaseType)
+        public Task(DataBaseType dataBaseType, int taskGroupId, int taskId)
         {
-            super(dataBaseType);
+            super(dataBaseType, taskGroupId, taskId);
         }
     }
 

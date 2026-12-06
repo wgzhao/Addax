@@ -27,6 +27,7 @@ import com.wgzhao.addax.core.util.Configuration;
 import com.wgzhao.addax.rdbms.reader.CommonRdbmsReader;
 import com.wgzhao.addax.rdbms.util.DBUtil;
 import com.wgzhao.addax.rdbms.util.DataBaseType;
+import org.apache.commons.lang3.StringUtils;
 
 import java.util.Arrays;
 import java.util.List;
@@ -34,6 +35,7 @@ import java.util.List;
 import static com.wgzhao.addax.core.base.Constant.DEFAULT_FETCH_SIZE;
 import static com.wgzhao.addax.core.base.Key.CONNECTION;
 import static com.wgzhao.addax.core.base.Key.FETCH_SIZE;
+import static com.wgzhao.addax.core.spi.ErrorCode.ILLEGAL_VALUE;
 import static com.wgzhao.addax.core.spi.ErrorCode.REQUIRED_VALUE;
 
 /** Rdbms Reader. */
@@ -57,7 +59,7 @@ public class RdbmsReader
             int fetchSize = this.originalConfig.getInt(FETCH_SIZE, DEFAULT_FETCH_SIZE);
             if (fetchSize < 1) {
                 throw AddaxException.asAddaxException(
-                        REQUIRED_VALUE, "The fetchSize can not be less than 1");
+                        ILLEGAL_VALUE, "The fetchSize can not be less than 1");
             }
             this.originalConfig.set(FETCH_SIZE, fetchSize);
             Configuration connection = this.originalConfig.getConfiguration(CONNECTION);
@@ -66,13 +68,25 @@ public class RdbmsReader
             }
             if (DBUtil.resolveDriverClass(this.originalConfig) == null) {
                 // guess the jdbc driver name from the jdbc url when no driver is configured
-                final String jdbcType = connection.getString(Key.JDBC_URL).split(":")[1];
-                Arrays.stream(DataBaseType.values()).filter(
-                        dataBaseType -> dataBaseType.getTypeName().equals(jdbcType)).findFirst().ifPresent(dataBaseType ->
-                        this.originalConfig.set(Key.DRIVER_CLASS, dataBaseType.getDriverClassName()));
+                String jdbcUrl = connection.getString(Key.JDBC_URL);
+                if (StringUtils.isNotBlank(jdbcUrl)) {
+                    String[] parts = jdbcUrl.split(":");
+                    if (parts.length > 1) {
+                        final String jdbcType = parts[1];
+                        Arrays.stream(DataBaseType.values()).filter(
+                                dataBaseType -> dataBaseType.getTypeName().equals(jdbcType)).findFirst().ifPresent(dataBaseType ->
+                                this.originalConfig.set(Key.DRIVER_CLASS, dataBaseType.getDriverClassName()));
+                    }
+                }
             }
             this.commonRdbmsReaderMaster = new SubCommonRdbmsReader.Job(DATABASE_TYPE);
             this.originalConfig = this.commonRdbmsReaderMaster.init(this.originalConfig);
+        }
+
+        @Override
+        public void preCheck()
+        {
+            this.commonRdbmsReaderMaster.preCheck(this.originalConfig, DATABASE_TYPE);
         }
 
         @Override
@@ -106,7 +120,7 @@ public class RdbmsReader
         public void init()
         {
             this.readerSliceConfig = getPluginJobConf();
-            this.commonRdbmsReaderSlave = new SubCommonRdbmsReader.Task(DATABASE_TYPE);
+            this.commonRdbmsReaderSlave = new SubCommonRdbmsReader.Task(DATABASE_TYPE, getTaskGroupId(), getTaskId());
             this.commonRdbmsReaderSlave.init(this.readerSliceConfig);
         }
 
