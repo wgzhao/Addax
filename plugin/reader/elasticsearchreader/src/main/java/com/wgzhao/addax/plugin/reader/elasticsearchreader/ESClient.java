@@ -19,10 +19,6 @@
 
 package com.wgzhao.addax.plugin.reader.elasticsearchreader;
 
-import com.google.gson.Gson;
-import com.google.gson.JsonElement;
-import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
 import io.searchbox.action.Action;
 import io.searchbox.client.JestClient;
 import io.searchbox.client.JestClientFactory;
@@ -33,19 +29,15 @@ import io.searchbox.core.Search;
 import io.searchbox.core.SearchResult;
 import io.searchbox.core.SearchScroll;
 import io.searchbox.indices.IndicesExists;
-import io.searchbox.indices.aliases.AddAliasMapping;
-import io.searchbox.indices.aliases.AliasMapping;
-import io.searchbox.indices.aliases.GetAliases;
-import io.searchbox.indices.aliases.ModifyAliases;
-import io.searchbox.indices.aliases.RemoveAliasMapping;
 import io.searchbox.params.SearchType;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.http.HttpHost;
+import org.apache.http.client.utils.URIUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.util.ArrayList;
+import java.net.URI;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -59,12 +51,6 @@ public class ESClient
     private static final Logger log = LoggerFactory.getLogger(ESClient.class);
 
     private JestClient jestClient;
-
-    /** Returns the client. */
-    public JestClient getClient()
-    {
-        return jestClient;
-    }
 
     /** Createclient. */
     public void createClient(String endpoint,
@@ -89,11 +75,10 @@ public class ESClient
 
         if (!user.isEmpty() && !passwd.isEmpty()) {
             httpClientConfig.defaultCredentials(user, passwd);
-            // HttpHost.create parses scheme, host and port out of the endpoint. The plain
-            // HttpHost(String) constructor keeps the whole url as the host name, and the
-            // credentials are then cached under a host the requests never match, so the
-            // client falls back to answering a 401 challenge instead of authenticating up front.
-            httpClientConfig.setPreemptiveAuth(HttpHost.create(endpoint));
+            // URIUtils.extractHost handles trailing slashes and path prefixes, whereas HttpHost.create
+            // splits on ':' and fails with IllegalArgumentException on URLs like http://host:9200/
+            HttpHost targetHost = URIUtils.extractHost(URI.create(endpoint));
+            httpClientConfig.setPreemptiveAuth(targetHost != null ? targetHost : HttpHost.create(endpoint));
         }
 
         factory.setHttpClientConfig(httpClientConfig.build());
@@ -140,7 +125,7 @@ public class ESClient
                 .setSearchType(searchType)
                 .addIndex(index)
                 .setHeader(headers);
-        for (String column: columns) {
+        for (String column : columns) {
             searchBuilder.addSourceIncludePattern(column);
         }
         if (StringUtils.isNotBlank(scroll)) {
@@ -185,57 +170,6 @@ public class ESClient
             }
         }
         return rst;
-    }
-
-    /** Returns the status. */
-    public Integer getStatus(JestResult rst)
-    {
-        JsonObject jsonObject = rst.getJsonObject();
-        if (jsonObject.has("status")) {
-            return jsonObject.get("status").getAsInt();
-        }
-        return 600;
-    }
-
-    /** Checks whether the bulkresult condition holds. */
-    public boolean isBulkResult(JestResult rst)
-    {
-        JsonObject jsonObject = rst.getJsonObject();
-        return jsonObject.has("items");
-    }
-
-    /** Alias. */
-    public boolean alias(String indexName, String aliasName, boolean needClean)
-            throws IOException
-    {
-        GetAliases getAliases = new GetAliases.Builder().addIndex(aliasName).build();
-        AliasMapping addAliasMapping = new AddAliasMapping.Builder(indexName, aliasName).build();
-        JestResult rst = jestClient.execute(getAliases);
-        log.info(rst.getJsonString());
-        List<AliasMapping> list = new ArrayList<>();
-        if (rst.isSucceeded()) {
-            JsonObject jo = (JsonObject) JsonParser.parseString(rst.getJsonString());
-            for (Map.Entry<String, JsonElement> entry : jo.entrySet()) {
-                String index = entry.getKey();
-                if (indexName.equals(index)) {
-                    continue;
-                }
-                AliasMapping m = new RemoveAliasMapping.Builder(index, aliasName).build();
-                String s = new Gson().toJson(m.getData());
-                log.info(s);
-                if (needClean) {
-                    list.add(m);
-                }
-            }
-        }
-
-        ModifyAliases modifyAliases = new ModifyAliases.Builder(addAliasMapping).addAlias(list).setParameter("master_timeout", "5m").build();
-        rst = jestClient.execute(modifyAliases);
-        if (!rst.isSucceeded()) {
-            log.error(rst.getErrorMessage());
-            return false;
-        }
-        return true;
     }
 
     /** Closejestclient. */
