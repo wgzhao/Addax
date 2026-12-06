@@ -54,7 +54,21 @@ public final class CollectionExpandUtil
         String start = matcher.group(2).trim();
         String end = matcher.group(3).trim();
 
-        if (Integer.parseInt(start) > Integer.parseInt(end)) {
+        int startNum;
+        int endNum;
+        try {
+            startNum = Integer.parseInt(start);
+            endNum = Integer.parseInt(end);
+        }
+        catch (NumberFormatException e) {
+            throw AddaxException.asAddaxException(ILLEGAL_VALUE,
+                    "Invalid numeric range in collection expression: " + expr, e);
+        }
+
+        if (startNum > endNum) {
+            int tmpNum = startNum;
+            startNum = endNum;
+            endNum = tmpNum;
             String temp = start;
             start = end;
             end = temp;
@@ -64,15 +78,13 @@ public final class CollectionExpandUtil
         String prefix = matcher.group(1).trim();
         String suffix = matcher.group(4).trim();
 
-        List<String> collections = new ArrayList<>();
-        for (int k = Integer.parseInt(start); k <= Integer.parseInt(end); k++) {
-            String collection;
-            if (start.startsWith("0")) {
-                collection = prefix + String.format("%0" + paddingLength + "d", k) + suffix;
-            }
-            else {
-                collection = prefix + k + suffix;
-            }
+        boolean zeroPadded = start.startsWith("0");
+        String padFormat = zeroPadded ? "%0" + paddingLength + "d" : null;
+        List<String> collections = new ArrayList<>(endNum - startNum + 1);
+        for (int k = startNum; k <= endNum; k++) {
+            String collection = zeroPadded
+                    ? prefix + String.format(padFormat, k) + suffix
+                    : prefix + k + suffix;
             collections.add(collection);
         }
         return collections;

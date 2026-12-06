@@ -24,7 +24,6 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoCursor;
 import com.wgzhao.addax.core.base.Constant;
-import com.wgzhao.addax.core.base.Key;
 import com.wgzhao.addax.core.element.Record;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordSender;
@@ -79,6 +78,15 @@ public class MongoDBReader
             String userName = originalConfig.getString(USERNAME);
             String password = decryptPassword(originalConfig.getString(PASSWORD));
             Configuration connConf = originalConfig.getConfiguration(CONNECTION);
+            if (connConf == null) {
+                throw AddaxException.asAddaxException(REQUIRED_VALUE,
+                        "The configuration item '" + CONNECTION + "' is required.");
+            }
+            int fetchSize = originalConfig.getInt(FETCH_SIZE, DEFAULT_FETCH_SIZE);
+            if (fetchSize < 0) {
+                throw AddaxException.asAddaxException(ILLEGAL_VALUE,
+                        "The configuration item '" + FETCH_SIZE + "' must not be negative, got: " + fetchSize);
+            }
             String database = connConf.getNecessaryValue(DATABASE, REQUIRED_VALUE);
             String authDb = connConf.getString(KeyConstant.MONGO_AUTH_DB, database);
             List<Object> addressList = connConf.getList(KeyConstant.MONGO_ADDRESS, Object.class);
@@ -107,7 +115,7 @@ public class MongoDBReader
      */
     private static String decryptPassword(String password)
     {
-        if (password == null || !password.startsWith(Constant.ENC_PASSWORD_PREFIX)) {
+        if (password == null || !password.startsWith(Constant.ENC_PASSWORD_PREFIX) || !password.endsWith("}")) {
             return password;
         }
         // the encrypted form is wrapped as ${enc:...}, the cipher text is what the braces hold
@@ -140,6 +148,10 @@ public class MongoDBReader
             String userName = readerSliceConfig.getString(USERNAME);
             String password = decryptPassword(readerSliceConfig.getString(PASSWORD));
             this.fetchSize = readerSliceConfig.getInt(FETCH_SIZE, DEFAULT_FETCH_SIZE);
+            if (this.fetchSize < 0) {
+                throw AddaxException.asAddaxException(ILLEGAL_VALUE,
+                        "The configuration item '" + FETCH_SIZE + "' must not be negative, got: " + this.fetchSize);
+            }
             this.userFilter = MongoUtil.parseFilter(readerSliceConfig.get(KeyConstant.MONGO_QUERY),
                     KeyConstant.MONGO_QUERY);
             this.rowConverter = new MongoRowConverter(parseColumns(readerSliceConfig));
@@ -147,6 +159,10 @@ public class MongoDBReader
             this.upperBound = readerSliceConfig.getString(KeyConstant.UPPER_BOUND);
 
             Configuration connConf = readerSliceConfig.getConfiguration(CONNECTION);
+            if (connConf == null) {
+                throw AddaxException.asAddaxException(REQUIRED_VALUE,
+                        "The configuration item '" + CONNECTION + "' is required.");
+            }
             this.database = connConf.getString(DATABASE);
             this.collection = connConf.getString(KeyConstant.MONGO_COLLECTION_NAME);
             String authDb = connConf.getString(KeyConstant.MONGO_AUTH_DB, this.database);

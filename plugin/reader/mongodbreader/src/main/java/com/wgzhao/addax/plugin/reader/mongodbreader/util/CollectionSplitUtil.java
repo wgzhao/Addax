@@ -88,9 +88,15 @@ public class CollectionSplitUtil
 
         for (String collName : availableCollections) {
             int splitNumber = splitPlan.getOrDefault(collName, 1);
-            long docCount = docCountOf(docCountCache, database, collName, queryFilter);
-
-            List<Range> rangeList = doSplitCollection(splitNumber, database, collName, queryFilter, docCount);
+            List<Range> rangeList;
+            if (splitNumber <= 1) {
+                // Single-task collections do not need a countDocuments scan
+                rangeList = List.of(new Range(MongoUtil.MIN_BOUND, MongoUtil.MAX_BOUND));
+            }
+            else {
+                long docCount = docCountOf(docCountCache, database, collName, queryFilter);
+                rangeList = doSplitCollection(splitNumber, database, collName, queryFilter, docCount);
+            }
             for (Range range : rangeList) {
                 Configuration conf = originalSliceConfig.clone();
                 conf.set(CONNECTION + "." + KeyConstant.MONGO_COLLECTION_NAME, collName);
