@@ -22,8 +22,17 @@ package com.wgzhao.addax.plugin.reader.dbfreader;
 import com.linuxense.javadbf.DBFDataType;
 import com.linuxense.javadbf.DBFReader;
 import com.linuxense.javadbf.DBFRow;
+import com.wgzhao.addax.core.base.Constant;
 import com.wgzhao.addax.core.base.Key;
+import com.wgzhao.addax.core.element.BoolColumn;
+import com.wgzhao.addax.core.element.BytesColumn;
+import com.wgzhao.addax.core.element.Column;
 import com.wgzhao.addax.core.element.ColumnEntry;
+import com.wgzhao.addax.core.element.DateColumn;
+import com.wgzhao.addax.core.element.DoubleColumn;
+import com.wgzhao.addax.core.element.LongColumn;
+import com.wgzhao.addax.core.element.Record;
+import com.wgzhao.addax.core.element.StringColumn;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordSender;
 import com.wgzhao.addax.core.spi.Reader;
@@ -34,13 +43,23 @@ import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.BufferedInputStream;
 import java.io.FileInputStream;
 import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.math.BigDecimal;
 import java.nio.charset.Charset;
+import java.text.DateFormat;
+import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 
+import static com.wgzhao.addax.core.spi.ErrorCode.ILLEGAL_VALUE;
+import static com.wgzhao.addax.core.spi.ErrorCode.IO_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.REQUIRED_VALUE;
 import static com.wgzhao.addax.core.spi.ErrorCode.RUNTIME_ERROR;
 
@@ -57,9 +76,7 @@ public class DbfReader
         private static final Logger LOG = LoggerFactory.getLogger(Job.class);
 
         private Configuration originConfig = null;
-
         private List<String> path = null;
-
         private List<String> sourceFiles;
 
         @Override
@@ -72,19 +89,25 @@ public class DbfReader
 
         private void validateParameter()
         {
-            // Compatible with the old version, path is a string before
-            String pathInString = this.originConfig.getNecessaryValue(Key.PATH, REQUIRED_VALUE);
-            if (!pathInString.startsWith("[") && !pathInString.endsWith("]")) {
-                path = new ArrayList<>();
-                path.add(pathInString);
+            // Compatible with older configs where path could be a single string
+            Object rawPath = this.originConfig.get(Key.PATH);
+            if (rawPath == null) {
+                throw AddaxException.asAddaxException(REQUIRED_VALUE, "The parameter 'path' is required.");
             }
-            else {
+            if (rawPath instanceof List<?>) {
                 path = this.originConfig.getList(Key.PATH, String.class);
-                if (null == path || path.isEmpty()) {
+                if (path == null || path.isEmpty()) {
                     throw AddaxException.asAddaxException(
                             REQUIRED_VALUE,
                             "Nothing to read due to no file path specified.");
                 }
+            }
+            else {
+                String pathInString = this.originConfig.getString(Key.PATH);
+                if (StringUtils.isBlank(pathInString)) {
+                    throw AddaxException.asAddaxException(REQUIRED_VALUE, "The parameter 'path' is required.");
+                }
+                path = List.of(pathInString);
             }
         }
 
@@ -94,14 +117,12 @@ public class DbfReader
             LOG.debug("prepare() begin...");
 
             this.sourceFiles = FileHelper.buildSourceTargets(this.path);
+            if (this.sourceFiles.isEmpty()) {
+                throw AddaxException.asAddaxException(
+                        RUNTIME_ERROR, "can not find any files to read in " + this.originConfig.getString(Key.PATH));
+            }
 
             LOG.info("{} file(s) to be read", this.sourceFiles.size());
-        }
-
-        @Override
-        public void post()
-        {
-            //
         }
 
         @Override
@@ -116,12 +137,7 @@ public class DbfReader
             LOG.debug("split() begin...");
             List<Configuration> readerSplitConfigs = new ArrayList<>();
 
-            int splitNumber = this.sourceFiles.size();
-            if (0 == splitNumber) {
-                throw AddaxException.asAddaxException(
-                        RUNTIME_ERROR, "can not find any files to read in " + this.originConfig.getString(Key.PATH));
-            }
-
+            int splitNumber = Math.min(this.sourceFiles.size(), Math.max(adviceNumber, 1));
             List<List<String>> splitSourceFiles = FileHelper.splitSourceFiles(this.sourceFiles, splitNumber);
             for (List<String> files : splitSourceFiles) {
                 Configuration splitConfig = this.originConfig.clone();
@@ -150,18 +166,6 @@ public class DbfReader
         }
 
         @Override
-        public void prepare()
-        {
-            //
-        }
-
-        @Override
-        public void post()
-        {
-            //
-        }
-
-        @Override
         public void destroy()
         {
             //
@@ -171,67 +175,172 @@ public class DbfReader
         public void startRead(RecordSender recordSender)
         {
             LOG.debug("begin reading dbf files...");
-            String encode = readerSliceConfig.getString(Key.ENCODING);
+            String encode = readerSliceConfig.getString(Key.ENCODING, Constant.DEFAULT_ENCODING);
+            Charset charset = Charset.forName(encode);
             String nullFormat = readerSliceConfig.getString(Key.NULL_FORMAT);
-            List<ColumnEntry> column = StorageReaderUtil.getListColumnEntry(readerSliceConfig, Key.COLUMN);
-            if (column == null || column.isEmpty()) {
-                // get column description from dbf file
-                column = getColumnInfo(this.sourceFiles.get(0), encode);
+            List<ColumnEntry> columns = StorageReaderUtil.getListColumnEntry(readerSliceConfig, Key.COLUMN);
+            if (columns == null || columns.isEmpty()) {
+                columns = getColumnInfo(this.sourceFiles.get(0), charset);
             }
-            if (column == null) {
+            if (columns == null || columns.isEmpty()) {
                 throw AddaxException.asAddaxException(
                         RUNTIME_ERROR, "can not retrieve the field information from " + this.sourceFiles.get(0));
             }
-            int colNum = column.size();
-            DBFRow row;
+
+            int colNum = columns.size();
+            String[] colTypes = new String[colNum];
+            DateFormat[] dateFormats = new DateFormat[colNum];
+            for (int i = 0; i < colNum; i++) {
+                ColumnEntry entry = columns.get(i);
+                colTypes[i] = entry.getType() == null ? "string" : entry.getType().toLowerCase(Locale.ROOT);
+                String fmt = entry.getFormat();
+                if (StringUtils.isNotBlank(fmt)) {
+                    dateFormats[i] = new SimpleDateFormat(fmt);
+                }
+            }
+
             for (String fileName : this.sourceFiles) {
                 if (StringUtils.isBlank(fileName)) {
                     LOG.warn("source file name is blank, continue...");
                     continue;
                 }
                 LOG.info("begin reading file : [{}]", fileName);
-                try (DBFReader reader = new DBFReader(new FileInputStream(fileName), Charset.forName(encode))) {
+                try (InputStream in = new BufferedInputStream(new FileInputStream(fileName));
+                        DBFReader reader = new DBFReader(in, charset)) {
+                    int fieldCount = reader.getFieldCount();
+                    validateColumnIndices(columns, fieldCount, fileName);
+                    DBFRow row;
                     while ((row = reader.nextRow()) != null) {
-                        String[] sourceLine = new String[colNum];
-                        for (int i = 0; i < colNum; i++) {
-                            // constant value ?
-                            if (column.get(i) != null && column.get(i).getValue() != null) {
-                                sourceLine[i] = column.get(i).getValue();
+                        Record record = recordSender.createRecord();
+                        try {
+                            for (int i = 0; i < colNum; i++) {
+                                ColumnEntry entry = columns.get(i);
+                                Column col;
+                                if (entry.getValue() != null) {
+                                    col = convertValue(entry.getValue(), colTypes[i], dateFormats[i], nullFormat, charset);
+                                }
+                                else {
+                                    col = convertValue(row.getObject(entry.getIndex()), colTypes[i], dateFormats[i], nullFormat, charset);
+                                }
+                                record.addColumn(col);
                             }
-                            else if (row.getString(i) != null && "date".equalsIgnoreCase(column.get(i).getType())) {
-                                // DBase's date type does not include time part
-                                sourceLine[i] = new SimpleDateFormat("yyyy-MM-dd").format(row.getDate(i));
-                            }
-                            else {
-                                sourceLine[i] = row.getString(i);
-                            }
+                            recordSender.sendToWriter(record);
                         }
-                        StorageReaderUtil.transportOneRecord(recordSender, column, sourceLine, nullFormat, this.getTaskPluginCollector());
+                        catch (Exception e) {
+                            getTaskPluginCollector().collectDirtyRecord(record, e);
+                        }
                     }
                 }
                 catch (FileNotFoundException e) {
-                    LOG.error("FileNotFoundException occurred: ", e);
+                    throw AddaxException.asAddaxException(IO_ERROR, "The file '" + fileName + "' does not exist", e);
+                }
+                catch (IOException e) {
+                    throw AddaxException.asAddaxException(IO_ERROR, "Failed to read file '" + fileName + "'", e);
                 }
             }
             LOG.debug("end reading dbf files...");
+        }
+
+        private void validateColumnIndices(List<ColumnEntry> columns, int fieldCount, String fileName)
+        {
+            for (ColumnEntry entry : columns) {
+                if (entry.getValue() != null) {
+                    continue;
+                }
+                Integer idx = entry.getIndex();
+                if (idx == null || idx < 0 || idx >= fieldCount) {
+                    throw AddaxException.asAddaxException(ILLEGAL_VALUE,
+                            "Column index " + idx + " is out of bounds for DBF file '" + fileName
+                                    + "' with " + fieldCount + " field(s)");
+                }
+            }
+        }
+
+        private Column convertValue(Object raw, String type, DateFormat dateFormat, String nullFormat, Charset charset)
+                throws ParseException
+        {
+            if (raw == null) {
+                return nullColumn(type);
+            }
+            if (raw instanceof String str && str.equals(nullFormat)) {
+                return nullColumn(type);
+            }
+            return switch (type) {
+                case "long" -> {
+                    if (raw instanceof BigDecimal bd) {
+                        yield new LongColumn(bd.toBigInteger());
+                    }
+                    if (raw instanceof Number n) {
+                        yield new LongColumn(n.longValue());
+                    }
+                    yield new LongColumn(raw.toString());
+                }
+                case "double", "decimal" -> {
+                    if (raw instanceof BigDecimal bd) {
+                        yield new DoubleColumn(bd);
+                    }
+                    if (raw instanceof Number n) {
+                        yield new DoubleColumn(n.doubleValue());
+                    }
+                    yield new DoubleColumn(raw.toString());
+                }
+                case "boolean" -> {
+                    if (raw instanceof Boolean b) {
+                        yield new BoolColumn(b);
+                    }
+                    yield new BoolColumn(raw.toString());
+                }
+                case "date", "timestamp" -> {
+                    if (raw instanceof Date d) {
+                        yield new DateColumn(d);
+                    }
+                    String s = raw.toString();
+                    if (dateFormat != null) {
+                        yield new DateColumn(dateFormat.parse(s));
+                    }
+                    yield new DateColumn(new StringColumn(s).asDate());
+                }
+                case "bytes" -> {
+                    if (raw instanceof byte[] bytes) {
+                        yield new BytesColumn(bytes);
+                    }
+                    yield new BytesColumn(raw.toString().getBytes(charset));
+                }
+                default -> {
+                    String s = raw.toString();
+                    yield s.equals(nullFormat) ? new StringColumn() : new StringColumn(s);
+                }
+            };
+        }
+
+        private static Column nullColumn(String type)
+        {
+            return switch (type) {
+                case "long" -> new LongColumn((Long) null);
+                case "double", "decimal" -> new DoubleColumn((Double) null);
+                case "boolean" -> new BoolColumn((Boolean) null);
+                case "date", "timestamp" -> new DateColumn();
+                case "bytes" -> new BytesColumn();
+                default -> new StringColumn();
+            };
         }
 
         /**
          * get column description from dbf file
          *
          * @param fPath dbf file path
-         * @param encoding the dbf file encoding
+         * @param charset the dbf file charset
          * @return list of column entry
          */
-        private List<ColumnEntry> getColumnInfo(String fPath, String encoding)
+        private List<ColumnEntry> getColumnInfo(String fPath, Charset charset)
         {
             List<ColumnEntry> column = new ArrayList<>();
-            DBFDataType type;
-            try (DBFReader reader = new DBFReader(new FileInputStream(fPath), Charset.forName(encoding))) {
+            try (InputStream in = new BufferedInputStream(new FileInputStream(fPath));
+                    DBFReader reader = new DBFReader(in, charset)) {
                 for (int i = 0; i < reader.getFieldCount(); i++) {
                     ColumnEntry columnEntry = new ColumnEntry();
                     columnEntry.setIndex(i);
-                    type = reader.getField(i).getType();
+                    DBFDataType type = reader.getField(i).getType();
                     switch (type) {
                         case DATE:
                             columnEntry.setType("date");
@@ -278,10 +387,9 @@ public class DbfReader
                 }
                 return column;
             }
-            catch (FileNotFoundException e) {
-                LOG.error("FileNotFoundException occurred: ", e);
+            catch (IOException e) {
                 throw AddaxException.asAddaxException(
-                        RUNTIME_ERROR, "can not retrieve the field information from " + fPath);
+                        IO_ERROR, "can not retrieve the field information from " + fPath, e);
             }
         }
     }
