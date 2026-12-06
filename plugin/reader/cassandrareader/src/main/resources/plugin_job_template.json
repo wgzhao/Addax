@@ -4,7 +4,7 @@
     "username": "",
     "password": "",
     "host": "",
-    "port": "",
+    "port": 9042,
     "useSSL": false,
     "keyspace": "",
     "table": "",

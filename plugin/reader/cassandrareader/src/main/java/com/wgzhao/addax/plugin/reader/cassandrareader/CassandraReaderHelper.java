@@ -19,16 +19,6 @@
 
 package com.wgzhao.addax.plugin.reader.cassandrareader;
 
-import com.wgzhao.addax.core.element.BoolColumn;
-import com.wgzhao.addax.core.element.BytesColumn;
-import com.wgzhao.addax.core.element.DateColumn;
-import com.wgzhao.addax.core.element.DoubleColumn;
-import com.wgzhao.addax.core.element.LongColumn;
-import com.wgzhao.addax.core.element.Record;
-import com.wgzhao.addax.core.element.StringColumn;
-import com.wgzhao.addax.core.exception.AddaxException;
-import com.wgzhao.addax.core.plugin.TaskPluginCollector;
-import com.wgzhao.addax.core.util.Configuration;
 import com.alibaba.fastjson2.JSON;
 import com.datastax.driver.core.Cluster;
 import com.datastax.driver.core.CodecRegistry;
@@ -43,8 +33,18 @@ import com.datastax.driver.core.TupleType;
 import com.datastax.driver.core.TupleValue;
 import com.datastax.driver.core.UDTValue;
 import com.datastax.driver.core.UserType;
+import com.datastax.driver.core.utils.Bytes;
 import com.google.common.reflect.TypeToken;
-import org.apache.commons.codec.binary.Base64;
+import com.wgzhao.addax.core.element.BoolColumn;
+import com.wgzhao.addax.core.element.BytesColumn;
+import com.wgzhao.addax.core.element.DateColumn;
+import com.wgzhao.addax.core.element.DoubleColumn;
+import com.wgzhao.addax.core.element.LongColumn;
+import com.wgzhao.addax.core.element.Record;
+import com.wgzhao.addax.core.element.StringColumn;
+import com.wgzhao.addax.core.exception.AddaxException;
+import com.wgzhao.addax.core.plugin.TaskPluginCollector;
+import com.wgzhao.addax.core.util.Configuration;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -54,232 +54,157 @@ import java.math.RoundingMode;
 import java.net.InetAddress;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.Arrays;
+import java.util.Base64;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
-
 
 /** Cassandra Reader Helper. */
 public class CassandraReaderHelper
 {
     private static final Logger LOG = LoggerFactory.getLogger(CassandraReaderHelper.class);
-    static CodecRegistry registry = new CodecRegistry();
 
-    static String toJSonString(Object o, DataType type)
-            throws Exception
+    record ColumnPlan(String name, DataType dataType, DataType.Name typeName,
+            TypeToken<?> firstElementType, TypeToken<?> secondElementType) {}
+
+    static ColumnPlan[] buildColumnPlans(ColumnDefinitions metaData, CodecRegistry registry)
+    {
+        int count = metaData.size();
+        ColumnPlan[] plans = new ColumnPlan[count];
+        for (int i = 0; i < count; i++) {
+            DataType dataType = metaData.getType(i);
+            DataType.Name typeName = dataType.getName();
+            TypeToken<?> first = null;
+            TypeToken<?> second = null;
+            if (typeName == DataType.Name.LIST || typeName == DataType.Name.SET) {
+                first = registry.codecFor(dataType.getTypeArguments().get(0)).getJavaType();
+            }
+            else if (typeName == DataType.Name.MAP) {
+                first = registry.codecFor(dataType.getTypeArguments().get(0)).getJavaType();
+                second = registry.codecFor(dataType.getTypeArguments().get(1)).getJavaType();
+            }
+            plans[i] = new ColumnPlan(metaData.getName(i), dataType, typeName, first, second);
+        }
+        return plans;
+    }
+
+    static String toJSonString(Object o, DataType type, CodecRegistry registry)
+            throws TypeNotSupported
     {
         if (o == null) {
             return JSON.toJSONString(null);
         }
-        switch (type.getName()) {
-            case LIST:
-            case MAP:
-            case SET:
-            case TUPLE:
-            case UDT:
-                return JSON.toJSONString(transferObjectForJson(o, type));
-
-            default:
-                return JSON.toJSONString(o);
-        }
+        return switch (type.getName()) {
+            case LIST, MAP, SET, TUPLE, UDT -> JSON.toJSONString(transferObjectForJson(o, type, registry));
+            default -> JSON.toJSONString(o);
+        };
     }
 
-    static Object transferObjectForJson(Object o, DataType type)
+    @SuppressWarnings("unchecked")
+    static Object transferObjectForJson(Object o, DataType type, CodecRegistry registry)
             throws TypeNotSupported
     {
         if (o == null) {
-            return o;
+            return null;
         }
-        switch (type.getName()) {
-            case ASCII:
-            case TEXT:
-            case VARCHAR:
-            case BOOLEAN:
-            case SMALLINT:
-            case TINYINT:
-            case INT:
-            case BIGINT:
-            case VARINT:
-            case FLOAT:
-            case DOUBLE:
-            case DECIMAL:
-            case UUID:
-            case TIMEUUID:
-            case TIME:
-                return o;
-
-            case BLOB:
-                ByteBuffer byteBuffer = (ByteBuffer) o;
-                return Base64.encodeBase64String(
-                        Arrays.copyOfRange(byteBuffer.array(), byteBuffer.position(),
-                                byteBuffer.limit()));
-
-            case DATE:
-                return ((LocalDate) o).getMillisSinceEpoch();
-
-            case TIMESTAMP:
-                return ((Date) o).getTime();
-
-            case DURATION:
-                return o.toString();
-
-            case INET:
-                return ((InetAddress) o).getHostAddress();
-
-            case LIST: {
-                return transferListForJson((List) o, type.getTypeArguments().get(0));
-            }
-
-            case MAP: {
+        return switch (type.getName()) {
+            case ASCII, TEXT, VARCHAR, BOOLEAN, SMALLINT, TINYINT, INT, BIGINT, VARINT,
+                 FLOAT, DOUBLE, DECIMAL, UUID, TIMEUUID, TIME -> o;
+            case BLOB -> Base64.getEncoder().encodeToString(Bytes.getArray((ByteBuffer) o));
+            case DATE -> ((LocalDate) o).getMillisSinceEpoch();
+            case TIMESTAMP -> ((Date) o).getTime();
+            case DURATION -> o.toString();
+            case INET -> ((InetAddress) o).getHostAddress();
+            case LIST -> transferListForJson((List<?>) o, type.getTypeArguments().get(0), registry);
+            case MAP -> {
                 DataType keyType = type.getTypeArguments().get(0);
                 DataType valType = type.getTypeArguments().get(1);
-                return transferMapForJson((Map) o, keyType, valType);
+                yield transferMapForJson((Map<Object, Object>) o, keyType, valType, registry);
             }
-
-            case SET: {
-                return transferSetForJson((Set) o, type.getTypeArguments().get(0));
-            }
-
-            case TUPLE: {
-                return transferTupleForJson((TupleValue) o, ((TupleType) type).getComponentTypes());
-            }
-
-            case UDT: {
-                return transferUDTForJson((UDTValue) o);
-            }
-
-            default:
-                throw new TypeNotSupported();
-        }
+            case SET -> transferSetForJson((Set<?>) o, type.getTypeArguments().get(0), registry);
+            case TUPLE -> transferTupleForJson((TupleValue) o, ((TupleType) type).getComponentTypes(), registry);
+            case UDT -> transferUDTForJson((UDTValue) o, registry);
+            default -> throw new TypeNotSupported();
+        };
     }
 
-    static List transferListForJson(List clist, DataType eleType)
+    static List<?> transferListForJson(List<?> clist, DataType eleType, CodecRegistry registry)
             throws TypeNotSupported
     {
-        List result = new ArrayList();
-        switch (eleType.getName()) {
-            case ASCII:
-            case TEXT:
-            case VARCHAR:
-            case BOOLEAN:
-            case SMALLINT:
-            case TINYINT:
-            case INT:
-            case BIGINT:
-            case VARINT:
-            case FLOAT:
-            case DOUBLE:
-            case DECIMAL:
-            case TIME:
-            case UUID:
-            case TIMEUUID:
-                return clist;
-
-            case BLOB:
-            case DATE:
-            case TIMESTAMP:
-            case DURATION:
-            case INET:
-            case LIST:
-            case MAP:
-            case SET:
-            case TUPLE:
-            case UDT:
+        return switch (eleType.getName()) {
+            case ASCII, TEXT, VARCHAR, BOOLEAN, SMALLINT, TINYINT, INT, BIGINT, VARINT,
+                 FLOAT, DOUBLE, DECIMAL, TIME, UUID, TIMEUUID -> clist;
+            case BLOB, DATE, TIMESTAMP, DURATION, INET, LIST, MAP, SET, TUPLE, UDT -> {
+                List<Object> result = new ArrayList<>(clist.size());
                 for (Object item : clist) {
-                    Object newItem = transferObjectForJson(item, eleType);
-                    result.add(newItem);
+                    result.add(transferObjectForJson(item, eleType, registry));
                 }
-                break;
-
-            default:
-                throw new TypeNotSupported();
-        }
-
-        return result;
+                yield result;
+            }
+            default -> throw new TypeNotSupported();
+        };
     }
 
-    static Set transferSetForJson(Set cset, DataType eleType)
+    static Set<?> transferSetForJson(Set<?> cset, DataType eleType, CodecRegistry registry)
             throws TypeNotSupported
     {
-        Set result = new HashSet();
-        switch (eleType.getName()) {
-            case ASCII:
-            case TEXT:
-            case VARCHAR:
-            case BOOLEAN:
-            case SMALLINT:
-            case TINYINT:
-            case INT:
-            case BIGINT:
-            case VARINT:
-            case FLOAT:
-            case DOUBLE:
-            case DECIMAL:
-            case TIME:
-            case UUID:
-            case TIMEUUID:
-                return cset;
-
-            case BLOB:
-            case DATE:
-            case TIMESTAMP:
-            case DURATION:
-            case INET:
-            case LIST:
-            case MAP:
-            case SET:
-            case TUPLE:
-            case UDT:
+        return switch (eleType.getName()) {
+            case ASCII, TEXT, VARCHAR, BOOLEAN, SMALLINT, TINYINT, INT, BIGINT, VARINT,
+                 FLOAT, DOUBLE, DECIMAL, TIME, UUID, TIMEUUID -> cset;
+            case BLOB, DATE, TIMESTAMP, DURATION, INET, LIST, MAP, SET, TUPLE, UDT -> {
+                Set<Object> result = new HashSet<>(cset.size());
                 for (Object item : cset) {
-                    Object newItem = transferObjectForJson(item, eleType);
-                    result.add(newItem);
+                    result.add(transferObjectForJson(item, eleType, registry));
                 }
-                break;
-
-            default:
-                throw new TypeNotSupported();
-        }
-
-        return result;
+                yield result;
+            }
+            default -> throw new TypeNotSupported();
+        };
     }
 
-    static Map<Object, Object> transferMapForJson(Map<Object, Object> cmap, DataType keyType, DataType valueType)
+    static Map<Object, Object> transferMapForJson(Map<Object, Object> cmap, DataType keyType,
+            DataType valueType, CodecRegistry registry)
             throws TypeNotSupported
     {
-        Map<Object, Object> newMap = new HashMap<>();
-        for (Object e : cmap.entrySet()) {
-            Object k = ((Map.Entry) e).getKey();
-            Object v = ((Map.Entry) e).getValue();
-            Object newKey = transferObjectForJson(k, keyType);
-            Object newValue = transferObjectForJson(v, valueType);
+        Map<Object, Object> newMap = new HashMap<>(cmap.size());
+        for (Map.Entry<Object, Object> entry : cmap.entrySet()) {
+            Object newKey = transferObjectForJson(entry.getKey(), keyType, registry);
+            Object newValue = transferObjectForJson(entry.getValue(), valueType, registry);
             if (!(newKey instanceof String)) {
-                newKey = JSON.toJSONString(newKey);
+                if (newKey instanceof UUID) {
+                    newKey = newKey.toString();
+                }
+                else {
+                    newKey = JSON.toJSONString(newKey);
+                }
             }
             newMap.put(newKey, newValue);
         }
         return newMap;
     }
 
-    static List<Object> transferTupleForJson(TupleValue tupleValue, List<DataType> componentTypes)
+    static List<Object> transferTupleForJson(TupleValue tupleValue, List<DataType> componentTypes,
+            CodecRegistry registry)
             throws TypeNotSupported
     {
-        List<Object> l = new ArrayList<>();
+        List<Object> list = new ArrayList<>(componentTypes.size());
         for (int j = 0; j < componentTypes.size(); j++) {
             DataType dataType = componentTypes.get(j);
             TypeToken<?> eltClass = registry.codecFor(dataType).getJavaType();
             Object ele = tupleValue.get(j, eltClass);
-            l.add(transferObjectForJson(ele, dataType));
+            list.add(transferObjectForJson(ele, dataType, registry));
         }
-        return l;
+        return list;
     }
 
-    static Map<String, Object> transferUDTForJson(UDTValue udtValue)
+    static Map<String, Object> transferUDTForJson(UDTValue udtValue, CodecRegistry registry)
             throws TypeNotSupported
     {
         Map<String, Object> newMap = new HashMap<>();
@@ -288,156 +213,84 @@ public class CassandraReaderHelper
             DataType dataType = f.getType();
             TypeToken<?> eltClass = registry.codecFor(dataType).getJavaType();
             Object ele = udtValue.get(j, eltClass);
-            newMap.put(f.getName(), transferObjectForJson(ele, dataType));
+            newMap.put(f.getName(), transferObjectForJson(ele, dataType, registry));
             j++;
         }
         return newMap;
     }
 
-    static Record buildRecord(Record record, Row rs, ColumnDefinitions metaData, int columnNumber,
+    static Record buildRecord(Record record, Row rs, ColumnPlan[] plans, CodecRegistry registry,
             TaskPluginCollector taskPluginCollector)
     {
-
         try {
-            for (int i = 0; i < columnNumber; i++) {
+            for (int i = 0; i < plans.length; i++) {
+                ColumnPlan plan = plans[i];
                 try {
                     if (rs.isNull(i)) {
                         record.addColumn(new StringColumn());
                         continue;
                     }
-                    switch (metaData.getType(i).getName()) {
-
-                        case ASCII:
-                        case TEXT:
-                        case VARCHAR:
-                            record.addColumn(new StringColumn(rs.getString(i)));
-                            break;
-
-                        case BLOB:
-                            record.addColumn(new BytesColumn(rs.getBytes(i).array()));
-                            break;
-
-                        case BOOLEAN:
-                            record.addColumn(new BoolColumn(rs.getBool(i)));
-                            break;
-
-                        case SMALLINT:
-                            record.addColumn(new LongColumn((int) rs.getShort(i)));
-                            break;
-
-                        case TINYINT:
-                            record.addColumn(new LongColumn((int) rs.getByte(i)));
-                            break;
-
-                        case INT:
-                            record.addColumn(new LongColumn(rs.getInt(i)));
-                            break;
-
-                        case COUNTER:
-                        case BIGINT:
-                            record.addColumn(new LongColumn(rs.getLong(i)));
-                            break;
-
-                        case VARINT:
-                            record.addColumn(new LongColumn(rs.getVarint(i)));
-                            break;
-
-                        case FLOAT:
-                            record.addColumn(new DoubleColumn(rs.getFloat(i)));
-                            break;
-
-                        case DOUBLE:
-                            record.addColumn(new DoubleColumn(rs.getDouble(i)));
-                            break;
-
-                        case DECIMAL:
-                            record.addColumn(new DoubleColumn(rs.getDecimal(i)));
-                            break;
-
-                        case DATE:
-                            record.addColumn(new DateColumn(rs.getDate(i).getMillisSinceEpoch()));
-                            break;
-
-                        case TIME:
-                            record.addColumn(new LongColumn(rs.getTime(i)));
-                            break;
-
-                        case TIMESTAMP:
-                            record.addColumn(new DateColumn(rs.getTimestamp(i)));
-                            break;
-
-                        case UUID:
-                        case TIMEUUID:
-                            record.addColumn(new StringColumn(rs.getUUID(i).toString()));
-                            break;
-
-                        case INET:
-                            record.addColumn(new StringColumn(rs.getInet(i).getHostAddress()));
-                            break;
-
-                        case DURATION:
-                            record.addColumn(new StringColumn(rs.get(i, Duration.class).toString()));
-                            break;
-
-                        case LIST: {
-                            TypeToken listEltClass = registry.codecFor(metaData.getType(i).getTypeArguments().get(0)).getJavaType();
-                            List<?> l = rs.getList(i, listEltClass);
-                            record.addColumn(new StringColumn(toJSonString(l, metaData.getType(i))));
+                    switch (plan.typeName()) {
+                        case ASCII, TEXT, VARCHAR -> record.addColumn(new StringColumn(rs.getString(i)));
+                        case BLOB -> record.addColumn(new BytesColumn(Bytes.getArray(rs.getBytes(i))));
+                        case BOOLEAN -> record.addColumn(new BoolColumn(rs.getBool(i)));
+                        case SMALLINT -> record.addColumn(new LongColumn((int) rs.getShort(i)));
+                        case TINYINT -> record.addColumn(new LongColumn((int) rs.getByte(i)));
+                        case INT -> record.addColumn(new LongColumn(rs.getInt(i)));
+                        case COUNTER, BIGINT -> record.addColumn(new LongColumn(rs.getLong(i)));
+                        case VARINT -> record.addColumn(new LongColumn(rs.getVarint(i)));
+                        case FLOAT -> record.addColumn(new DoubleColumn(rs.getFloat(i)));
+                        case DOUBLE -> record.addColumn(new DoubleColumn(rs.getDouble(i)));
+                        case DECIMAL -> record.addColumn(new DoubleColumn(rs.getDecimal(i)));
+                        case DATE -> {
+                            LocalDate d = rs.getDate(i);
+                            record.addColumn(new DateColumn(
+                                    java.sql.Date.valueOf(java.time.LocalDate.of(d.getYear(), d.getMonth(), d.getDay()))));
                         }
-                        break;
-
-                        case MAP: {
-                            DataType keyType = metaData.getType(i).getTypeArguments().get(0);
-                            DataType valType = metaData.getType(i).getTypeArguments().get(1);
-                            TypeToken<?> keyEltClass = registry.codecFor(keyType).getJavaType();
-                            TypeToken<?> valEltClass = registry.codecFor(valType).getJavaType();
-                            Map<?, ?> m = rs.getMap(i, keyEltClass, valEltClass);
-                            record.addColumn(new StringColumn(toJSonString(m, metaData.getType(i))));
+                        case TIME -> record.addColumn(new LongColumn(rs.getTime(i)));
+                        case TIMESTAMP -> record.addColumn(new DateColumn(rs.getTimestamp(i)));
+                        case UUID, TIMEUUID -> record.addColumn(new StringColumn(rs.getUUID(i).toString()));
+                        case INET -> record.addColumn(new StringColumn(rs.getInet(i).getHostAddress()));
+                        case DURATION -> record.addColumn(new StringColumn(rs.get(i, Duration.class).toString()));
+                        case LIST -> {
+                            List<?> l = rs.getList(i, plan.firstElementType());
+                            record.addColumn(new StringColumn(toJSonString(l, plan.dataType(), registry)));
                         }
-                        break;
-
-                        case SET: {
-                            TypeToken<?> setEltClass = registry.codecFor(metaData.getType(i).getTypeArguments().get(0))
-                                    .getJavaType();
-                            Set<?> set = rs.getSet(i, setEltClass);
-                            record.addColumn(new StringColumn(toJSonString(set, metaData.getType(i))));
+                        case MAP -> {
+                            Map<?, ?> m = rs.getMap(i, plan.firstElementType(), plan.secondElementType());
+                            record.addColumn(new StringColumn(toJSonString(m, plan.dataType(), registry)));
                         }
-                        break;
-
-                        case TUPLE: {
+                        case SET -> {
+                            Set<?> set = rs.getSet(i, plan.firstElementType());
+                            record.addColumn(new StringColumn(toJSonString(set, plan.dataType(), registry)));
+                        }
+                        case TUPLE -> {
                             TupleValue t = rs.getTupleValue(i);
-                            record.addColumn(new StringColumn(toJSonString(t, metaData.getType(i))));
+                            record.addColumn(new StringColumn(toJSonString(t, plan.dataType(), registry)));
                         }
-                        break;
-
-                        case UDT: {
+                        case UDT -> {
                             UDTValue t = rs.getUDTValue(i);
-                            record.addColumn(new StringColumn(toJSonString(t, metaData.getType(i))));
+                            record.addColumn(new StringColumn(toJSonString(t, plan.dataType(), registry)));
                         }
-                        break;
-
-                        default:
-                            throw AddaxException
-                                    .asAddaxException(
-                                            CONFIG_ERROR,
-                                            "The column type is not supported. column name: " + metaData.getName(i)
-                                                    + ", column type: " + metaData.getType(i));
+                        default -> throw AddaxException.asAddaxException(
+                                CONFIG_ERROR,
+                                "The column type is not supported. column name: " + plan.name()
+                                        + ", column type: " + plan.dataType());
                     }
                 }
                 catch (TypeNotSupported t) {
-                    throw AddaxException
-                            .asAddaxException(
-                                    CONFIG_ERROR,
-                                    "The column type is not supported. column name: " + metaData.getName(i)
-                                            + ", column type: " + metaData.getType(i));
+                    throw AddaxException.asAddaxException(
+                            CONFIG_ERROR,
+                            "The column type is not supported. column name: " + plan.name()
+                                    + ", column type: " + plan.dataType());
                 }
             }
         }
+        catch (AddaxException e) {
+            throw e;
+        }
         catch (Exception e) {
             taskPluginCollector.collectDirtyRecord(record, e);
-            if (e instanceof AddaxException) {
-                throw (AddaxException) e;
-            }
             return null;
         }
         return record;
@@ -446,14 +299,14 @@ public class CassandraReaderHelper
     /** Splitjob. */
     public static List<Configuration> splitJob(int adviceNumber, Configuration jobConfig, Cluster cluster)
     {
-        List<Configuration> splitConfigs = new ArrayList<Configuration>();
+        List<Configuration> splitConfigs = new ArrayList<>();
         if (adviceNumber <= 1) {
-            splitConfigs.add(jobConfig);
+            splitConfigs.add(jobConfig.clone());
             return splitConfigs;
         }
         String where = jobConfig.getString(MyKey.WHERE);
-        if (where != null && where.toLowerCase().contains("token(")) {
-            splitConfigs.add(jobConfig);
+        if (where != null && where.toLowerCase(Locale.ROOT).contains("token(")) {
+            splitConfigs.add(jobConfig.clone());
             return splitConfigs;
         }
         String partitioner = cluster.getMetadata().getPartitioner();
@@ -492,7 +345,7 @@ public class CassandraReaderHelper
             }
         }
         else {
-            splitConfigs.add(jobConfig);
+            splitConfigs.add(jobConfig.clone());
         }
         return splitConfigs;
     }
@@ -520,7 +373,7 @@ public class CassandraReaderHelper
         String minToken = taskConfig.getString(MyKey.MIN_TOKEN);
         String maxToken = taskConfig.getString(MyKey.MAX_TOKEN);
         if (minToken != null || maxToken != null) {
-            LOG.info("range:" + minToken + "~" + maxToken);
+            LOG.info("range: {}~{}", minToken, maxToken);
             List<ColumnMetadata> pks = cluster.getMetadata().getKeyspace(keyspace).getTable(table).getPartitionKey();
             StringBuilder sb = new StringBuilder();
             for (ColumnMetadata pk : pks) {
@@ -566,7 +419,6 @@ public class CassandraReaderHelper
         ensureStringExists(jobConfig, MyKey.TABLE);
         ensureExists(jobConfig, MyKey.COLUMN);
 
-        ///keyspace,table is exists or not
         String keyspace = jobConfig.getString(MyKey.KEYSPACE);
         if (cluster.getMetadata().getKeyspace(keyspace) == null) {
             throw AddaxException
@@ -583,12 +435,18 @@ public class CassandraReaderHelper
                             "The table '" + table + "' does not exist.");
         }
         List<String> columns = jobConfig.getList(MyKey.COLUMN, String.class);
+        if (columns == null || columns.isEmpty()) {
+            throw AddaxException
+                    .asAddaxException(
+                            CONFIG_ERROR,
+                            "The configuration item '" + MyKey.COLUMN + "' must not be empty.");
+        }
         for (String name : columns) {
-            if (name == null || name.isEmpty()) {
+            if (name == null || name.isBlank()) {
                 throw AddaxException
                         .asAddaxException(
                                 CONFIG_ERROR,
-                                "The column must include '" + MyKey.COLUMN_NAME + "' field.");
+                                "Each entry in '" + MyKey.COLUMN + "' must be a non-empty column name.");
             }
         }
     }
@@ -606,11 +464,11 @@ public class CassandraReaderHelper
     static void ensureStringExists(Configuration jobConfig, String keyword)
     {
         ensureExists(jobConfig, keyword);
-        if (jobConfig.getString(keyword).isEmpty()) {
+        if (jobConfig.getString(keyword).isBlank()) {
             throw AddaxException
                     .asAddaxException(
                             CONFIG_ERROR,
-                            "The configuration item '" + keyword + "' is not empty.");
+                            "The configuration item '" + keyword + "' must not be empty.");
         }
     }
 
