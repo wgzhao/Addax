@@ -23,13 +23,13 @@ import com.wgzhao.addax.core.base.Constant;
 import com.wgzhao.addax.core.base.Key;
 import com.wgzhao.addax.core.element.Column;
 import com.wgzhao.addax.core.element.LongColumn;
+import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordSender;
+import com.wgzhao.addax.core.spi.ErrorCode;
 import com.wgzhao.addax.core.spi.Reader;
 import com.wgzhao.addax.core.util.Configuration;
 import com.wgzhao.addax.rdbms.reader.CommonRdbmsReader;
 import com.wgzhao.addax.rdbms.util.DataBaseType;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.io.UnsupportedEncodingException;
 import java.sql.ResultSet;
@@ -49,8 +49,6 @@ public class SybaseReader
     public static class Job
             extends Reader.Job
     {
-        private static final Logger LOG = LoggerFactory.getLogger(Job.class);
-
         private Configuration originalConfig = null;
         private CommonRdbmsReader.Job commonRdbmsReaderJob;
 
@@ -59,11 +57,12 @@ public class SybaseReader
         {
             this.originalConfig = getPluginJobConf();
 
-            Integer userConfiguredFetchSize = this.originalConfig.getInt(Key.FETCH_SIZE);
-            if (userConfiguredFetchSize == null || userConfiguredFetchSize < 1) {
-                LOG.warn("The plugin need to setup fetchSize to improve performance.");
-                this.originalConfig.set(Key.FETCH_SIZE, Constant.DEFAULT_FETCH_SIZE);
+            int fetchSize = this.originalConfig.getInt(Key.FETCH_SIZE, Constant.DEFAULT_FETCH_SIZE);
+            if (fetchSize < 1) {
+                throw AddaxException.asAddaxException(ErrorCode.ILLEGAL_VALUE,
+                        "The value of fetchSize [" + fetchSize + "] in SybaseReader can not be less than 1.");
             }
+            this.originalConfig.set(Key.FETCH_SIZE, fetchSize);
 
             this.commonRdbmsReaderJob = new CommonRdbmsReader.Job(DATABASE_TYPE);
             this.originalConfig = this.commonRdbmsReaderJob.init(this.originalConfig);
@@ -108,12 +107,28 @@ public class SybaseReader
             this.readerSliceConfig = getPluginJobConf();
             this.commonRdbmsReaderTask = new CommonRdbmsReader.Task(DATABASE_TYPE, getTaskGroupId(), getTaskId())
             {
+                private ResultSetMetaData cachedMetaData;
+                private boolean[] cachedIsYear;
+
                 @Override
                 protected Column createColumn(ResultSet rs, ResultSetMetaData metaData, int i)
                         throws SQLException, UnsupportedEncodingException
                 {
-                    if (metaData.getColumnType(i) == Types.DATE && "YEAR".equals(metaData.getColumnTypeName(i))) {
-                        return new LongColumn(rs.getLong(i));
+                    if (cachedMetaData != metaData) {
+                        int columnCount = metaData.getColumnCount();
+                        boolean[] isYear = new boolean[columnCount + 1];
+                        for (int k = 1; k <= columnCount; k++) {
+                            if (columnType(metaData, k) == Types.DATE && "YEAR".equals(metaData.getColumnTypeName(k))) {
+                                isYear[k] = true;
+                            }
+                        }
+                        cachedIsYear = isYear;
+                        cachedMetaData = metaData;
+                    }
+
+                    if (cachedIsYear[i]) {
+                        long year = rs.getLong(i);
+                        return rs.wasNull() ? new LongColumn((Long) null) : new LongColumn(year);
                     }
                     return super.createColumn(rs, metaData, i);
                 }
