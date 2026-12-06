@@ -40,9 +40,9 @@ public class HintUtil
 {
     private static final Logger LOG = LoggerFactory.getLogger(HintUtil.class);
 
-    private static DataBaseType dataBaseType;
-    private static Pattern tablePattern;
-    private static String hintExpression;
+    private static volatile DataBaseType dataBaseType;
+    private static volatile Pattern tablePattern;
+    private static volatile String hintExpression;
 
     private HintUtil()
     {
@@ -62,7 +62,7 @@ public class HintUtil
 
         String hint = configuration.getString(Key.HINT);
         if (StringUtils.isNotBlank(hint)) {
-            String[] tablePatternAndHint = hint.split("#");
+            String[] tablePatternAndHint = hint.split("#", 2);
             if (tablePatternAndHint.length == 1) {
                 tablePattern = Pattern.compile(".*");
                 hintExpression = tablePatternAndHint[0];
@@ -71,6 +71,10 @@ public class HintUtil
                 tablePattern = Pattern.compile(tablePatternAndHint[0]);
                 hintExpression = tablePatternAndHint[1];
             }
+        }
+        else {
+            tablePattern = null;
+            hintExpression = null;
         }
     }
 
@@ -85,12 +89,13 @@ public class HintUtil
     public static String buildQueryColumn(String table, String column)
     {
         try {
-            if (tablePattern != null && DataBaseType.Oracle == dataBaseType) {
-                Matcher m = tablePattern.matcher(table);
+            Pattern pattern = tablePattern;
+            if (pattern != null && DataBaseType.Oracle == dataBaseType) {
+                Matcher m = pattern.matcher(table);
                 if (m.find()) {
-                    String[] tableStr = table.split("\\.");
-                    String tableWithoutSchema = tableStr[tableStr.length - 1];
-                    String finalHint = hintExpression.replaceAll(Constant.TABLE_NAME_PLACEHOLDER, tableWithoutSchema);
+                    int dotIndex = table.lastIndexOf('.');
+                    String tableWithoutSchema = dotIndex >= 0 ? table.substring(dotIndex + 1) : table;
+                    String finalHint = hintExpression.replace(Constant.TABLE_NAME_PLACEHOLDER, tableWithoutSchema);
                     LOG.info("table:{} use hint:{}.", table, finalHint);
                     return finalHint + column;
                 }

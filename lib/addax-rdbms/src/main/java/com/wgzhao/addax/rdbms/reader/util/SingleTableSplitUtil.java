@@ -33,15 +33,14 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.sql.Connection;
-import java.sql.JDBCType;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
-import java.util.Set;
 import java.util.StringJoiner;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
@@ -53,14 +52,9 @@ public class SingleTableSplitUtil
 {
     private static final Logger LOG = LoggerFactory.getLogger(SingleTableSplitUtil.class);
 
-    private static final Set<JDBCType> LONG_TYPES = Set.of(
-            JDBCType.BIGINT, JDBCType.INTEGER, JDBCType.SMALLINT, JDBCType.TINYINT
-    );
-
-    private static final Set<JDBCType> FLOAT_TYPES = Set.of(
-            JDBCType.DECIMAL, JDBCType.NUMERIC,
-            JDBCType.DOUBLE, JDBCType.FLOAT, JDBCType.REAL
-    );
+    // Sorted by ASCII code ('0'-'9', 'A'-'Z', '_', 'a'-'z') as required by Arrays.binarySearch
+    private static final char[] ALLOWED_CHARS =
+            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz".toCharArray();
 
     private SingleTableSplitUtil()
     {
@@ -171,12 +165,15 @@ public class SingleTableSplitUtil
         LOG.info("Get split pk min and max value sql [{}] is running...", pkRangeSQL);
         try (Connection conn = DBUtil.getConnection(dataBaseType, driverClass, jdbcURL, username, password)) {
             MinMaxPackage minMaxPackage = new MinMaxPackage();
-            try (ResultSet rs = DBUtil.query(conn, pkRangeSQL, 1)) {
+            ResultSet rs = null;
+            try {
+                rs = DBUtil.query(conn, pkRangeSQL, 1);
                 ResultSetMetaData rsMetaData = rs.getMetaData();
-                if (isLongType(rsMetaData.getColumnType(1))) {
+                int colType = rsMetaData.getColumnType(1);
+                if (isLongType(colType)) {
                     minMaxPackage.setType(MinMaxPackage.PkType.LONG);
                 }
-                else if (isFloatType(rsMetaData.getColumnType(1))) {
+                else if (isFloatType(colType)) {
                     minMaxPackage.setType(MinMaxPackage.PkType.FLOAT);
                 }
                 else {
@@ -186,6 +183,9 @@ public class SingleTableSplitUtil
                     minMaxPackage.setMin(rs.getObject(1));
                     minMaxPackage.setMax(rs.getObject(2));
                 }
+            }
+            finally {
+                DBUtil.closeDBResources(rs, null, null);
             }
 
             // MIN/MAX alone is an O(log N) index lookup, but adding a NULL-count aggregate
@@ -236,8 +236,13 @@ public class SingleTableSplitUtil
                 : String.format("SELECT count(*) FROM %s WHERE (%s) AND %s IS NULL", table, where, splitPK);
 
         LOG.info("Check null split key sql [{}] is running...", nullCheckSql);
-        try (ResultSet rs = DBUtil.query(conn, nullCheckSql, 1)) {
+        ResultSet rs = null;
+        try {
+            rs = DBUtil.query(conn, nullCheckSql, 1);
             return DBUtil.asyncResultSetNext(rs) && rs.getLong(1) > 0;
+        }
+        finally {
+            DBUtil.closeDBResources(rs, null, null);
         }
     }
 
@@ -276,6 +281,9 @@ public class SingleTableSplitUtil
                 pkMinAndMaxValue.getMin().toString(),
                 pkMinAndMaxValue.getMax().toString(),
                 adviceNum - 1);
+        if (splitPoints.isEmpty()) {
+            return genAllTypePkRangeWhereClause(splitPK, pkMinAndMaxValue, Collections.emptyList());
+        }
         String splitSql = buildStringSplitPointQuery(splitPK, dataBaseType, splitPoints);
         String jdbcURL = configuration.getString(Key.JDBC_URL);
         String username = configuration.getString(Key.USERNAME);
@@ -284,12 +292,17 @@ public class SingleTableSplitUtil
 
         LOG.info("split pk [sql={}] is running... ", splitSql);
 
-        rangeValue = new ArrayList<>();
-        try (Connection conn = DBUtil.getConnection(dataBaseType, driverClass, jdbcURL, username, password);
-                ResultSet rs = DBUtil.query(conn, splitSql, adviceNum)) {
-
-            while (DBUtil.asyncResultSetNext(rs)) {
-                rangeValue.add(rs.getObject(1));
+        rangeValue = new ArrayList<>(splitPoints.size());
+        try (Connection conn = DBUtil.getConnection(dataBaseType, driverClass, jdbcURL, username, password)) {
+            ResultSet rs = null;
+            try {
+                rs = DBUtil.query(conn, splitSql, adviceNum);
+                while (DBUtil.asyncResultSetNext(rs)) {
+                    rangeValue.add(rs.getObject(1));
+                }
+            }
+            finally {
+                DBUtil.closeDBResources(rs, null, null);
             }
         }
         catch (AddaxException e) {
@@ -359,12 +372,18 @@ public class SingleTableSplitUtil
 
     private static boolean isLongType(int type)
     {
-        return LONG_TYPES.contains(JDBCType.valueOf(type));
+        return switch (type) {
+            case Types.BIGINT, Types.INTEGER, Types.SMALLINT, Types.TINYINT -> true;
+            default -> false;
+        };
     }
 
     private static boolean isFloatType(int type)
     {
-        return FLOAT_TYPES.contains(JDBCType.valueOf(type));
+        return switch (type) {
+            case Types.DECIMAL, Types.NUMERIC, Types.DOUBLE, Types.FLOAT, Types.REAL -> true;
+            default -> false;
+        };
     }
 
     /**
@@ -463,10 +482,6 @@ public class SingleTableSplitUtil
     // Clamp the character to the nearest valid character from ALLOWED_CHARS
     private static char clampToAllowedChar(char c)
     {
-        // Define character set using predefined string
-        final String ALLOWED_CHARS_STR = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_";
-        final char[] ALLOWED_CHARS = ALLOWED_CHARS_STR.toCharArray();
-
         if (c <= ALLOWED_CHARS[0]) {
             return ALLOWED_CHARS[0];
         }
@@ -474,15 +489,14 @@ public class SingleTableSplitUtil
             return ALLOWED_CHARS[ALLOWED_CHARS.length - 1];
         }
 
-        // Find the nearest character using linear search
-        for (int i = 0; i < ALLOWED_CHARS.length - 1; i++) {
-            if (c >= ALLOWED_CHARS[i] && c <= ALLOWED_CHARS[i + 1]) {
-                // Choose the closer one
-                return (c - ALLOWED_CHARS[i]) <= (ALLOWED_CHARS[i + 1] - c) ?
-                        ALLOWED_CHARS[i] : ALLOWED_CHARS[i + 1];
-            }
+        int idx = Arrays.binarySearch(ALLOWED_CHARS, c);
+        if (idx >= 0) {
+            return ALLOWED_CHARS[idx];
         }
-        return c;
+        int insertionPoint = -idx - 1;
+        char low = ALLOWED_CHARS[insertionPoint - 1];
+        char high = ALLOWED_CHARS[insertionPoint];
+        return (c - low) <= (high - c) ? low : high;
     }
 
     /**
@@ -495,12 +509,11 @@ public class SingleTableSplitUtil
         }
 
         StringJoiner unionQuery = new StringJoiner(" UNION ALL ");
-        if (databaseType == DataBaseType.Oracle) {
-            splitPoints.forEach(point ->
-                    unionQuery.add(String.format("SELECT '%s' AS %s FROM DUAL", point, splitPK)));
-        } else {
-            splitPoints.forEach(point ->
-                    unionQuery.add(String.format("SELECT '%s' AS %s", point, splitPK)));
+        String template = databaseType == DataBaseType.Oracle
+                ? "SELECT '%s' AS %s FROM DUAL"
+                : "SELECT '%s' AS %s";
+        for (Object point : splitPoints) {
+            unionQuery.add(String.format(template, escapeSqlLiteral(String.valueOf(point)), splitPK));
         }
         return String.format("SELECT * FROM (%s) t ORDER BY %s", unionQuery, splitPK);
     }

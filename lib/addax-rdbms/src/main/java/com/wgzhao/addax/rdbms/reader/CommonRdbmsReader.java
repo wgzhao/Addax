@@ -49,10 +49,13 @@ import org.slf4j.LoggerFactory;
 
 import java.io.UnsupportedEncodingException;
 import java.math.BigInteger;
+import java.nio.charset.Charset;
+import java.sql.Array;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.SQLXML;
 import java.sql.Types;
 import java.util.Calendar;
 import java.util.List;
@@ -185,6 +188,8 @@ public class CommonRdbmsReader
         private String password;
         private String jdbcUrl;
         private String mandatoryEncoding;
+        private boolean hasMandatoryEncoding;
+        private Charset mandatoryCharset;
 
         private String basicMsg;
 
@@ -239,6 +244,16 @@ public class CommonRdbmsReader
             this.driverClass = readerSliceConfig.getString(Key.DRIVER_CLASS);
 
             this.mandatoryEncoding = readerSliceConfig.getString(Key.MANDATORY_ENCODING, "");
+            this.hasMandatoryEncoding = StringUtils.isNotBlank(this.mandatoryEncoding);
+            if (this.hasMandatoryEncoding) {
+                try {
+                    this.mandatoryCharset = Charset.forName(this.mandatoryEncoding);
+                }
+                catch (Exception ignore) {
+                    // defer invalid charset reporting to String(byte[], String) for compatibility
+                    this.mandatoryCharset = null;
+                }
+            }
 
             basicMsg = "jdbcUrl: " + this.jdbcUrl;
         }
@@ -262,14 +277,15 @@ public class CommonRdbmsReader
             queryPerfRecord.start();
             Connection conn = DBUtil.getConnection(this.dataBaseType, this.driverClass, jdbcUrl, username, password);
 
-            // session config related
-            DBUtil.dealWithSessionConfig(conn, readerSliceConfig, this.dataBaseType, basicMsg);
-
-            int columnNumber;
-            try (ResultSet rs = DBUtil.query(conn, querySql, fetchSize)) {
+            ResultSet rs = null;
+            try {
+                // session config related
+                DBUtil.dealWithSessionConfig(conn, readerSliceConfig, this.dataBaseType, basicMsg);
+                rs = DBUtil.query(conn, querySql, fetchSize);
                 queryPerfRecord.end();
                 ResultSetMetaData metaData = rs.getMetaData();
-                columnNumber = metaData.getColumnCount();
+                int columnNumber = metaData.getColumnCount();
+                cacheColumnMetaData(metaData);
 
                 PerfRecord allResultPerfRecord = new PerfRecord(taskGroupId, taskId, PerfRecord.PHASE.RESULT_NEXT_ALL);
                 allResultPerfRecord.start();
@@ -290,7 +306,7 @@ public class CommonRdbmsReader
                 throw RdbmsException.asQueryException(e, querySql);
             }
             finally {
-                DBUtil.closeDBResources(null, conn);
+                DBUtil.closeDBResources(rs, null, conn);
             }
         }
 
@@ -359,21 +375,28 @@ public class CommonRdbmsReader
                 case Types.LONGVARCHAR:
                 case Types.NVARCHAR:
                 case Types.LONGNVARCHAR:
-                    if (StringUtils.isBlank(mandatoryEncoding)) {
+                    if (!hasMandatoryEncoding) {
                         // read the string directly when no explicit encoding is required,
                         // avoiding a redundant getBytes round trip
                         return new StringColumn(rs.getString(i));
                     }
                     byte[] rawBytes = rs.getBytes(i);
-                    // a SQL NULL stays NULL instead of being decoded into an empty string
-                    return new StringColumn(rawBytes == null ? null : new String(rawBytes, mandatoryEncoding));
+                    if (rawBytes == null) {
+                        // a SQL NULL stays NULL instead of being decoded into an empty string
+                        return new StringColumn(null);
+                    }
+                    return new StringColumn(mandatoryCharset != null
+                            ? new String(rawBytes, mandatoryCharset)
+                            : new String(rawBytes, mandatoryEncoding));
                 case Types.CLOB:
                 case Types.NCLOB:
                     return new StringColumn(rs.getString(i));
                 case Types.SMALLINT:
                 case Types.TINYINT:
-                case Types.INTEGER:
-                    return new LongColumn(rs.getString(i));
+                case Types.INTEGER: {
+                    long intVal = rs.getLong(i);
+                    return rs.wasNull() ? new LongColumn((Long) null) : new LongColumn(intVal);
+                }
                 case Types.BIGINT: {
                     String raw = rs.getString(i);
                     if (raw == null) {
@@ -443,21 +466,28 @@ public class CommonRdbmsReader
                     }
                     return new BytesColumn(rs.getBytes(i));
 
-                case Types.ARRAY:
-                    return new StringColumn(Objects.isNull(rs.getObject(i)) ? null : rs.getArray(i).toString());
-                case Types.SQLXML: {
-                    var xml = rs.getSQLXML(i);
-                    // getString on a NULL SQLXML throws, so keep the SQL NULL as a null column
-                    return new StringColumn(xml == null ? null : xml.getString());
+                case Types.ARRAY: {
+                    Array array = rs.getArray(i);
+                    return new StringColumn(array == null ? null : array.toString());
                 }
-                default:
+                case Types.SQLXML: {
+                    SQLXML xml = rs.getSQLXML(i);
+                    if (xml == null) {
+                        return new StringColumn(null);
+                    }
+                    try {
+                        return new StringColumn(xml.getString());
+                    }
+                    finally {
+                        xml.free();
+                    }
+                }
+                default: {
                     LOG.debug("Unknown data type: {} (typeName: {}) at field name: {}, using getObject().",
                             colType, cachedTypeNames[i], cachedColumnNames[i]);
-                    String stringData = null;
-                    if (rs.getObject(i) != null) {
-                        stringData = rs.getObject(i).toString();
-                    }
-                    return new StringColumn(stringData);
+                    Object obj = rs.getObject(i);
+                    return new StringColumn(obj == null ? null : obj.toString());
+                }
             }
         }
 
@@ -581,13 +611,9 @@ public class CommonRdbmsReader
                 TaskPluginCollector taskPluginCollector)
         {
             Record record = recordSender.createRecord();
-            Column[] columns = new Column[columnNumber];
             try {
                 for (int i = 1; i <= columnNumber; i++) {
-                    columns[i - 1] = createColumn(rs, metaData, i);
-                }
-                for (Column col : columns) {
-                    record.addColumn(col);
+                    record.addColumn(createColumn(rs, metaData, i));
                 }
                 return record;
             }

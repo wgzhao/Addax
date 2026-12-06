@@ -20,20 +20,18 @@
 package com.wgzhao.addax.rdbms.util;
 
 import com.wgzhao.addax.core.exception.AddaxException;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
-import java.util.LinkedHashSet;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.CONNECT_ERROR;
 
@@ -47,7 +45,6 @@ import static com.wgzhao.addax.core.spi.ErrorCode.CONNECT_ERROR;
  */
 public class SchemaProbe
 {
-    private static final Logger LOG = LoggerFactory.getLogger(SchemaProbe.class);
 
     /**
      * Column metadata gathered from JDBC ResultSetMetaData, plus primary key info.
@@ -82,7 +79,7 @@ public class SchemaProbe
      * can be established. The driver jar is expected on the runtime classpath.
      */
 
-    private static Connection connect(DataBaseType dataBaseType, String jdbcUrl, String username, String password)
+    private static Connection connect(String jdbcUrl, String username, String password)
             throws SQLException
     {
         return java.sql.DriverManager.getConnection(jdbcUrl, username, password);
@@ -119,7 +116,10 @@ public class SchemaProbe
         loadDriver(dataBaseType);
         // plain DriverManager connection instead of DBUtil's DBCP pool, because DBCP
         // scans every Driver on the classpath and fails on unrelated plugins' drivers
-        try (Connection conn = connect(dataBaseType, jdbcUrl, username, password)) {
+        try (Connection conn = connect(jdbcUrl, username, password)) {
+            if (database == null) {
+                return listTables(conn, null, null);
+            }
             List<String> tables = listTables(conn, database, database);
             if (tables.isEmpty()) {
                 tables = listTables(conn, null, database);
@@ -153,7 +153,7 @@ public class SchemaProbe
         loadDriver(dataBaseType);
         // plain DriverManager connection instead of DBUtil's DBCP pool, because DBCP
         // scans every Driver on the classpath and fails on unrelated plugins' drivers
-        try (Connection conn = connect(dataBaseType, jdbcUrl, username, password)) {
+        try (Connection conn = connect(jdbcUrl, username, password)) {
             return getPrimaryKeys(conn, database, table);
         }
         catch (SQLException e) {
@@ -177,7 +177,7 @@ public class SchemaProbe
         loadDriver(dataBaseType);
         // plain DriverManager connection instead of DBUtil's DBCP pool, because DBCP
         // scans every Driver on the classpath and fails on unrelated plugins' drivers
-        try (Connection conn = connect(dataBaseType, jdbcUrl, username, password)) {
+        try (Connection conn = connect(jdbcUrl, username, password)) {
             return getColumns(conn, database, table);
         }
         catch (SQLException e) {
@@ -219,51 +219,58 @@ public class SchemaProbe
         return tables;
     }
 
-    private static List<String> getPrimaryKeys(Connection conn, String catalog, String table)
+    private static List<String> getPrimaryKeys(Connection conn, String database, String table)
             throws SQLException
     {
-        // drivers disagree on where the database name lives (catalog vs schema),
-        // so fall back to no catalog when the first attempt returns nothing
-        List<String> keys = readPrimaryKeys(conn, catalog, table);
+        if (database == null) {
+            return readPrimaryKeys(conn, null, null, table);
+        }
+        // drivers disagree on where the database name lives (catalog vs schema)
+        List<String> keys = readPrimaryKeys(conn, database, null, table);
         if (keys.isEmpty()) {
-            keys = readPrimaryKeys(conn, null, table);
+            keys = readPrimaryKeys(conn, null, database, table);
+        }
+        if (keys.isEmpty()) {
+            keys = readPrimaryKeys(conn, null, null, table);
         }
         return keys;
     }
 
-    private static List<String> readPrimaryKeys(Connection conn, String catalog, String table)
+    private static List<String> readPrimaryKeys(Connection conn, String catalog, String schema, String table)
             throws SQLException
     {
         DatabaseMetaData metaData = conn.getMetaData();
-        List<String[]> keys = new ArrayList<>();
-        try (ResultSet rs = metaData.getPrimaryKeys(catalog, null, table)) {
+        Map<Short, String> orderedKeys = new TreeMap<>();
+        try (ResultSet rs = metaData.getPrimaryKeys(catalog, schema, table)) {
             while (rs.next()) {
-                keys.add(new String[] {rs.getString("KEY_SEQ"), rs.getString("COLUMN_NAME")});
+                orderedKeys.put(rs.getShort("KEY_SEQ"), rs.getString("COLUMN_NAME"));
             }
         }
-        keys.sort((a, b) -> Integer.compare(Integer.parseInt(a[0]), Integer.parseInt(b[0])));
-        List<String> result = new ArrayList<>();
-        for (String[] key : keys) {
-            result.add(key[1]);
-        }
-        return result;
+        return new ArrayList<>(orderedKeys.values());
     }
 
-    private static List<ColumnInfo> getColumns(Connection conn, String catalog, String table)
+    private static List<ColumnInfo> getColumns(Connection conn, String database, String table)
             throws SQLException
     {
-        Set<String> pkColumns = new LinkedHashSet<>(getPrimaryKeys(conn, catalog, table));
+        List<String> pkList = getPrimaryKeys(conn, database, table);
+        Set<String> pkColumns = new HashSet<>(pkList.size() * 2);
+        for (String pk : pkList) {
+            if (pk != null) {
+                pkColumns.add(pk.toLowerCase());
+            }
+        }
         List<Map<String, Object>> meta = DBUtil.getColumnMetaData(conn, table, "*");
-        List<ColumnInfo> columns = new ArrayList<>();
+        List<ColumnInfo> columns = new ArrayList<>(Math.max(0, meta.size() - 1));
         // index 0 is a null placeholder kept by getColumnMetaData
         for (int i = 1; i < meta.size(); i++) {
             Map<String, Object> row = meta.get(i);
+            String name = (String) row.get("name");
             columns.add(new ColumnInfo(
-                    (String) row.get("name"),
+                    name,
                     (String) row.get("typeName"),
                     (Integer) row.get("precision"),
                     (Integer) row.get("scale"),
-                    pkColumns.contains(((String) row.get("name")).toLowerCase())));
+                    name != null && pkColumns.contains(name.toLowerCase())));
         }
         return columns;
     }

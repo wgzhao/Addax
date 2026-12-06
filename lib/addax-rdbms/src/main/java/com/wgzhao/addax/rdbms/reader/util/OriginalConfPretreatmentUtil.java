@@ -39,7 +39,6 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
-import java.util.function.Predicate;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.EXECUTE_FAIL;
@@ -79,7 +78,7 @@ public final class OriginalConfPretreatmentUtil
                             if (password.startsWith(Constant.ENC_PASSWORD_PREFIX)) {
                                 // Encrypted password, need to decrypt
                                 var decryptPassword = EncryptUtil.decrypt(
-                                        password.substring(6, password.length() - 1));
+                                        password.substring(Constant.ENC_PASSWORD_PREFIX.length(), password.length() - 1));
                                 originalConfig.set(Key.PASSWORD, decryptPassword);
                             }
                         },
@@ -211,7 +210,7 @@ public final class OriginalConfPretreatmentUtil
 
                 var excludeColumns = originalConfig.getList(EXCLUDE_COLUMN, String.class);
 
-                if (!excludeColumns.isEmpty()) {
+                if (excludeColumns != null && !excludeColumns.isEmpty()) {
                     // Get all columns of table and exclude the excludeColumns
                     // Note: getTableColumns returns already-quoted column names,
                     // so we need to quote excludeColumns the same way for comparison
@@ -317,13 +316,11 @@ public final class OriginalConfPretreatmentUtil
             originalConfig.set(Key.CONNECTION + "." + Key.QUERY_SQL, result);
         }
 
-        Predicate<Boolean> neitherConfigured = mode -> !mode;
-        Predicate<Boolean> bothConfigured = mode -> mode;
-
-        if (neitherConfigured.test(isTableMode) && neitherConfigured.test(isQuerySqlMode)) {
+        if (!isTableMode && !isQuerySqlMode) {
             throw AddaxException.asAddaxException(
                     REQUIRED_VALUE, "You must configure either table or querySql.");
-        } else if (bothConfigured.test(isTableMode) && bothConfigured.test(isQuerySqlMode)) {
+        }
+        if (isTableMode && isQuerySqlMode) {
             throw AddaxException.asAddaxException(CONFIG_ERROR,
                     "You cannot configure both table and querySql at the same time.");
         }

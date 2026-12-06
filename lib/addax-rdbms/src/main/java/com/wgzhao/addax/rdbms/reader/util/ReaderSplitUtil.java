@@ -55,19 +55,16 @@ public final class ReaderSplitUtil
     public static List<Configuration> doSplit(DataBaseType dataBaseType, Configuration originalSliceConfig, int adviceNumber)
     {
         boolean isTableMode = originalSliceConfig.getBool(Key.IS_TABLE_MODE);
-        boolean isUserSpecifyEachTableSplitSize = originalSliceConfig.getInt(Key.EACH_TABLE_SPLIT_SIZE, -1) != -1;
+        int userEachTableSplitSize = originalSliceConfig.getInt(Key.EACH_TABLE_SPLIT_SIZE, -1);
+        boolean isUserSpecifyEachTableSplitSize = userEachTableSplitSize != -1;
         int eachTableShouldSplitNumber = -1;
         if (isTableMode) {
             // The adviceNumber is the number of channels, i.e., the number of concurrent tasks in Addax
             // eachTableShouldSplitNumber is the number of splits that a single table should be split into,
             // and the rounding up may not have a proportional relationship with adviceNumber
-            if (!isUserSpecifyEachTableSplitSize) {
-                eachTableShouldSplitNumber = calculateEachTableShouldSplitNumber(
-                        adviceNumber, originalSliceConfig.getInt(Key.TABLE_NUMBER));
-            }
-            else {
-                eachTableShouldSplitNumber = originalSliceConfig.getInt(Key.EACH_TABLE_SPLIT_SIZE, -1);
-            }
+            eachTableShouldSplitNumber = isUserSpecifyEachTableSplitSize
+                    ? userEachTableSplitSize
+                    : calculateEachTableShouldSplitNumber(adviceNumber, originalSliceConfig.getInt(Key.TABLE_NUMBER));
         }
 
         String column = originalSliceConfig.getString(Key.COLUMN);
@@ -194,7 +191,6 @@ public final class ReaderSplitUtil
      */
     private static int calculateEachTableShouldSplitNumber(int adviceNumber, int tableNumber)
     {
-        double tempNum = 1.0 * adviceNumber / tableNumber;
-        return (int) Math.ceil(tempNum);
+        return (adviceNumber + tableNumber - 1) / tableNumber;
     }
 }

@@ -35,7 +35,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.sql.Connection;
-import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
@@ -168,8 +168,8 @@ public final class OriginalConfPretreatmentUtil
                 }
                 else if (userConfiguredColumns.size() > allColumns.size()) {
                     throw AddaxException.asAddaxException(CONFIG_ERROR,
-                            "The number of columns your configured " + userConfiguredColumns.size()
-                                    + "are greater than the number of table columns " + allColumns.size());
+                            "The number of columns you configured " + userConfiguredColumns.size()
+                                    + " is greater than the number of table columns " + allColumns.size());
                 }
                 else {
                     // Ensure the column is not duplicated
@@ -196,10 +196,7 @@ public final class OriginalConfPretreatmentUtil
     {
         List<String> columns = originalConfig.getList(Key.COLUMN, String.class);
         String writeMode = originalConfig.getString(Key.WRITE_MODE, "INSERT");
-        List<String> valueHolders = new ArrayList<>(columns.size());
-        for (int i = 0; i < columns.size(); i++) {
-            valueHolders.add("?");
-        }
+        List<String> valueHolders = Collections.nCopies(columns.size(), "?");
 
         String writeDataSqlTemplate = WriterUtil.getWriteTemplate(columns, valueHolders, writeMode, dataBaseType, false);
         LOG.info("Writing data using [{}].", writeDataSqlTemplate);

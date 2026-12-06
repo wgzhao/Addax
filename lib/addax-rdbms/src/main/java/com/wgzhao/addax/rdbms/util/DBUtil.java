@@ -44,6 +44,8 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.CONNECT_ERROR;
@@ -64,8 +66,8 @@ public final class DBUtil
     // how long a borrowed connection may take to validate itself (seconds)
     private static final int VALIDATION_TIMEOUT_SEC = 30;
 
-    private static final Map<String, BasicDataSource> DS_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
-    private static volatile boolean shutdownHookRegistered = false;
+    private static final Map<String, BasicDataSource> DS_CACHE = new ConcurrentHashMap<>();
+    private static final AtomicBoolean SHUTDOWN_HOOK_REGISTERED = new AtomicBoolean(false);
 
     private DBUtil()
     {
@@ -201,23 +203,21 @@ public final class DBUtil
      */
     public static boolean needCheckDeletePrivilege(Configuration originalConfig)
     {
-        var allSqls = new ArrayList<String>();
+        return hasDeleteSql(originalConfig.getList(Key.PRE_SQL, String.class))
+                || hasDeleteSql(originalConfig.getList(Key.POST_SQL, String.class));
+    }
 
-        // Using Optional.ofNullable to handle potential null lists
-        var preSQLs = originalConfig.getList(Key.PRE_SQL, String.class);
-        var postSQLs = originalConfig.getList(Key.POST_SQL, String.class);
-
-        if (preSQLs != null && !preSQLs.isEmpty()) {
-            allSqls.addAll(preSQLs);
+    private static boolean hasDeleteSql(List<String> sqls)
+    {
+        if (sqls == null || sqls.isEmpty()) {
+            return false;
         }
-        if (postSQLs != null && !postSQLs.isEmpty()) {
-            allSqls.addAll(postSQLs);
+        for (String sql : sqls) {
+            if (StringUtils.isNotBlank(sql) && StringUtils.startsWithIgnoreCase(sql.trim(), "DELETE")) {
+                return true;
+            }
         }
-
-        // Using Stream API for more expressive code
-        return allSqls.stream()
-                .filter(StringUtils::isNotBlank)
-                .anyMatch(sql -> sql.trim().toUpperCase().startsWith("DELETE"));
+        return false;
     }
 
     /**
@@ -350,9 +350,15 @@ public final class DBUtil
             LOG.warn("The current database does not support TYPE_FORWARD_ONLY/CONCUR_READ_ONLY");
             stmt = conn.createStatement(); //NOSONAR
         }
-        stmt.setFetchSize(fetchSize);
-        stmt.setQueryTimeout(queryTimeout);
-        return stmt.executeQuery(sql);
+        try {
+            stmt.setFetchSize(fetchSize);
+            stmt.setQueryTimeout(queryTimeout);
+            return stmt.executeQuery(sql);
+        }
+        catch (Throwable t) {
+            closeDBResources(null, stmt, null);
+            throw t;
+        }
     }
 
     /**
@@ -464,14 +470,15 @@ public final class DBUtil
      */
     public static List<Map<String, Object>> getColumnMetaData(Connection conn, String tableName, String column)
     {
-        List<Map<String, Object>> result = new ArrayList<>();
-        // Skip index 0, compliant with JDBC ResultSet and ResultSetMetaData
-        result.add(null);
-
-        try (var statement = conn.createStatement()) {
-            ResultSetMetaData metaData = statement.executeQuery(buildColumnProbeSql(conn, tableName, column)).getMetaData();
-            for (int i = 1; i <= metaData.getColumnCount(); i++) {
-                Map<String, Object> map = new HashMap<>();
+        try (Statement statement = conn.createStatement();
+                ResultSet rs = statement.executeQuery(buildColumnProbeSql(conn, tableName, column))) {
+            ResultSetMetaData metaData = rs.getMetaData();
+            int columnCount = metaData.getColumnCount();
+            List<Map<String, Object>> result = new ArrayList<>(columnCount + 1);
+            // Skip index 0, compliant with JDBC ResultSet and ResultSetMetaData
+            result.add(null);
+            for (int i = 1; i <= columnCount; i++) {
+                Map<String, Object> map = new HashMap<>(8);
                 map.put("name", metaData.getColumnName(i));
                 map.put("type", metaData.getColumnType(i));
                 map.put("label", metaData.getColumnLabel(i));
@@ -566,20 +573,18 @@ public final class DBUtil
         // Callers are expected to close the ResultSet and the Statement (or use closeDBResources)
         // to avoid closing the Statement before the ResultSet is consumed.
         Statement stmt = conn.createStatement(ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY); //NOSONAR
-        stmt.setQueryTimeout(DEFAULT_QUERY_TIMEOUT_SEC);
-        boolean hasResultSet = stmt.execute(sql);
-        if (hasResultSet) {
-            return stmt.getResultSet();
-        }
-        else {
+        try {
+            stmt.setQueryTimeout(DEFAULT_QUERY_TIMEOUT_SEC);
+            if (stmt.execute(sql)) {
+                return stmt.getResultSet();
+            }
             // no ResultSet produced, close the statement immediately
-            try {
-                stmt.close();
-            }
-            catch (SQLException ignored) {
-                // ignore
-            }
+            closeDBResources(null, stmt, null);
             return null;
+        }
+        catch (Throwable t) {
+            closeDBResources(null, stmt, null);
+            throw t;
         }
     }
 
@@ -748,16 +753,19 @@ public final class DBUtil
 
             Configuration configuration = Configuration.from(new File(pluginJsonPath));
             List<String> drivers = configuration.getList("drivers", String.class);
+            if (drivers == null || drivers.isEmpty()) {
+                return;
+            }
 
             // Load drivers sequentially to avoid potential class loading conflicts
-            drivers.forEach(driver -> {
+            for (String driver : drivers) {
                 try {
                     Class.forName(driver);
                 }
                 catch (ClassNotFoundException e) {
                     throw new RuntimeException("Driver class not found: " + driver, e);
                 }
-            });
+            }
         }
         catch (RuntimeException e) {
             if (e.getCause() instanceof ClassNotFoundException) {
@@ -841,19 +849,13 @@ public final class DBUtil
             effectiveDriver = dataBaseType.effectiveDriverClass(driverClassName);
         }
         String key = dsKey(effectiveDriver, effectiveUrl, username, password);
-        // the cache lookup stays lock-free; only pool creation is serialized
-        BasicDataSource ds = DS_CACHE.get(key);
-        if (ds == null) {
-            synchronized (DS_CACHE) {
-                ds = DS_CACHE.get(key);
-                if (ds == null) {
-                    ds = buildDataSource(dataBaseType, effectiveDriver, effectiveUrl, username, password, timeoutSeconds);
-                    DS_CACHE.put(key, ds);
-                    registerShutdownHookOnce();
-                }
-            }
-        }
-        return ds;
+        final String finalUrl = effectiveUrl;
+        final String finalDriver = effectiveDriver;
+        return DS_CACHE.computeIfAbsent(key, k -> {
+            BasicDataSource ds = buildDataSource(dataBaseType, finalDriver, finalUrl, username, password, timeoutSeconds);
+            registerShutdownHookOnce();
+            return ds;
+        });
     }
 
     private static BasicDataSource buildDataSource(DataBaseType dataBaseType, String driverClassName, String url, String username, String password, int timeoutSeconds) {
@@ -881,13 +883,17 @@ public final class DBUtil
     }
 
     private static void registerShutdownHookOnce() {
-        if (!shutdownHookRegistered) {
+        if (SHUTDOWN_HOOK_REGISTERED.compareAndSet(false, true)) {
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
                 DS_CACHE.values().forEach(d -> {
-                    try { d.close(); } catch (Exception ignore) {}
+                    try {
+                        d.close();
+                    }
+                    catch (Exception ignore) {
+                        // ignore during JVM shutdown
+                    }
                 });
             }, "addax-ds-shutdown"));
-            shutdownHookRegistered = true;
         }
     }
 }
