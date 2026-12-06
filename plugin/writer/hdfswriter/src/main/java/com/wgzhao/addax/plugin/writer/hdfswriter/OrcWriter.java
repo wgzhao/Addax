@@ -67,7 +67,7 @@ public class OrcWriter
         implements IHDFSWriter
 {
     private static final Logger logger = LoggerFactory.getLogger(OrcWriter.class);
-    private static final int DEFAULT_BATCH_SIZE = 4096;
+    private static final int DEFAULT_BATCH_SIZE = 1024;
     private static final ThreadLocal<SimpleDateFormat> TIMESTAMP_FORMAT =
             ThreadLocal.withInitial(() -> new SimpleDateFormat("yyyy-MM-dd HH:mm:ss"));
 
