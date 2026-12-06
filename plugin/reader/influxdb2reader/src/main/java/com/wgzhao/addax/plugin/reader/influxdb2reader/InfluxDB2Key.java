@@ -25,6 +25,10 @@ import com.wgzhao.addax.core.base.Key;
 public final class InfluxDB2Key
         extends Key
 {
+    private InfluxDB2Key()
+    {
+    }
+
     /** Endpoint. */
     public static final String ENDPOINT = "endpoint";
     /** Bucket. */

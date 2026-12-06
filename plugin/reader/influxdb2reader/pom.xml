@@ -39,11 +39,6 @@
         </dependency>
 
         <dependency>
-            <groupId>com.wgzhao.addax</groupId>
-            <artifactId>addax-rdbms</artifactId>
-        </dependency>
-
-        <dependency>
             <groupId>com.influxdb</groupId>
             <artifactId>influxdb-client-java</artifactId>
         </dependency>

@@ -119,7 +119,7 @@ public class InfluxDB2Reader
         @Override
         public List<Configuration> split(int adviceNumber)
         {
-            return List.of(super.getPluginJobConf());
+            return List.of(this.originalConfig.clone());
         }
 
         @Override
@@ -205,7 +205,10 @@ public class InfluxDB2Reader
         {
             List<String> target = this.measurements;
             if (target.isEmpty()) {
-                target = distinctValues(influxDBClient, "schema.measurements(bucket: %s)".formatted(quote(bucket)));
+                // schema.measurements() defaults to start: -30d in Flux; use tagValues with start: 0
+                // so historical buckets older than 30 days are still discovered
+                target = distinctValues(influxDBClient,
+                        "schema.tagValues(bucket: %s, tag: \"_measurement\", start: 0)".formatted(quote(bucket)));
                 LOG.info("No measurement is configured, reading all measurements of bucket [{}]: {}", bucket, target);
             }
 
@@ -236,7 +239,7 @@ public class InfluxDB2Reader
 
             if (!unknown.isEmpty()) {
                 String all = String.join(", ", distinctValues(influxDBClient,
-                        "schema.measurements(bucket: %s)".formatted(quote(bucket))));
+                        "schema.tagValues(bucket: %s, tag: \"_measurement\", start: 0)".formatted(quote(bucket))));
                 throw AddaxException.asAddaxException(CONFIG_ERROR,
                         "The measurement(s) %s do not exist in bucket [%s], available measurement(s): [%s]"
                                 .formatted(unknown, bucket, all));
@@ -429,7 +432,12 @@ public class InfluxDB2Reader
 
     private static String quote(String value)
     {
-        return "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+        return "\"" + value
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+                .replace("${", "\\${")
+                .replace("\r", "\\r")
+                .replace("\n", "\\n") + "\"";
     }
 
     private static boolean isBlank(String value)
