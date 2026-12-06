@@ -49,7 +49,8 @@ import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.StringWriter;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.charset.UnsupportedCharsetException;
 import java.nio.file.Files;
 import java.nio.file.Paths;
@@ -112,9 +113,11 @@ public class JsonReader
                     case DOUBLE -> new DoubleColumn(value);
                     case BOOLEAN -> new BoolColumn(value);
                     // without an explicit format, the formats configured by common.column.* are tried
-                    case DATE -> dateFormat != null && value != null
-                            ? new DateColumn(dateFormat.parse(value))
-                            : new DateColumn(new StringColumn(value).asDate());
+                    case DATE -> value == null
+                            ? new DateColumn()
+                            : (dateFormat != null
+                                    ? new DateColumn(dateFormat.parse(value))
+                                    : new DateColumn(new StringColumn(value).asDate()));
                 };
             }
             catch (Exception e) {
@@ -193,7 +196,7 @@ public class JsonReader
         {
             columnConf.getNecessaryValue(Key.TYPE, REQUIRED_VALUE);
             // fail early on an unsupported type instead of on the first record
-            ColumnType.of(columnConf.getString(Key.TYPE));
+            ColumnType type = ColumnType.of(columnConf.getString(Key.TYPE));
             var columnIndex = columnConf.getString(Key.INDEX);
             var columnValue = columnConf.getString(Key.VALUE);
 
@@ -205,6 +208,32 @@ public class JsonReader
             if (columnIndex != null && columnValue != null) {
                 throw AddaxException.asAddaxException(CONFIG_ERROR,
                         "Both index and value are set, only one is allowed");
+            }
+
+            if (columnIndex != null) {
+                if (StringUtils.isBlank(columnIndex)) {
+                    throw AddaxException.asAddaxException(CONFIG_ERROR, "Column index must not be blank");
+                }
+                try {
+                    JsonPath.compile(columnIndex);
+                }
+                catch (RuntimeException e) {
+                    throw AddaxException.asAddaxException(CONFIG_ERROR,
+                            "Invalid JsonPath expression [" + columnIndex + "]: " + e.getMessage(), e);
+                }
+            }
+
+            if (type == ColumnType.DATE) {
+                String format = columnConf.getString(Key.FORMAT);
+                if (StringUtils.isNotBlank(format)) {
+                    try {
+                        new SimpleDateFormat(format);
+                    }
+                    catch (IllegalArgumentException e) {
+                        throw AddaxException.asAddaxException(CONFIG_ERROR,
+                                "Invalid date format [" + format + "]: " + e.getMessage(), e);
+                    }
+                }
             }
         }
 
@@ -326,7 +355,31 @@ public class JsonReader
                 // a container cannot be converted to a scalar type, keep its json text instead of dropping it
                 return plan.type().parse(jsonProvider.toJson(value), plan.dateFormat());
             }
-            return plan.type().parse(String.valueOf(value), plan.dateFormat());
+            // Fast-path native JSON primitives to avoid stringify-and-reparse per cell
+            return switch (plan.type()) {
+                case LONG -> {
+                    if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
+                        yield new LongColumn(((Number) value).longValue());
+                    }
+                    if (value instanceof BigInteger bi) {
+                        yield new LongColumn(bi);
+                    }
+                    yield plan.type().parse(String.valueOf(value), plan.dateFormat());
+                }
+                case DOUBLE -> {
+                    if (value instanceof BigDecimal bd) {
+                        yield new DoubleColumn(bd);
+                    }
+                    if (value instanceof Double || value instanceof Float) {
+                        yield new DoubleColumn(((Number) value).doubleValue());
+                    }
+                    yield plan.type().parse(String.valueOf(value), plan.dateFormat());
+                }
+                case BOOLEAN -> value instanceof Boolean b
+                        ? new BoolColumn(b)
+                        : plan.type().parse(String.valueOf(value), plan.dateFormat());
+                default -> plan.type().parse(String.valueOf(value), plan.dateFormat());
+            };
         }
 
         /**
@@ -349,24 +402,29 @@ public class JsonReader
                     // a blank line holds no record, skip it instead of failing the job
                     continue;
                 }
-                DocumentContext document = parse.parse(jsonLine);
                 Record record = recordSender.createRecord();
-                for (int i = 0; i < columnPlans.size(); i++) {
-                    ColumnPlan plan = columnPlans.get(i);
-                    if (plan.constant() != null) {
-                        record.addColumn(plan.constant());
-                        continue;
+                try {
+                    DocumentContext document = parse.parse(jsonLine);
+                    for (int i = 0; i < columnPlans.size(); i++) {
+                        ColumnPlan plan = columnPlans.get(i);
+                        if (plan.constant() != null) {
+                            record.addColumn(plan.constant());
+                            continue;
+                        }
+                        Object value = document.read(plan.path());
+                        if (value == null && !nullWarned[i]) {
+                            nullWarned[i] = true;
+                            LOG.warn("The index [{}] matches no value in some records, the column is null there",
+                                    plan.path().getPath());
+                        }
+                        record.addColumn(toColumn(plan, value));
                     }
-                    Object value = document.read(plan.path());
-                    if (value == null && !nullWarned[i]) {
-                        nullWarned[i] = true;
-                        LOG.warn("The index [{}] matches no value in some records, the column is null there",
-                                plan.path().getPath());
-                    }
-                    record.addColumn(toColumn(plan, value));
+                    recordSender.sendToWriter(record);
+                    recordNum++;
                 }
-                recordSender.sendToWriter(record);
-                recordNum++;
+                catch (Exception e) {
+                    getTaskPluginCollector().collectDirtyRecord(record, e);
+                }
             }
             return recordNum;
         }
@@ -384,9 +442,17 @@ public class JsonReader
         private long parseJsonDocument(BufferedReader reader, RecordSender recordSender)
                 throws IOException
         {
-            StringWriter buffer = new StringWriter(Constant.DEFAULT_BUFFER_SIZE);
-            reader.transferTo(buffer);
-            DocumentContext document = parse.parse(buffer.toString());
+            StringBuilder buffer = new StringBuilder(Constant.DEFAULT_BUFFER_SIZE);
+            char[] chunk = new char[Constant.DEFAULT_BUFFER_SIZE];
+            int n;
+            while ((n = reader.read(chunk)) != -1) {
+                buffer.append(chunk, 0, n);
+            }
+            String content = buffer.toString();
+            if (content.isBlank()) {
+                return 0;
+            }
+            DocumentContext document = parse.parse(content);
 
             List<List<?>> columns = new ArrayList<>(columnPlans.size());
             JsonPath counterPath = null;
@@ -437,21 +503,28 @@ public class JsonReader
                 recordNum = 0;
             }
 
+            long emitted = 0;
             for (int i = 0; i < recordNum; i++) {
                 Record record = recordSender.createRecord();
-                for (int j = 0; j < columnPlans.size(); j++) {
-                    ColumnPlan plan = columnPlans.get(j);
-                    if (plan.constant() != null) {
-                        record.addColumn(plan.constant());
+                try {
+                    for (int j = 0; j < columnPlans.size(); j++) {
+                        ColumnPlan plan = columnPlans.get(j);
+                        if (plan.constant() != null) {
+                            record.addColumn(plan.constant());
+                        }
+                        else {
+                            List<?> values = columns.get(j);
+                            record.addColumn(toColumn(plan, values == null ? null : values.get(i)));
+                        }
                     }
-                    else {
-                        List<?> values = columns.get(j);
-                        record.addColumn(toColumn(plan, values == null ? null : values.get(i)));
-                    }
+                    recordSender.sendToWriter(record);
+                    emitted++;
                 }
-                recordSender.sendToWriter(record);
+                catch (Exception e) {
+                    getTaskPluginCollector().collectDirtyRecord(record, e);
+                }
             }
-            return recordNum;
+            return emitted;
         }
 
         @Override
@@ -479,9 +552,23 @@ public class JsonReader
                 return StorageReaderUtil.createBufferedReader(input, compress, encoding, Constant.DEFAULT_BUFFER_SIZE);
             }
             catch (CompressorException e) {
-                input.close();
+                closeQuietly(input, e);
                 throw AddaxException.asAddaxException(NOT_SUPPORT_TYPE,
                         "The compress algorithm [" + compress + "] is unsupported yet", e);
+            }
+            catch (Throwable t) {
+                closeQuietly(input, t);
+                throw t;
+            }
+        }
+
+        private static void closeQuietly(InputStream input, Throwable primary)
+        {
+            try {
+                input.close();
+            }
+            catch (IOException suppressed) {
+                primary.addSuppressed(suppressed);
             }
         }
 
