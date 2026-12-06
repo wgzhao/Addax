@@ -21,6 +21,7 @@ package com.wgzhao.addax.plugin.reader.kudureader;
 
 import com.wgzhao.addax.core.element.BoolColumn;
 import com.wgzhao.addax.core.element.BytesColumn;
+import com.wgzhao.addax.core.element.DateColumn;
 import com.wgzhao.addax.core.element.DoubleColumn;
 import com.wgzhao.addax.core.element.LongColumn;
 import com.wgzhao.addax.core.element.Record;
@@ -30,6 +31,7 @@ import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordSender;
 import com.wgzhao.addax.core.spi.Reader;
 import com.wgzhao.addax.core.util.Configuration;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.hadoop.security.UserGroupInformation;
 import org.apache.kudu.ColumnSchema;
 import org.apache.kudu.Schema;
@@ -44,15 +46,18 @@ import org.apache.kudu.client.RowResultIterator;
 
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.PrivilegedExceptionAction;
 import java.sql.Date;
-import java.text.ParseException;
-import java.text.SimpleDateFormat;
+import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
-import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -64,7 +69,9 @@ import static com.wgzhao.addax.core.base.Key.KERBEROS_PRINCIPAL;
 import static com.wgzhao.addax.core.base.Key.WHERE;
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.ILLEGAL_VALUE;
+import static com.wgzhao.addax.core.spi.ErrorCode.LOGIN_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.NOT_SUPPORT_TYPE;
+import static com.wgzhao.addax.core.spi.ErrorCode.REQUIRED_VALUE;
 import static com.wgzhao.addax.core.spi.ErrorCode.RUNTIME_ERROR;
 import static com.wgzhao.addax.plugin.reader.kudureader.KuduKey.KUDU_OPERATORS;
 
@@ -74,6 +81,7 @@ import static com.wgzhao.addax.plugin.reader.kudureader.KuduKey.KUDU_OPERATORS;
 public class KuduReader
         extends Reader
 {
+    private static final DateTimeFormatter DATE_FORMATTER = DateTimeFormatter.ofPattern(DEFAULT_DATE_FORMAT);
 
     /** Job. */
     public static class Job
@@ -85,14 +93,16 @@ public class KuduReader
         private String splitKey;
         private String lowerBound;
         private String upperBound;
-        // match where clause such as age > 18
-        private static final String PATTERN_FOR_WHERE = "^\\s*(\\w+)\\s*(>=|<|<=|!=|=|>)\\s*(.*)$";
+        // Multi-character operators must precede single-character ones so "<=" is not matched as "<"
+        private static final String PATTERN_FOR_WHERE = "^\\s*(\\w+)\\s*(>=|<=|!=|=|>|<)\\s*(.*)$";
         private static final Pattern pattern = Pattern.compile(PATTERN_FOR_WHERE);
 
         @Override
         public void init()
         {
             originalConfig = super.getPluginJobConf();
+            originalConfig.getNecessaryValue(KuduKey.KUDU_MASTER_ADDRESSES, REQUIRED_VALUE);
+            originalConfig.getNecessaryValue(KuduKey.TABLE, REQUIRED_VALUE);
             splitKey = originalConfig.getString(KuduKey.SPLIT_PK);
             lowerBound = originalConfig.getString(KuduKey.LOWER_BOUND, "min");
             upperBound = originalConfig.getString(KuduKey.UPPER_BOUND, "max");
@@ -104,28 +114,39 @@ public class KuduReader
             List<Configuration> confList = new ArrayList<>();
 
             if (shouldSplit()) {
-                int iLowerBound = Integer.parseInt(this.lowerBound);
-                int iUpperBound = Integer.parseInt(this.upperBound);
-                int range = (iUpperBound - iLowerBound) + 1;
-                int limit = (int) Math.ceil((double) range / (double) adviceNumber);
+                BigInteger lower;
+                BigInteger upper;
+                try {
+                    lower = new BigInteger(this.lowerBound.trim());
+                    upper = new BigInteger(this.upperBound.trim());
+                }
+                catch (NumberFormatException e) {
+                    throw AddaxException.asAddaxException(ILLEGAL_VALUE,
+                            "Split bounds must be integers, got lowerBound=" + this.lowerBound
+                                    + ", upperBound=" + this.upperBound, e);
+                }
+                if (lower.compareTo(upper) > 0) {
+                    throw AddaxException.asAddaxException(ILLEGAL_VALUE,
+                            "lowerBound (" + lower + ") must be less than or equal to upperBound (" + upper + ")");
+                }
 
-                for (int page = 0; page < adviceNumber; ++page) {
-                    int offset = page * limit;
+                BigInteger range = upper.subtract(lower).add(BigInteger.ONE);
+                int requested = Math.max(adviceNumber, 1);
+                int slices = range.compareTo(BigInteger.valueOf(requested)) < 0
+                        ? range.intValue()
+                        : requested;
+                BigInteger step = range.divide(BigInteger.valueOf(slices));
+                BigInteger remainder = range.remainder(BigInteger.valueOf(slices));
+
+                BigInteger current = lower;
+                for (int page = 0; page < slices; ++page) {
+                    BigInteger size = step.add(page < remainder.intValue() ? BigInteger.ONE : BigInteger.ZERO);
+                    BigInteger sliceUpper = current.add(size).subtract(BigInteger.ONE);
                     Configuration conf = this.originalConfig.clone();
-                    int possibleLowerBound = (iLowerBound + offset);
-                    int possibleUpperBound = (iLowerBound + offset + limit - 1);
-
-                    if (possibleLowerBound > iUpperBound) {
-                        possibleLowerBound = 0;
-                        possibleUpperBound = 0;
-                    }
-                    else {
-                        possibleUpperBound = Math.min(possibleUpperBound, iUpperBound);
-                    }
-
-                    conf.set(KuduKey.SPLIT_LOWER_BOUND, String.valueOf(possibleLowerBound));
-                    conf.set(KuduKey.SPLIT_UPPER_BOUND, String.valueOf(possibleUpperBound));
+                    conf.set(KuduKey.SPLIT_LOWER_BOUND, current.toString());
+                    conf.set(KuduKey.SPLIT_UPPER_BOUND, sliceUpper.toString());
                     confList.add(conf);
+                    current = sliceUpper.add(BigInteger.ONE);
                 }
             }
             else {
@@ -140,7 +161,7 @@ public class KuduReader
 
         private boolean shouldSplit()
         {
-            return (this.splitKey != null) && (!"min".equals(this.lowerBound)) && (!"max".equals(this.upperBound));
+            return StringUtils.isNotBlank(this.splitKey) && !"min".equals(this.lowerBound) && !"max".equals(this.upperBound);
         }
 
         @Override
@@ -153,12 +174,10 @@ public class KuduReader
                 for (String w : where) {
                     WhereClause whereClause = parseWhereClause(w);
                     if (KUDU_OPERATORS.containsKey(whereClause.operator())) {
-                        Configuration conf = Configuration.from("""
-                                {
-                                    "field": "%s",
-                                    "op": "%s",
-                                    "value": "%s"
-                                }""".formatted(whereClause.field(), whereClause.operator(), whereClause.value()));
+                        Configuration conf = Configuration.from(Map.of(
+                                "field", whereClause.field(),
+                                "op", whereClause.operator(),
+                                "value", whereClause.value()));
                         result.add(conf);
                     }
                     else {
@@ -176,7 +195,7 @@ public class KuduReader
         private WhereClause parseWhereClause(String whereClause)
         {
             Matcher matcher = pattern.matcher(whereClause);
-            if (matcher.find() && matcher.groupCount() == 3) {
+            if (matcher.matches()) {
                 return new WhereClause(
                         matcher.group(1).trim(),
                         matcher.group(2).trim(),
@@ -207,7 +226,6 @@ public class KuduReader
         private Long scanRequestTimeout;
         private List<String> columns;
         private boolean specifyColumn = false;
-        private List<KuduPredicate> customPredicate;
         private List<Configuration> where;
 
         @Override
@@ -227,19 +245,30 @@ public class KuduReader
                         .build();
             }
             else {
+                String kerberosKeytabFilePath = readerSliceConfig.getNecessaryValue(KERBEROS_KEYTAB_FILE_PATH, REQUIRED_VALUE);
+                String kerberosPrincipal = readerSliceConfig.getNecessaryValue(KERBEROS_PRINCIPAL, REQUIRED_VALUE);
                 org.apache.hadoop.conf.Configuration configuration = new org.apache.hadoop.conf.Configuration();
-                UserGroupInformation.setConfiguration(configuration);
-
-                String kerberosKeytabFilePath = readerSliceConfig.getString(KERBEROS_KEYTAB_FILE_PATH);
-                String kerberosPrincipal = readerSliceConfig.getString(KERBEROS_PRINCIPAL);
-                try {
-                    UserGroupInformation.loginUserFromKeytab(kerberosPrincipal, kerberosKeytabFilePath);
-                    this.kuduClient = UserGroupInformation.getLoginUser().doAs(
-                            (PrivilegedExceptionAction<KuduClient>) () ->
-                                    new KuduClient.KuduClientBuilder(masterAddresses).defaultOperationTimeoutMs(socketReadTimeoutMs).build());
-                }
-                catch (IOException | InterruptedException e) {
-                    throw new RuntimeException(e);
+                configuration.set("hadoop.security.authentication", "kerberos");
+                // UGI holds global static state; serialize login across concurrent reader tasks
+                synchronized (KuduReader.class) {
+                    UserGroupInformation.setConfiguration(configuration);
+                    try {
+                        UserGroupInformation.loginUserFromKeytab(kerberosPrincipal, kerberosKeytabFilePath);
+                        this.kuduClient = UserGroupInformation.getLoginUser().doAs(
+                                (PrivilegedExceptionAction<KuduClient>) () ->
+                                        new KuduClient.KuduClientBuilder(masterAddresses)
+                                                .defaultOperationTimeoutMs(socketReadTimeoutMs)
+                                                .build());
+                    }
+                    catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw AddaxException.asAddaxException(LOGIN_ERROR,
+                                "Interrupted during Kerberos authentication for Kudu", e);
+                    }
+                    catch (IOException e) {
+                        throw AddaxException.asAddaxException(LOGIN_ERROR,
+                                "Kerberos authentication failed for principal [" + kerberosPrincipal + "]", e);
+                    }
                 }
             }
 
@@ -248,8 +277,8 @@ public class KuduReader
             this.splitKey = readerSliceConfig.getString(KuduKey.SPLIT_PK);
             this.columns = readerSliceConfig.getList(COLUMN, String.class);
 
-            if (!this.columns.isEmpty()) {
-                this.specifyColumn = !isWildcardColumn(this.columns.get(0));
+            if (this.columns != null && !this.columns.isEmpty()) {
+                this.specifyColumn = !(this.columns.size() == 1 && isWildcardColumn(this.columns.get(0)));
             }
 
             this.where = readerSliceConfig.getListConfiguration(WHERE);
@@ -263,15 +292,25 @@ public class KuduReader
         @Override
         public void startRead(RecordSender recordSender)
         {
-            KuduTable kuduTable;
+            KuduScanner scanner = null;
             try {
-                kuduTable = this.kuduClient.openTable(this.tableName);
+                KuduTable kuduTable = this.kuduClient.openTable(this.tableName);
                 Schema schema = kuduTable.getSchema();
-                KuduScanner scanner = buildScanner(kuduTable, schema);
+                scanner = buildScanner(kuduTable, schema);
                 processRows(scanner, recordSender);
             }
             catch (KuduException ex) {
-                throw AddaxException.asAddaxException(RUNTIME_ERROR, ex.getMessage());
+                throw AddaxException.asAddaxException(RUNTIME_ERROR, ex.getMessage(), ex);
+            }
+            finally {
+                if (scanner != null) {
+                    try {
+                        scanner.close();
+                    }
+                    catch (KuduException ignored) {
+                        // best-effort scanner cleanup on exit
+                    }
+                }
             }
         }
 
@@ -283,11 +322,15 @@ public class KuduReader
                 builder.scanRequestTimeout(this.scanRequestTimeout);
             }
 
+            if (this.specifyColumn) {
+                validateAndSetProjectedColumns(builder, schema);
+            }
+
             if (shouldApplySplitPredicates()) {
                 applySplitPredicates(builder, schema);
             }
 
-            if (!this.where.isEmpty()) {
+            if (this.where != null && !this.where.isEmpty()) {
                 List<KuduPredicate> predicates = processWhere(this.where, schema);
                 predicates.forEach(builder::addPredicate);
             }
@@ -297,23 +340,30 @@ public class KuduReader
 
         private boolean shouldApplySplitPredicates()
         {
-            return (this.splitKey != null) && (!"min".equals(this.lowerBound)) && (!"max".equals(this.upperBound));
+            return StringUtils.isNotBlank(this.splitKey) && !"min".equals(this.lowerBound) && !"max".equals(this.upperBound);
         }
 
         private void applySplitPredicates(KuduScanner.KuduScannerBuilder builder, Schema schema)
         {
-            builder.addPredicate(KuduPredicate.newComparisonPredicate(
-                            schema.getColumn(this.splitKey),
-                            KuduPredicate.ComparisonOp.GREATER_EQUAL,
-                            Integer.parseInt(this.lowerBound)))
-                    .addPredicate(KuduPredicate.newComparisonPredicate(
-                            schema.getColumn(this.splitKey),
-                            KuduPredicate.ComparisonOp.LESS_EQUAL,
-                            Integer.parseInt(this.upperBound)));
-
-            if (this.specifyColumn) {
-                validateAndSetProjectedColumns(builder, schema);
+            if (!schema.hasColumn(this.splitKey)) {
+                throw AddaxException.asAddaxException(ILLEGAL_VALUE,
+                        "Split key column '%s' does not exist in table '%s'".formatted(this.splitKey, this.tableName));
             }
+            long lower;
+            long upper;
+            try {
+                lower = Long.parseLong(this.lowerBound.trim());
+                upper = Long.parseLong(this.upperBound.trim());
+            }
+            catch (NumberFormatException e) {
+                throw AddaxException.asAddaxException(ILLEGAL_VALUE,
+                        "Invalid numeric split bounds: [" + this.lowerBound + ", " + this.upperBound + "]", e);
+            }
+            ColumnSchema splitCol = schema.getColumn(this.splitKey);
+            builder.addPredicate(KuduPredicate.newComparisonPredicate(
+                            splitCol, KuduPredicate.ComparisonOp.GREATER_EQUAL, lower))
+                    .addPredicate(KuduPredicate.newComparisonPredicate(
+                            splitCol, KuduPredicate.ComparisonOp.LESS_EQUAL, upper));
         }
 
         private void validateAndSetProjectedColumns(KuduScanner.KuduScannerBuilder builder, Schema schema)
@@ -333,33 +383,40 @@ public class KuduReader
                 throws KuduException
         {
             List<ColumnSchema> columnSchemas = scanner.getProjectionSchema().getColumns();
+            int columnCount = columnSchemas.size();
+            Type[] columnTypes = new Type[columnCount];
+            for (int i = 0; i < columnCount; i++) {
+                columnTypes[i] = columnSchemas.get(i).getType();
+            }
+            // Match KuduWriterTask's local-offset convention without polling the clock per row
+            long offsetMillis = ZoneId.systemDefault().getRules().getOffset(Instant.now()).getTotalSeconds() * 1_000L;
 
             while (scanner.hasMoreRows()) {
                 RowResultIterator rows = scanner.nextRows();
                 while (rows.hasNext()) {
-                    processRow(rows.next(), columnSchemas, recordSender);
+                    processRow(rows.next(), columnTypes, offsetMillis, recordSender);
                 }
             }
         }
 
-        private void processRow(RowResult result, List<ColumnSchema> columnSchemas, RecordSender recordSender)
+        private void processRow(RowResult result, Type[] columnTypes, long offsetMillis, RecordSender recordSender)
         {
             Record record = recordSender.createRecord();
             boolean isDirtyRecord = false;
 
-            for (ColumnSchema columnSchema : columnSchemas) {
-                if (result.isNull(columnSchema.getName())) {
+            for (int i = 0; i < columnTypes.length; i++) {
+                if (result.isNull(i)) {
                     record.addColumn(new StringColumn());
                     continue;
                 }
 
                 try {
-                    addColumnToRecord(record, result, columnSchema);
+                    addColumnToRecord(record, result, i, columnTypes[i], offsetMillis);
                 }
                 catch (Exception e) {
                     isDirtyRecord = true;
-                    getTaskPluginCollector().collectDirtyRecord(record,
-                            "Invalid kudu data type: " + columnSchema.getType().getName());
+                    getTaskPluginCollector().collectDirtyRecord(record, e,
+                            "Invalid kudu data type: " + columnTypes[i].getName());
                     break;
                 }
             }
@@ -369,27 +426,25 @@ public class KuduReader
             }
         }
 
-        private void addColumnToRecord(Record record, RowResult result, ColumnSchema columnSchema)
+        private void addColumnToRecord(Record record, RowResult result, int index, Type columnType, long offsetMillis)
         {
-            String columnName = columnSchema.getName();
-            Type columnType = columnSchema.getType();
-
             switch (columnType) {
-                case INT8 -> record.addColumn(new LongColumn(Long.valueOf(result.getByte(columnName))));
-                case INT16 -> record.addColumn(new LongColumn(Long.valueOf(result.getShort(columnName))));
-                case INT32 -> record.addColumn(new LongColumn(result.getInt(columnName)));
-                case INT64 -> record.addColumn(new LongColumn(result.getLong(columnName)));
-                case BINARY -> record.addColumn(new BytesColumn(result.getString(columnName).getBytes(StandardCharsets.UTF_8)));
-                case STRING -> record.addColumn(new StringColumn(result.getString(columnName)));
-                case BOOL -> record.addColumn(new BoolColumn(result.getBoolean(columnName)));
-                case FLOAT -> record.addColumn(new DoubleColumn(result.getFloat(columnName)));
-                case DOUBLE -> record.addColumn(new DoubleColumn(result.getDouble(columnName)));
+                case INT8 -> record.addColumn(new LongColumn((long) result.getByte(index)));
+                case INT16 -> record.addColumn(new LongColumn((long) result.getShort(index)));
+                case INT32 -> record.addColumn(new LongColumn(result.getInt(index)));
+                case INT64 -> record.addColumn(new LongColumn(result.getLong(index)));
+                case BINARY -> record.addColumn(new BytesColumn(result.getBinaryCopy(index)));
+                case STRING -> record.addColumn(new StringColumn(result.getString(index)));
+                case VARCHAR -> record.addColumn(new StringColumn(result.getVarchar(index)));
+                case BOOL -> record.addColumn(new BoolColumn(result.getBoolean(index)));
+                case FLOAT -> record.addColumn(new DoubleColumn(result.getFloat(index)));
+                case DOUBLE -> record.addColumn(new DoubleColumn(result.getDouble(index)));
+                case DATE -> record.addColumn(new DateColumn(result.getDate(index)));
                 case UNIXTIME_MICROS -> {
-                    int offsetSecs = ZonedDateTime.now(ZoneId.systemDefault()).getOffset().getTotalSeconds();
-                    long ts = result.getLong(columnName) / 1_000L - offsetSecs * 1_000L;
+                    long ts = Math.floorDiv(result.getLong(index), 1_000L) - offsetMillis;
                     record.addColumn(new TimestampColumn(ts));
                 }
-                case DECIMAL -> record.addColumn(new DoubleColumn(result.getDecimal(columnName)));
+                case DECIMAL -> record.addColumn(new DoubleColumn(result.getDecimal(index)));
                 default -> throw new IllegalStateException("Unexpected column type: " + columnType);
             }
         }
@@ -419,29 +474,31 @@ public class KuduReader
 
         private KuduPredicate createPredicate(ColumnSchema column, KuduPredicate.ComparisonOp op, String value)
         {
-            return switch (column.getType()) {
-                case INT8, INT16, INT32, INT64 -> KuduPredicate.newComparisonPredicate(column, op, Long.parseLong(value));
-                case BOOL -> KuduPredicate.newComparisonPredicate(column, op, Boolean.parseBoolean(value));
-                case STRING, VARCHAR -> KuduPredicate.newComparisonPredicate(column, op, value);
-                case DATE -> KuduPredicate.newComparisonPredicate(column, op, Date.valueOf(value));
-                case FLOAT -> KuduPredicate.newComparisonPredicate(column, op, Float.parseFloat(value));
-                case DOUBLE -> KuduPredicate.newComparisonPredicate(column, op, Double.parseDouble(value));
-                case DECIMAL -> KuduPredicate.newComparisonPredicate(column, op, new BigDecimal(value));
-                case BINARY -> KuduPredicate.newComparisonPredicate(column, op, value.getBytes(StandardCharsets.UTF_8));
-                case UNIXTIME_MICROS -> {
-                    SimpleDateFormat sdf = new SimpleDateFormat(DEFAULT_DATE_FORMAT);
-                    try {
-                        java.util.Date date = sdf.parse(value);
-                        int offsetSecs = ZonedDateTime.now(ZoneId.systemDefault()).getOffset().getTotalSeconds();
-                        long ts = date.getTime() * 1_000L + offsetSecs * 1_000_000L;
+            try {
+                return switch (column.getType()) {
+                    case INT8, INT16, INT32, INT64 -> KuduPredicate.newComparisonPredicate(column, op, Long.parseLong(value));
+                    case BOOL -> KuduPredicate.newComparisonPredicate(column, op, Boolean.parseBoolean(value));
+                    case STRING, VARCHAR -> KuduPredicate.newComparisonPredicate(column, op, value);
+                    case DATE -> KuduPredicate.newComparisonPredicate(column, op, Date.valueOf(value));
+                    case FLOAT -> KuduPredicate.newComparisonPredicate(column, op, Float.parseFloat(value));
+                    case DOUBLE -> KuduPredicate.newComparisonPredicate(column, op, Double.parseDouble(value));
+                    case DECIMAL -> KuduPredicate.newComparisonPredicate(column, op, new BigDecimal(value));
+                    case BINARY -> KuduPredicate.newComparisonPredicate(column, op, value.getBytes(StandardCharsets.UTF_8));
+                    case UNIXTIME_MICROS -> {
+                        LocalDateTime ldt = LocalDateTime.parse(value, DATE_FORMATTER);
+                        ZoneId zone = ZoneId.systemDefault();
+                        Instant instant = ldt.atZone(zone).toInstant();
+                        long offsetSecs = zone.getRules().getOffset(instant).getTotalSeconds();
+                        long ts = instant.toEpochMilli() * 1_000L + offsetSecs * 1_000_000L;
                         yield KuduPredicate.newComparisonPredicate(column, op, ts);
                     }
-                    catch (ParseException e) {
-                        throw AddaxException.asAddaxException(CONFIG_ERROR, "Cannot parse date: " + value);
-                    }
-                }
-                default -> throw new IllegalStateException("Unexpected type: " + column.getType());
-            };
+                    default -> throw new IllegalStateException("Unexpected type: " + column.getType());
+                };
+            }
+            catch (DateTimeParseException | IllegalArgumentException e) {
+                throw AddaxException.asAddaxException(CONFIG_ERROR,
+                        "Cannot parse value '%s' for column '%s' (%s)".formatted(value, column.getName(), column.getType()), e);
+            }
         }
 
         @Override
@@ -453,7 +510,7 @@ public class KuduReader
                 }
             }
             catch (KuduException ex) {
-                throw AddaxException.asAddaxException(RUNTIME_ERROR, ex.getMessage());
+                throw AddaxException.asAddaxException(RUNTIME_ERROR, ex.getMessage(), ex);
             }
         }
     }
