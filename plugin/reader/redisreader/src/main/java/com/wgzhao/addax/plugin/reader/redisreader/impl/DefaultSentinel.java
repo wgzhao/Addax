@@ -26,16 +26,12 @@ import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPubSub;
 import redis.clients.jedis.exceptions.JedisException;
 
-import java.io.IOException;
 import java.util.List;
-import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static com.moilioncircle.redis.replicator.util.Concurrents.terminateQuietly;
@@ -44,7 +40,6 @@ import static java.lang.Integer.parseInt;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
-import static redis.clients.jedis.Protocol.Command.UNSUBSCRIBE;
 
 /** Default Sentinel. */
 public class DefaultSentinel
@@ -54,11 +49,13 @@ public class DefaultSentinel
     protected static final Logger logger = LoggerFactory.getLogger(DefaultSentinel.class);
 
     protected volatile Jedis jedis;
+    private volatile PubSub pubSub;
     protected final String masterName;
     protected final List<HostAndPort> hosts;
     protected final Configuration configuration;
     protected final String channel = "+switch-master";
-    protected AtomicBoolean running = new AtomicBoolean(true);
+    protected final AtomicBoolean running = new AtomicBoolean(true);
+    private final AtomicBoolean closed = new AtomicBoolean(false);
     protected final List<SentinelListener> listeners = new CopyOnWriteArrayList<>();
     protected final ScheduledExecutorService schedule = newSingleThreadScheduledExecutor();
 
@@ -79,8 +76,27 @@ public class DefaultSentinel
     @Override
     public void close()
     {
-        unsubscribe(channel);
+        running.set(false);
+        PubSub currentPubSub = this.pubSub;
+        if (currentPubSub != null && currentPubSub.isSubscribed()) {
+            try {
+                currentPubSub.unsubscribe(channel);
+            }
+            catch (Exception e) {
+                logger.debug("Error while unsubscribing sentinel channel: {}", e.getMessage());
+            }
+        }
+        Jedis currentJedis = this.jedis;
+        if (currentJedis != null) {
+            try {
+                currentJedis.close();
+            }
+            catch (Exception e) {
+                logger.debug("Error while closing sentinel Jedis connection: {}", e.getMessage());
+            }
+        }
         terminateQuietly(schedule, 0, MILLISECONDS);
+        doCloseListener();
     }
 
     @Override
@@ -97,7 +113,7 @@ public class DefaultSentinel
 
     protected void doCloseListener()
     {
-        if (listeners.isEmpty()) {
+        if (!closed.compareAndSet(false, true) || listeners.isEmpty()) {
             return;
         }
         for (SentinelListener listener : listeners) {
@@ -117,24 +133,34 @@ public class DefaultSentinel
 
     protected void pulse()
     {
+        int connTimeout = configuration.getConnectionTimeout();
+        int readTimeout = configuration.getReadTimeout();
         for (HostAndPort sentinel : hosts) {
             if (!this.running.get()) {
-                continue;
+                return;
             }
-            try (final Jedis jedis = new Jedis(sentinel)) {
-                List<String> list = jedis.sentinelGetMasterAddrByName(masterName);
+            try (final Jedis currentJedis = new Jedis(sentinel.getHost(), sentinel.getPort(), connTimeout, readTimeout)) {
+                List<String> list = currentJedis.sentinelGetMasterAddrByName(masterName);
                 if (list == null || list.size() != 2) {
                     throw new JedisException("host: " + list);
                 }
                 String host = list.get(0);
                 int port = Integer.parseInt(list.get(1));
                 doSwitchListener(new HostAndPort(host, port));
-                this.jedis = jedis;
+                this.jedis = currentJedis;
+                PubSub subscriber = new PubSub();
+                this.pubSub = subscriber;
                 logger.info("subscribe sentinel {}", sentinel);
-                jedis.subscribe(new PubSub(), this.channel);
+                currentJedis.subscribe(subscriber, this.channel);
             }
             catch (Throwable cause) {
-                logger.warn("suspend sentinel {}, cause: {}", sentinel, cause);
+                if (this.running.get()) {
+                    logger.warn("suspend sentinel {}, cause: {}", sentinel, cause.getMessage());
+                }
+            }
+            finally {
+                this.jedis = null;
+                this.pubSub = null;
             }
         }
     }
@@ -155,11 +181,12 @@ public class DefaultSentinel
         {
             try {
                 final String[] messages = response.split(" ");
-                if (messages.length <= 3) {
+                if (messages.length < 5) {
                     logger.error("failed to handle, response: {}", response);
                     return;
                 }
-                String prev = masterName, next = messages[0];
+                String prev = masterName;
+                String next = messages[0];
                 if (!isEquals(prev, next)) {
                     logger.error("failed to match master, prev: {}, next: {}", prev, next);
                     return;
@@ -175,61 +202,12 @@ public class DefaultSentinel
         }
     }
 
-    protected void unsubscribe(String channel)
-    {
-        for (int retry = 0; retry < 5; retry++) {
-            if (!running.get()) {
-                break;
-            }
-            if (jedis == null || !jedis.isConnected()) {
-                continue;
-            }
-            run(() -> jedis.sendCommand(UNSUBSCRIBE, channel));
-            sleep(1, SECONDS);
-        }
-    }
-
-    protected <T> T run(Callable<T> callable)
-    {
-        try {
-            return callable.call();
-        }
-        catch (Exception ignore) {
-            return null;
-        }
-    }
-
-    protected void sleep(long time, TimeUnit unit)
-    {
-        try {
-            unit.sleep(time);
-        }
-        catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-    }
-
     protected void await(Future<?> future)
     {
         try {
             future.get();
         }
         catch (ExecutionException e) {
-            throw new RuntimeException(e);
-        }
-        catch (CancellationException ignored) {
-        }
-        catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-    }
-
-    protected void await(Future<?> future, long timeout, TimeUnit unit)
-    {
-        try {
-            future.get(timeout, unit);
-        }
-        catch (TimeoutException | ExecutionException e) {
             throw new RuntimeException(e);
         }
         catch (CancellationException ignored) {

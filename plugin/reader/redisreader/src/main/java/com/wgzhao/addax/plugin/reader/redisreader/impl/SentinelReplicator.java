@@ -81,7 +81,13 @@ public class SentinelReplicator
     public void close()
             throws IOException
     {
-        this.sentinel.close();
+        try {
+            this.sentinel.close();
+        }
+        finally {
+            Replicators.closeQuietly(replicator);
+            terminateQuietly(executors, getConfiguration().getConnectionTimeout(), MILLISECONDS);
+        }
     }
 
     @Override

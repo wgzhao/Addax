@@ -36,6 +36,7 @@ import com.wgzhao.addax.core.spi.Reader;
 import com.wgzhao.addax.core.util.Configuration;
 import com.wgzhao.addax.plugin.reader.redisreader.impl.SentinelReplicator;
 import org.apache.hc.client5.http.fluent.Request;
+import org.apache.hc.core5.util.Timeout;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import redis.clients.jedis.HostAndPort;
@@ -50,38 +51,21 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
-import java.util.TreeMap;
-import java.util.UUID;
 import java.util.regex.Pattern;
 
-import static com.moilioncircle.redis.replicator.Constants.RDB_TYPE_HASH;
-import static com.moilioncircle.redis.replicator.Constants.RDB_TYPE_HASH_ZIPLIST;
-import static com.moilioncircle.redis.replicator.Constants.RDB_TYPE_HASH_ZIPMAP;
-import static com.moilioncircle.redis.replicator.Constants.RDB_TYPE_LIST;
-import static com.moilioncircle.redis.replicator.Constants.RDB_TYPE_LIST_QUICKLIST;
-import static com.moilioncircle.redis.replicator.Constants.RDB_TYPE_LIST_ZIPLIST;
-import static com.moilioncircle.redis.replicator.Constants.RDB_TYPE_MODULE;
-import static com.moilioncircle.redis.replicator.Constants.RDB_TYPE_MODULE_2;
-import static com.moilioncircle.redis.replicator.Constants.RDB_TYPE_SET;
-import static com.moilioncircle.redis.replicator.Constants.RDB_TYPE_SET_INTSET;
-import static com.moilioncircle.redis.replicator.Constants.RDB_TYPE_STREAM_LISTPACKS;
-import static com.moilioncircle.redis.replicator.Constants.RDB_TYPE_STRING;
-import static com.moilioncircle.redis.replicator.Constants.RDB_TYPE_ZSET;
-import static com.moilioncircle.redis.replicator.Constants.RDB_TYPE_ZSET_2;
-import static com.moilioncircle.redis.replicator.Constants.RDB_TYPE_ZSET_ZIPLIST;
 import static com.wgzhao.addax.core.spi.ErrorCode.ILLEGAL_VALUE;
 import static com.wgzhao.addax.core.spi.ErrorCode.REQUIRED_VALUE;
+import static com.wgzhao.addax.core.spi.ErrorCode.RUNTIME_ERROR;
 
 /** Redis Reader. */
 public class RedisReader
         extends Reader
 {
+    private static final int DEFAULT_REDIS_PORT = 6379;
+
     /** Job. */
     public static class Job
             extends Reader.Job
@@ -99,17 +83,22 @@ public class RedisReader
         private void validateParam()
         {
             Configuration conConf = conf.getConfiguration(RedisKey.CONNECTION);
+            if (conConf == null) {
+                throw AddaxException.asAddaxException(REQUIRED_VALUE, "connection is required");
+            }
             uris = conConf.getList(RedisKey.URI, String.class);
+            if (uris == null || uris.isEmpty()) {
+                throw AddaxException.asAddaxException(REQUIRED_VALUE, "connection.uri is required and must not be empty");
+            }
+            String mode = conConf.getString(RedisKey.MODE, "standalone");
             for (String uri : uris) {
-                if (uri == null || uri.isEmpty()) {
+                if (uri == null || uri.isBlank()) {
                     throw AddaxException.asAddaxException(REQUIRED_VALUE, "uri is null or empty");
                 }
                 if (!(uri.startsWith("tcp") || uri.startsWith("file") || uri.startsWith("http") || uri.startsWith("https"))) {
-                    throw AddaxException.asAddaxException(ILLEGAL_VALUE, "uri is not start with tcp, file, http or https");
+                    throw AddaxException.asAddaxException(ILLEGAL_VALUE, "uri must start with tcp, file, http or https");
                 }
-                String mode = conConf.getString(RedisKey.MODE, "standalone");
                 if ("sentinel".equalsIgnoreCase(mode) && uri.startsWith("tcp")) {
-                    // required other items
                     conConf.getNecessaryValue(RedisKey.MASTER_NAME, REQUIRED_VALUE);
                 }
             }
@@ -124,16 +113,7 @@ public class RedisReader
         @Override
         public List<Configuration> split(int adviceNumber)
         {
-            // ignore adviceNumber
-            if (adviceNumber != uris.size() ) {
-                throw AddaxException.asAddaxException(ILLEGAL_VALUE, "adviceNumber is not equal to uri size");
-            }
-            if (adviceNumber == 1) {
-                conf.set(String.format("%s.%s", RedisKey.CONNECTION, RedisKey.URI), uris.get(0));
-                return Collections.singletonList(conf);
-            }
-
-            List<Configuration> configurations = new ArrayList<>();
+            List<Configuration> configurations = new ArrayList<>(uris.size());
             for (String uri : uris) {
                 Configuration clone = conf.clone();
                 Configuration conConf = clone.getConfiguration(RedisKey.CONNECTION);
@@ -158,68 +138,88 @@ public class RedisReader
 
         private final Set<Integer> includeDB = new HashSet<>();
 
-        private final Map<String, Integer> bigKey = new TreeMap<>();
-
-        private final Map<String, Long> collectTypeMap = new HashMap<>();
-
-        private int keyThresholdLength;
-
         @Override
         public void startRead(RecordSender recordSender)
         {
             Configuration pluginJobConf = getPluginJobConf();
             Configuration connection = pluginJobConf.getConfiguration(RedisKey.CONNECTION);
+            File file = null;
+            boolean deleteTempFile = false;
             try {
                 String uri = connection.getString(RedisKey.URI);
                 String mode = connection.getString(RedisKey.MODE, "standalone");
                 String masterName = connection.getString(RedisKey.MASTER_NAME, null);
-                File file = new File(UUID.randomUUID() + ".rdb");
                 if (uri.startsWith("http") || uri.startsWith("https")) {
-                    Request.get(uri).execute().saveContent(file);
+                    file = Files.createTempFile("addax-redis-", ".rdb").toFile();
+                    deleteTempFile = true;
+                    Request.get(uri)
+                            .connectTimeout(Timeout.ofSeconds(30))
+                            .responseTimeout(Timeout.ofMinutes(5))
+                            .execute()
+                            .saveContent(file);
                 }
                 else if (uri.startsWith("tcp")) {
+                    file = Files.createTempFile("addax-redis-", ".rdb").toFile();
+                    deleteTempFile = true;
                     this.dump(uriToHosts(uri), mode, connection.getString(RedisKey.AUTH), masterName, file);
                 }
                 else {
-                    Files.copy(Paths.get(new URI(uri)), file.toPath());
+                    // Read local RDB files directly instead of copying potentially multi-GB files
+                    file = Paths.get(new URI(uri)).toFile();
                 }
 
-                LOG.info("loading {} ", file.getAbsolutePath());
-                RedisReplicator r = new RedisReplicator(file, FileType.RDB, com.moilioncircle.redis.replicator.Configuration.defaultSetting());
-                r.addEventListener((replicator, event) -> {
-                    if (event instanceof KeyStringValueString) {
-                        KeyStringValueString dkv = (KeyStringValueString) event;
-                        long dbNumber = dkv.getDb().getDbNumber();
-                        int rdbType = dkv.getValueRdbType();
-                        byte[] key = dkv.getKey();
-                        byte[] value = dkv.getValue();
-                        long expire = dkv.getExpiredMs() == null ? 0 : dkv.getExpiredMs();
+                LOG.info("loading {}", file.getAbsolutePath());
+                RedisReplicator r = new RedisReplicator(file, FileType.RDB,
+                        com.moilioncircle.redis.replicator.Configuration.defaultSetting());
+                try {
+                    r.addEventListener((replicator, event) -> {
+                        if (event instanceof KeyStringValueString dkv) {
+                            long dbNumber = dkv.getDb().getDbNumber();
+                            int rdbType = dkv.getValueRdbType();
+                            byte[] key = dkv.getKey();
+                            byte[] value = dkv.getValue();
+                            long expire = dkv.getExpiredMs() == null ? 0 : dkv.getExpiredMs();
 
-                        recordBigKey(dbNumber, rdbType, key, value);
-
-                        collectType(rdbType);
-
-                        if (Task.this.matchDB((int) dbNumber) && Task.this.matchKey(key)) {
-                            Record record = recordSender.createRecord();
-                            record.addColumn(new LongColumn(dbNumber));
-                            record.addColumn(new LongColumn(rdbType));
-                            record.addColumn(new LongColumn(expire));
-                            record.addColumn(new BytesColumn(key));
-                            record.addColumn(new BytesColumn(value));
-                            recordSender.sendToWriter(record);
+                            if (Task.this.matchDB((int) dbNumber) && Task.this.matchKey(key)) {
+                                Record record = recordSender.createRecord();
+                                record.addColumn(new LongColumn(dbNumber));
+                                record.addColumn(new LongColumn(rdbType));
+                                record.addColumn(new LongColumn(expire));
+                                record.addColumn(new BytesColumn(key));
+                                record.addColumn(new BytesColumn(value));
+                                recordSender.sendToWriter(record);
+                            }
                         }
+                        else {
+                            LOG.debug("Skipping unsupported RDB event type: {}", event.getClass().getSimpleName());
+                        }
+                    });
+                    r.open();
+                }
+                finally {
+                    try {
+                        r.close();
                     }
-                    else {
-                        LOG.warn("The type is unsupported yet");
+                    catch (IOException e) {
+                        LOG.warn("Failed to close RedisReplicator: {}", e.getMessage(), e);
                     }
-                });
-                r.open();
-                r.close();
-                // delete temporary local file
-                Files.deleteIfExists(Paths.get(file.getAbsolutePath()));
+                }
+            }
+            catch (AddaxException e) {
+                throw e;
             }
             catch (Exception e) {
-                throw new RuntimeException(e.getMessage(), e);
+                throw AddaxException.asAddaxException(RUNTIME_ERROR, e.getMessage(), e);
+            }
+            finally {
+                if (deleteTempFile && file != null) {
+                    try {
+                        Files.deleteIfExists(file.toPath());
+                    }
+                    catch (IOException e) {
+                        LOG.warn("Failed to delete temporary RDB file {}: {}", file.getAbsolutePath(), e.getMessage());
+                    }
+                }
             }
         }
 
@@ -230,18 +230,15 @@ public class RedisReader
             List<Object> include = pluginJobConf.getList(RedisKey.INCLUDE);
             List<Object> exclude = pluginJobConf.getList(RedisKey.EXCLUDE);
             List<Object> db = pluginJobConf.getList(RedisKey.DB);
-            this.keyThresholdLength = pluginJobConf.getInt(RedisKey.KEY_THRESHOLD_LENGTH, 64 * 1024 * 1024);
             if (include != null) {
                 for (Object reg : include) {
-                    Pattern pattern = Pattern.compile(reg.toString());
-                    includePatterns.add(pattern);
+                    includePatterns.add(Pattern.compile(reg.toString()));
                 }
             }
 
             if (exclude != null) {
                 for (Object reg : exclude) {
-                    Pattern pattern = Pattern.compile(reg.toString());
-                    excludePatterns.add(pattern);
+                    excludePatterns.add(Pattern.compile(reg.toString()));
                 }
             }
 
@@ -249,13 +246,6 @@ public class RedisReader
                 for (Object num : db) {
                     includeDB.add(Integer.parseInt(String.valueOf(num)));
                 }
-            }
-        }
-
-        private void recordBigKey(Long db, int type, byte[] key, byte[] value)
-        {
-            if (value.length > keyThresholdLength) {
-                bigKey.put(db + "\t" + new String(key, StandardCharsets.UTF_8), value.length);
             }
         }
 
@@ -272,17 +262,20 @@ public class RedisReader
 
             String key = new String(bytes, StandardCharsets.UTF_8);
 
-            for (Pattern pattern : includePatterns) {
-                boolean isMatch = pattern.matcher(key).find();
-                if (isMatch) {
-                    return true;
+            // Exclude takes precedence over include, and exclude-only keeps non-excluded keys
+            for (Pattern pattern : excludePatterns) {
+                if (pattern.matcher(key).find()) {
+                    return false;
                 }
             }
 
-            for (Pattern pattern : excludePatterns) {
-                boolean isMatch = pattern.matcher(key).find();
-                if (isMatch) {
-                    return false;
+            if (includePatterns.isEmpty()) {
+                return true;
+            }
+
+            for (Pattern pattern : includePatterns) {
+                if (pattern.matcher(key).find()) {
+                    return true;
                 }
             }
 
@@ -295,132 +288,107 @@ public class RedisReader
         }
 
         /**
-         * download remote db via rsync
+         * Download remote RDB snapshot from Redis.
          *
          * @param hosts list of {@link HostAndPort}
-         * @param mode redis running mode, cluster, master/slave, sentinel or cluster
-         * @param auth auth password
+         * @param mode redis running mode (standalone or sentinel)
+         * @param auth auth password or user:password
          * @param masterName master name for sentinel mode
-         * @param outFile file which dump to
-         * @throws IOException file not found
+         * @param outFile file which dump writes to
+         * @throws IOException if dump fails
          */
         private void dump(List<HostAndPort> hosts, String mode, String auth, String masterName, File outFile)
                 throws IOException
         {
             LOG.info("mode = {}", mode);
-            OutputStream out = new BufferedOutputStream(Files.newOutputStream(outFile.toPath()));
-            RawByteListener rawByteListener = rawBytes -> {
-                try {
-                    out.write(rawBytes);
-                }
-                catch (IOException e) {
-                    throw new RuntimeException(e.getMessage(), e);
-                }
-            };
-            com.moilioncircle.redis.replicator.Configuration conf = com.moilioncircle.redis.replicator.Configuration.defaultSetting();
-            if (null != auth && !auth.isEmpty()) {
+            com.moilioncircle.redis.replicator.Configuration conf =
+                    com.moilioncircle.redis.replicator.Configuration.defaultSetting();
+            if (auth != null && !auth.isEmpty()) {
                 if (auth.contains(":")) {
-                    String[] auths = auth.split(":");
-                    conf.setAuthUser(auths[0]);
-                    conf.setAuthPassword(auths[1]);
+                    String[] auths = auth.split(":", 2);
+                    if (!auths[0].isEmpty()) {
+                        conf.setAuthUser(auths[0]);
+                    }
+                    if (auths.length > 1 && !auths[1].isEmpty()) {
+                        conf.setAuthPassword(auths[1]);
+                    }
                 }
                 else {
                     conf.setAuthPassword(auth);
                 }
             }
+
             Replicator replicator;
             if ("sentinel".equalsIgnoreCase(mode)) {
-                // convert uri to hosts
                 replicator = new SentinelReplicator(hosts, masterName, conf);
             }
             else {
-                // defaults to standalone
                 replicator = new RedisReplicator(hosts.get(0).getHost(), hosts.get(0).getPort(), conf);
             }
-            replicator.setRdbVisitor(new SkipRdbVisitor(replicator));
-            replicator.addEventListener((replicator1, event) -> {
-                if (event instanceof PreRdbSyncEvent) {
-                    replicator1.addRawByteListener(rawByteListener);
-                }
 
-                if (event instanceof PostRdbSyncEvent) {
-                    replicator1.removeRawByteListener(rawByteListener);
-
+            try (OutputStream out = new BufferedOutputStream(Files.newOutputStream(outFile.toPath()))) {
+                RawByteListener rawByteListener = rawBytes -> {
                     try {
-                        out.close();
-                        replicator1.close();
+                        out.write(rawBytes);
                     }
                     catch (IOException e) {
-                        LOG.warn(e.getMessage(), e);
+                        throw new RuntimeException(e.getMessage(), e);
                     }
+                };
+                replicator.setRdbVisitor(new SkipRdbVisitor(replicator));
+                replicator.addEventListener((innerReplicator, event) -> {
+                    if (event instanceof PreRdbSyncEvent) {
+                        innerReplicator.addRawByteListener(rawByteListener);
+                    }
+
+                    if (event instanceof PostRdbSyncEvent) {
+                        innerReplicator.removeRawByteListener(rawByteListener);
+                        try {
+                            out.flush();
+                            // Close outer replicator so SentinelReplicator shuts down instead of hanging
+                            replicator.close();
+                        }
+                        catch (IOException e) {
+                            LOG.warn(e.getMessage(), e);
+                        }
+                    }
+                });
+                replicator.open();
+            }
+            finally {
+                try {
+                    replicator.close();
                 }
-            });
-            replicator.open();
+                catch (IOException e) {
+                    LOG.warn("Failed to close replicator: {}", e.getMessage(), e);
+                }
+            }
         }
 
         private List<HostAndPort> uriToHosts(String uris)
         {
             List<HostAndPort> result = new ArrayList<>();
             try {
-                for (String uri : uris.split(",")) {
-                    URI u = new URI(uri);
-                    result.add(new HostAndPort(u.getHost(), u.getPort()));
+                for (String rawUri : uris.split(",")) {
+                    String trimmed = rawUri.trim();
+                    if (trimmed.isEmpty()) {
+                        continue;
+                    }
+                    URI u = new URI(trimmed);
+                    if (u.getHost() == null) {
+                        throw AddaxException.asAddaxException(ILLEGAL_VALUE, "Invalid Redis URI (missing host): " + trimmed);
+                    }
+                    int port = u.getPort() > 0 ? u.getPort() : DEFAULT_REDIS_PORT;
+                    result.add(new HostAndPort(u.getHost(), port));
                 }
             }
             catch (URISyntaxException e) {
-                throw new RuntimeException(e.getMessage(), e);
+                throw AddaxException.asAddaxException(ILLEGAL_VALUE, "Invalid Redis URI: " + uris, e);
+            }
+            if (result.isEmpty()) {
+                throw AddaxException.asAddaxException(ILLEGAL_VALUE, "No valid Redis hosts in URI: " + uris);
             }
             return result;
-        }
-
-        private void collectType(int type)
-        {
-            String name = getTypeName(type);
-            Long count = collectTypeMap.get(name);
-            if (count == null) {
-                collectTypeMap.put(name, 1L);
-            }
-            else {
-                collectTypeMap.put(name, count + 1);
-            }
-        }
-
-        private String getTypeName(int type)
-        {
-            switch (type) {
-                case RDB_TYPE_STRING:
-                    return "string";
-                case RDB_TYPE_LIST:
-                    return "list";
-                case RDB_TYPE_SET:
-                    return "set";
-                case RDB_TYPE_ZSET:
-                    return "zset";
-                case RDB_TYPE_ZSET_2:
-                    return "zset2";
-                case RDB_TYPE_HASH:
-                    return "hash";
-                case RDB_TYPE_HASH_ZIPMAP:
-                    return "hash_zipmap";
-                case RDB_TYPE_LIST_ZIPLIST:
-                    return "list_ziplist";
-                case RDB_TYPE_SET_INTSET:
-                    return "set_intset";
-                case RDB_TYPE_ZSET_ZIPLIST:
-                    return "zset_ziplist";
-                case RDB_TYPE_HASH_ZIPLIST:
-                    return "hash_ziplist";
-                case RDB_TYPE_LIST_QUICKLIST:
-                    return "list_quicklist";
-                case RDB_TYPE_MODULE:
-                    return "module";
-                case RDB_TYPE_MODULE_2:
-                    return "module2";
-                case RDB_TYPE_STREAM_LISTPACKS:
-                    return "stream_listpacks";
-                default:
-                    return "other";
-            }
         }
     }
 }
