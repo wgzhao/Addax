@@ -29,7 +29,7 @@
 
     <artifactId>hanareader</artifactId>
 
-    <name>hanareader-reader</name>
+    <name>hana-reader</name>
     <description>SAP HANA reader plugin for Addax</description>
     <packaging>jar</packaging>
 
