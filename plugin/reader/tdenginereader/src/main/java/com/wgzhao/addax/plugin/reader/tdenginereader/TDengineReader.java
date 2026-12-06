@@ -19,6 +19,7 @@
 
 package com.wgzhao.addax.plugin.reader.tdenginereader;
 
+import com.wgzhao.addax.core.base.Key;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordSender;
 import com.wgzhao.addax.core.spi.Reader;
@@ -27,8 +28,11 @@ import com.wgzhao.addax.rdbms.reader.CommonRdbmsReader;
 import com.wgzhao.addax.rdbms.util.DataBaseType;
 import org.apache.commons.lang3.StringUtils;
 
-import java.text.ParseException;
-import java.text.SimpleDateFormat;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -37,6 +41,7 @@ import java.util.regex.Pattern;
 import static com.wgzhao.addax.core.base.Constant.DEFAULT_DATE_FORMAT;
 import static com.wgzhao.addax.core.base.Constant.DEFAULT_FETCH_SIZE;
 import static com.wgzhao.addax.core.base.Key.FETCH_SIZE;
+import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.ILLEGAL_VALUE;
 import static com.wgzhao.addax.core.spi.ErrorCode.REQUIRED_VALUE;
 
@@ -46,6 +51,12 @@ public class TDengineReader
 {
 
     private static final DataBaseType DATABASE_TYPE = DataBaseType.TDengine;
+    private static final DateTimeFormatter DATE_FORMATTER = DateTimeFormatter.ofPattern(DEFAULT_DATE_FORMAT);
+    private static final Pattern SPLIT_INTERVAL_PATTERN = Pattern.compile("^(\\d+)([dhms])$");
+    private static final long SECOND_MS = 1000L;
+    private static final long MINUTE_MS = 60L * SECOND_MS;
+    private static final long HOUR_MS = 60L * MINUTE_MS;
+    private static final long DAY_MS = 24L * HOUR_MS;
 
     /** Job. */
     public static class Job
@@ -54,90 +65,102 @@ public class TDengineReader
 
         private Configuration originalConfig = null;
         private CommonRdbmsReader.Job commonRdbmsReaderJob;
+        private boolean timeRangeSplit;
+        private long startTimeMs;
+        private long endTimeMs;
+        private long splitIntervalMs;
 
         @Override
         public void init()
         {
             this.originalConfig = getPluginJobConf();
+            int fetchSize = this.originalConfig.getInt(FETCH_SIZE, DEFAULT_FETCH_SIZE);
+            if (fetchSize < 1) {
+                throw AddaxException.asAddaxException(ILLEGAL_VALUE,
+                        "The value of fetchSize [" + fetchSize + "] can not be less than 1.");
+            }
+            this.originalConfig.set(FETCH_SIZE, fetchSize);
 
             this.commonRdbmsReaderJob = new CommonRdbmsReader.Job(DATABASE_TYPE);
-            this.commonRdbmsReaderJob.init(this.originalConfig);
+            this.originalConfig = this.commonRdbmsReaderJob.init(this.originalConfig);
+            initTimeRangeSplit();
+        }
+
+        private void initTimeRangeSplit()
+        {
+            String beginDatetime = this.originalConfig.getString(TDKey.BEGIN_DATETIME);
+            String endDatetime = this.originalConfig.getString(TDKey.END_DATETIME);
+            String splitInterval = this.originalConfig.getString(TDKey.SPLIT_INTERVAL);
+            if (StringUtils.isBlank(beginDatetime)
+                    && StringUtils.isBlank(endDatetime)
+                    && StringUtils.isBlank(splitInterval)) {
+                this.timeRangeSplit = false;
+                return;
+            }
+
+            if (!this.originalConfig.getBool(Key.IS_TABLE_MODE, true)) {
+                throw AddaxException.asAddaxException(CONFIG_ERROR,
+                        "Time-range splitting (beginDateTime/endDateTime/splitInterval) is only supported in table mode.");
+            }
+            if (StringUtils.isBlank(beginDatetime)) {
+                throw AddaxException.asAddaxException(REQUIRED_VALUE,
+                        "The parameter [" + TDKey.BEGIN_DATETIME + "] is not set.");
+            }
+            if (StringUtils.isBlank(endDatetime)) {
+                throw AddaxException.asAddaxException(REQUIRED_VALUE,
+                        "The parameter [" + TDKey.END_DATETIME + "] is not set.");
+            }
+            if (StringUtils.isBlank(splitInterval)) {
+                throw AddaxException.asAddaxException(REQUIRED_VALUE,
+                        "The parameter [" + TDKey.SPLIT_INTERVAL + "] is not set.");
+            }
+
+            this.startTimeMs = parseDateTime(beginDatetime, TDKey.BEGIN_DATETIME);
+            this.endTimeMs = parseDateTime(endDatetime, TDKey.END_DATETIME);
+            if (this.startTimeMs >= this.endTimeMs) {
+                throw AddaxException.asAddaxException(ILLEGAL_VALUE, "The parameter [" + TDKey.BEGIN_DATETIME +
+                        "] should be less than the parameter [" + TDKey.END_DATETIME + "].");
+            }
+            this.splitIntervalMs = parseSplitInterval(splitInterval);
+            this.timeRangeSplit = true;
         }
 
         @Override
         public void preCheck()
         {
             this.commonRdbmsReaderJob.preCheck(this.originalConfig, DATABASE_TYPE);
-
-            SimpleDateFormat format = new SimpleDateFormat(DEFAULT_DATE_FORMAT);
-            // check beginDateTime
-            String beginDatetime = this.originalConfig.getString(TDKey.BEGIN_DATETIME);
-            if (StringUtils.isBlank(beginDatetime)) {
-                throw AddaxException.asAddaxException(REQUIRED_VALUE, "The parameter [" + TDKey.BEGIN_DATETIME + "] is not set.");
-            }
-            long start;
-            try {
-                start = format.parse(beginDatetime).getTime();
-            }
-            catch (ParseException e) {
-                throw AddaxException.asAddaxException(ILLEGAL_VALUE, "The parameter [" + TDKey.BEGIN_DATETIME +
-                        "] needs to conform to the [" + DEFAULT_DATE_FORMAT + "] format.");
-            }
-
-            // check endDateTime
-            String endDatetime = this.originalConfig.getString(TDKey.END_DATETIME);
-            if (StringUtils.isBlank(endDatetime)) {
-                throw AddaxException.asAddaxException(REQUIRED_VALUE, "The parameter [" + TDKey.END_DATETIME + "] is not set.");
-            }
-            long end;
-            try {
-                end = format.parse(endDatetime).getTime();
-            }
-            catch (ParseException e) {
-                throw AddaxException.asAddaxException(ILLEGAL_VALUE, "The parameter [" + TDKey.END_DATETIME + "] " +
-                        "needs to conform to the [" + DEFAULT_DATE_FORMAT + "] format.");
-            }
-            if (start >= end) {
-                throw AddaxException.asAddaxException(ILLEGAL_VALUE, "The parameter [" + TDKey.BEGIN_DATETIME +
-                        "] should be less than the parameter [" + TDKey.END_DATETIME + "].");
-            }
-
-            // check splitInterval
-            String splitInterval = this.originalConfig.getString(TDKey.SPLIT_INTERVAL);
-            Long split;
-            if (StringUtils.isBlank(splitInterval)) {
-                throw AddaxException.asAddaxException(REQUIRED_VALUE, "The parameter [" + TDKey.SPLIT_INTERVAL +
-                        "] is not set.");
-            }
-            try {
-                split = parseSplitInterval(splitInterval);
-            }
-            catch (Exception e) {
-                throw AddaxException.asAddaxException(ILLEGAL_VALUE, "The parameter [" + TDKey.SPLIT_INTERVAL +
-                        "] should be like: \"123d|h|m|s\", error: " + e.getMessage());
-            }
-
-            this.originalConfig.set(TDKey.BEGIN_DATETIME, start);
-            this.originalConfig.set(TDKey.END_DATETIME, end);
-            this.originalConfig.set(TDKey.SPLIT_INTERVAL, split);
         }
 
         @Override
         public List<Configuration> split(int adviceNumber)
         {
-            List<Configuration> configurations = new ArrayList<>();
-            // do split
-            Long start = this.originalConfig.getLong(TDKey.BEGIN_DATETIME);
-            Long end = this.originalConfig.getLong(TDKey.END_DATETIME);
-            Long split = this.originalConfig.getLong(TDKey.SPLIT_INTERVAL);
-            
-            for (Long ts = start; ts < end; ts += split) {
-                Configuration clone = this.originalConfig.clone();
-                clone.remove(TDKey.SPLIT_INTERVAL);
+            if (!this.timeRangeSplit) {
+                return this.commonRdbmsReaderJob.split(this.originalConfig, adviceNumber);
+            }
 
-                clone.set(TDKey.BEGIN_DATETIME, ts);
-                clone.set(TDKey.END_DATETIME, Math.min(ts + split, end));
-                configurations.add(clone);
+            // Build each time slice through CommonRdbmsReader so jdbcUrl and querySql are populated
+            List<Configuration> configurations = new ArrayList<>();
+            String tsColumn = StringUtils.defaultIfBlank(this.originalConfig.getString(Key.SPLIT_PK), "ts");
+            String existingWhere = this.originalConfig.getString(Key.WHERE);
+            ZoneId zone = ZoneId.systemDefault();
+
+            for (long ts = this.startTimeMs; ts < this.endTimeMs; ) {
+                long nextTs = (this.endTimeMs - ts <= this.splitIntervalMs) ? this.endTimeMs : ts + this.splitIntervalMs;
+                String startLiteral = DATE_FORMATTER.format(LocalDateTime.ofInstant(Instant.ofEpochMilli(ts), zone));
+                String endLiteral = DATE_FORMATTER.format(LocalDateTime.ofInstant(Instant.ofEpochMilli(nextTs), zone));
+                String rangeWhere = tsColumn + " >= '" + startLiteral + "' AND " + tsColumn + " < '" + endLiteral + "'";
+                String combinedWhere = StringUtils.isBlank(existingWhere)
+                        ? rangeWhere
+                        : "(" + existingWhere + ") AND (" + rangeWhere + ")";
+
+                Configuration sliceTemplate = this.originalConfig.clone();
+                sliceTemplate.remove(TDKey.SPLIT_INTERVAL);
+                sliceTemplate.remove(Key.SPLIT_PK);
+                sliceTemplate.set(Key.WHERE, combinedWhere);
+                sliceTemplate.set(TDKey.BEGIN_DATETIME, ts);
+                sliceTemplate.set(TDKey.END_DATETIME, nextTs);
+                configurations.addAll(this.commonRdbmsReaderJob.split(sliceTemplate, 1));
+                ts = nextTs;
             }
             return configurations;
         }
@@ -174,7 +197,6 @@ public class TDengineReader
         @Override
         public void startRead(RecordSender recordSender)
         {
-            // TDengine does not support fetch size
             int fetchSize = this.readerSliceConfig.getInt(FETCH_SIZE, DEFAULT_FETCH_SIZE);
             this.commonRdbmsReaderTask.startRead(this.readerSliceConfig, recordSender, getTaskPluginCollector(), fetchSize);
         }
@@ -192,34 +214,46 @@ public class TDengineReader
         }
     }
 
-    private static final long second = 1000;
-    private static final long minute = 60 * second;
-    private static final long hour = 60 * minute;
-    private static final long day = 24 * hour;
-
-    private static Long parseSplitInterval(String splitInterval)
-            throws Exception
+    private static long parseDateTime(String value, String keyName)
     {
-        Pattern compile = Pattern.compile("^(\\d+)([dhms])$");
-        Matcher matcher = compile.matcher(splitInterval);
-        while (matcher.find()) {
+        try {
+            return LocalDateTime.parse(value.trim(), DATE_FORMATTER)
+                    .atZone(ZoneId.systemDefault())
+                    .toInstant()
+                    .toEpochMilli();
+        }
+        catch (DateTimeParseException e) {
+            throw AddaxException.asAddaxException(ILLEGAL_VALUE, "The parameter [" + keyName +
+                    "] needs to conform to the [" + DEFAULT_DATE_FORMAT + "] format.", e);
+        }
+    }
+
+    private static long parseSplitInterval(String splitInterval)
+    {
+        Matcher matcher = SPLIT_INTERVAL_PATTERN.matcher(splitInterval.trim());
+        if (!matcher.matches()) {
+            throw AddaxException.asAddaxException(ILLEGAL_VALUE, "The parameter [" + TDKey.SPLIT_INTERVAL +
+                    "] should be like: \"123d|h|m|s\", got: " + splitInterval);
+        }
+        try {
             long value = Long.parseLong(matcher.group(1));
-            if (value == 0) {
-                throw new Exception("invalid splitInterval: 0");
+            if (value <= 0) {
+                throw AddaxException.asAddaxException(ILLEGAL_VALUE, "The parameter [" + TDKey.SPLIT_INTERVAL +
+                        "] must be greater than 0, got: " + splitInterval);
             }
             char unit = matcher.group(2).charAt(0);
-            switch (unit) {
-                case 'd':
-                    return value * day;
-                case 'm':
-                    return value * minute;
-                case 's':
-                    return value * second;
-                case 'h':
-                default:
-                    return value * hour;
-            }
+            long unitMs = switch (unit) {
+                case 'd' -> DAY_MS;
+                case 'h' -> HOUR_MS;
+                case 'm' -> MINUTE_MS;
+                case 's' -> SECOND_MS;
+                default -> throw new IllegalStateException("Unexpected unit: " + unit);
+            };
+            return Math.multiplyExact(value, unitMs);
         }
-        throw new Exception("invalid splitInterval: " + splitInterval);
+        catch (NumberFormatException | ArithmeticException e) {
+            throw AddaxException.asAddaxException(ILLEGAL_VALUE, "The parameter [" + TDKey.SPLIT_INTERVAL +
+                    "] overflows long milliseconds: " + splitInterval, e);
+        }
     }
 }
