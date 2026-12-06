@@ -21,7 +21,6 @@ package com.wgzhao.addax.plugin.reader.mysqlreader;
 
 import com.wgzhao.addax.core.base.Key;
 import com.wgzhao.addax.core.element.Column;
-import com.wgzhao.addax.core.element.LongColumn;
 import com.wgzhao.addax.core.element.StringColumn;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordSender;
@@ -41,6 +40,7 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Types;
+import java.util.Arrays;
 import java.util.List;
 
 /** Mysql Reader. */
@@ -114,32 +114,37 @@ public class MysqlReader
             this.readerSliceConfig = getPluginJobConf();
             this.commonRdbmsReaderTask = new CommonRdbmsReader.Task(DATABASE_TYPE, getTaskGroupId(), getTaskId())
             {
+                private ResultSetMetaData cachedMetaData;
+                private boolean[] cachedIsGeometry;
+                private WKBReader wkbReader;
+
                 @Override
                 protected Column createColumn(ResultSet rs, ResultSetMetaData metaData, int i)
                         throws SQLException, UnsupportedEncodingException
                 {
-                    if (metaData.getColumnType(i) == Types.DATE && "YEAR".equals(metaData.getColumnTypeName(i))) {
-                        return new LongColumn(rs.getLong(i));
+                    if (cachedMetaData != metaData) {
+                        int columnCount = metaData.getColumnCount();
+                        boolean[] isGeometry = new boolean[columnCount + 1];
+                        for (int k = 1; k <= columnCount; k++) {
+                            if (columnType(metaData, k) == Types.BINARY && "GEOMETRY".equals(metaData.getColumnTypeName(k))) {
+                                isGeometry[k] = true;
+                            }
+                        }
+                        cachedIsGeometry = isGeometry;
+                        cachedMetaData = metaData;
                     }
-                    if (metaData.getColumnType(i) == Types.BINARY && "GEOMETRY".equals(metaData.getColumnTypeName(i))) {
-                        WKBReader wkbReader = new WKBReader();
+
+                    if (cachedIsGeometry[i]) {
+                        byte[] wkbWithSRID = rs.getBytes(i);
+                        // SQL NULL or 4-byte SRID header with no WKB payload
+                        if (wkbWithSRID == null || wkbWithSRID.length <= 4) {
+                            return new StringColumn((String) null);
+                        }
+                        if (wkbReader == null) {
+                            wkbReader = new WKBReader();
+                        }
                         try {
-                            byte[] wkbWithSRID = rs.getBytes(i);
-                            // If the column is SQL NULL or empty, return a NULL StringColumn to avoid NPE
-                            if (wkbWithSRID == null || wkbWithSRID.length == 0) {
-                                return new StringColumn((String) null);
-                            }
-                            // Remove the SRID prefix (4 bytes) if present
-                            if (wkbWithSRID.length > 4) {
-                                byte[] wkbWithoutSRID = new byte[wkbWithSRID.length - 4];
-                                System.arraycopy(wkbWithSRID, 4, wkbWithoutSRID, 0, wkbWithoutSRID.length);
-                                wkbWithSRID = wkbWithoutSRID;
-                            } else {
-                                // Only 4 bytes or fewer, no actual WKB payload, treat as NULL
-                                return new StringColumn((String) null);
-                            }
-                            // Double-check to be safe before parsing
-                            Geometry geometry = wkbReader.read(wkbWithSRID);
+                            Geometry geometry = wkbReader.read(Arrays.copyOfRange(wkbWithSRID, 4, wkbWithSRID.length));
                             return new StringColumn(geometry.toText());
                         }
                         catch (ParseException e) {

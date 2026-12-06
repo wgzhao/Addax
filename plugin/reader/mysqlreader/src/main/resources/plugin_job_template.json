@@ -3,7 +3,7 @@
   "parameter": {
     "username": "root",
     "password": "root",
-    "autoPk": "false",
+    "autoPk": false,
     "splitPk": "",
     "column": [
       "*"
@@ -13,8 +13,7 @@
       "jdbcUrl": "jdbc:mysql://127.0.0.1:3306/test",
       "table": [
         "addax_reader"
-      ],
-      "fetchSize": 2048
+      ]
     },
     "where": ""
   }
