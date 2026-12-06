@@ -23,7 +23,9 @@ import com.wgzhao.addax.core.base.Key;
 import com.wgzhao.addax.core.element.Column;
 import com.wgzhao.addax.core.element.StringColumn;
 import com.wgzhao.addax.core.element.TimestampColumn;
+import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordSender;
+import com.wgzhao.addax.core.spi.ErrorCode;
 import com.wgzhao.addax.core.spi.Reader;
 import com.wgzhao.addax.core.util.Configuration;
 import com.wgzhao.addax.rdbms.reader.CommonRdbmsReader;
@@ -36,6 +38,8 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.sql.Types;
 import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZonedDateTime;
 import java.util.List;
 
 import static com.wgzhao.addax.core.base.Constant.DEFAULT_FETCH_SIZE;
@@ -59,7 +63,12 @@ public class ClickHouseReader
         public void init()
         {
             this.originalConfig = super.getPluginJobConf();
-            this.originalConfig.set(Key.FETCH_SIZE, DEFAULT_FETCH_SIZE);
+            int fetchSize = this.originalConfig.getInt(Key.FETCH_SIZE, DEFAULT_FETCH_SIZE);
+            if (fetchSize < 1) {
+                throw AddaxException.asAddaxException(ErrorCode.ILLEGAL_VALUE,
+                        "The configured fetchSize [" + fetchSize + "] must be greater than or equal to 1");
+            }
+            this.originalConfig.set(Key.FETCH_SIZE, fetchSize);
 
             this.commonRdbmsReaderJob = new CommonRdbmsReader.Job(DATABASE_TYPE);
             this.originalConfig = this.commonRdbmsReaderJob.init(this.originalConfig);
@@ -104,31 +113,67 @@ public class ClickHouseReader
             this.readerSliceConfig = super.getPluginJobConf();
             this.commonRdbmsReaderTask = new CommonRdbmsReader.Task(DATABASE_TYPE, super.getTaskGroupId(), super.getTaskId())
             {
+                private ResultSetMetaData cachedMetaData;
+                private boolean[] cachedIsDateTime;
+
                 @Override
                 protected Column createColumn(ResultSet rs, ResultSetMetaData metaData, int i)
                         throws SQLException, UnsupportedEncodingException
                 {
-                    int dataType = metaData.getColumnType(i);
-                    // Please to use java.time.LocalDateTime or java.time.OffsetDateTime instead of java.sql.Timestamp,
-                    // and java.time.LocalDate instead of java.sql.Date.
-                    // references https://github.com/ClickHouse/clickhouse-jdbc/tree/master/clickhouse-jdbc
+                    int dataType = columnType(metaData, i);
+                    // clickhouse-jdbc returns java.time types for DateTime/DateTime64 columns
                     if (dataType == Types.TIMESTAMP) {
-//                        return new TimestampColumn(Timestamp.valueOf((LocalDateTime) rs.getObject(i)));
-                        return new TimestampColumn(Timestamp.valueOf(rs.getObject(i, java.time.LocalDateTime.class)));
+                        return toTimestampColumn(rs, i);
                     }
                     else if (dataType == Types.OTHER) {
-                        // database-specific type, convert it to string as default
-                        String dType = metaData.getColumnTypeName(i);
-                        if (dType.startsWith("DateTime")) {
-                            return new TimestampColumn(Timestamp.valueOf((LocalDateTime) rs.getObject(i)));
+                        if (isDateTimeColumn(metaData, i)) {
+                            return toTimestampColumn(rs, i);
                         }
-                        else {
-                            return new StringColumn(rs.getObject(i).toString());
-                        }
+                        Object value = rs.getObject(i);
+                        return new StringColumn(value == null ? null : value.toString());
                     }
                     else {
                         return super.createColumn(rs, metaData, i);
                     }
+                }
+
+                private boolean isDateTimeColumn(ResultSetMetaData metaData, int i)
+                        throws SQLException
+                {
+                    if (cachedMetaData != metaData) {
+                        int columnCount = metaData.getColumnCount();
+                        boolean[] dateTimeFlags = new boolean[columnCount + 1];
+                        for (int k = 1; k <= columnCount; k++) {
+                            String typeName = metaData.getColumnTypeName(k);
+                            dateTimeFlags[k] = typeName != null
+                                    && (typeName.startsWith("DateTime") || typeName.startsWith("Nullable(DateTime"));
+                        }
+                        cachedIsDateTime = dateTimeFlags;
+                        cachedMetaData = metaData;
+                    }
+                    return cachedIsDateTime[i];
+                }
+
+                private TimestampColumn toTimestampColumn(ResultSet rs, int i)
+                        throws SQLException
+                {
+                    Object value = rs.getObject(i);
+                    if (value == null) {
+                        return new TimestampColumn((Timestamp) null);
+                    }
+                    if (value instanceof LocalDateTime ldt) {
+                        return new TimestampColumn(Timestamp.valueOf(ldt));
+                    }
+                    if (value instanceof OffsetDateTime odt) {
+                        return new TimestampColumn(Timestamp.from(odt.toInstant()));
+                    }
+                    if (value instanceof ZonedDateTime zdt) {
+                        return new TimestampColumn(Timestamp.from(zdt.toInstant()));
+                    }
+                    if (value instanceof Timestamp ts) {
+                        return new TimestampColumn(ts);
+                    }
+                    return new TimestampColumn(rs.getTimestamp(i));
                 }
             };
             this.commonRdbmsReaderTask.init(this.readerSliceConfig);
