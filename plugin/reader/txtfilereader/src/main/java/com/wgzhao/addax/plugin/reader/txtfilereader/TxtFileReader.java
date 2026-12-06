@@ -27,7 +27,9 @@ import com.wgzhao.addax.core.spi.Reader;
 import com.wgzhao.addax.core.util.Configuration;
 import com.wgzhao.addax.storage.reader.StorageReaderUtil;
 import com.wgzhao.addax.storage.util.FileHelper;
-import org.apache.commons.io.IOUtils;
+import org.apache.commons.csv.CSVFormat;
+import org.apache.commons.csv.CSVParser;
+import org.apache.commons.csv.CSVRecord;
 import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -42,6 +44,7 @@ import java.util.List;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.ILLEGAL_VALUE;
+import static com.wgzhao.addax.core.spi.ErrorCode.IO_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.REQUIRED_VALUE;
 
 /**
@@ -57,52 +60,79 @@ public class TxtFileReader
         private static final Logger LOG = LoggerFactory.getLogger(Job.class);
 
         private Configuration originConfig = null;
+        private List<String> path;
         private List<String> sourceFiles;
-        private boolean needReadColumnName = false;
+        private boolean hasColumnName = false;
 
         @Override
         public void init()
         {
             this.originConfig = this.getPluginJobConf();
-            StorageReaderUtil.validateParameter(this.originConfig);
+            this.path = parsePaths();
+            this.hasColumnName = hasNamedColumns();
+            // When columns are specified by header name, their indices are resolved in prepare()
+            // before StorageReaderUtil.validateParameter() requires index or value.
+            if (!this.hasColumnName) {
+                StorageReaderUtil.validateParameter(this.originConfig);
+            }
+        }
+
+        private List<String> parsePaths()
+        {
+            Object rawPath = this.originConfig.get(Key.PATH);
+            if (rawPath == null) {
+                throw AddaxException.asAddaxException(REQUIRED_VALUE, "the path is required");
+            }
+            if (rawPath instanceof List<?>) {
+                List<String> paths = this.originConfig.getList(Key.PATH, String.class);
+                if (paths == null || paths.isEmpty()) {
+                    throw AddaxException.asAddaxException(REQUIRED_VALUE, "the path is required");
+                }
+                return paths;
+            }
+            String pathInString = this.originConfig.getString(Key.PATH);
+            if (StringUtils.isBlank(pathInString)) {
+                throw AddaxException.asAddaxException(REQUIRED_VALUE, "the path is required");
+            }
+            return List.of(pathInString);
+        }
+
+        private boolean hasNamedColumns()
+        {
+            List<Configuration> columns = this.originConfig.getListConfiguration(Key.COLUMN);
+            if (columns == null || columns.isEmpty()) {
+                return false;
+            }
+            // Wildcard ["*"] is a list of strings, not column objects
+            List<String> rawColumns = this.originConfig.getList(Key.COLUMN, String.class);
+            if (rawColumns != null && rawColumns.size() == 1 && "*".equals(rawColumns.get(0))) {
+                return false;
+            }
+            boolean foundName = false;
+            for (Configuration eachColumnConf : columns) {
+                if (eachColumnConf != null && eachColumnConf.getString(Key.NAME) != null) {
+                    if (eachColumnConf.getInt(Key.INDEX) != null || eachColumnConf.getString(Key.VALUE) != null) {
+                        throw AddaxException.asAddaxException(CONFIG_ERROR,
+                                "You can ONLY specify one of index, name, or value for each column");
+                    }
+                    foundName = true;
+                }
+            }
+            return foundName;
         }
 
         @Override
         public void prepare()
         {
             LOG.debug("prepare() begin...");
-            // Compatible with the old version, path is a string before
-            String pathInString = this.originConfig.getNecessaryValue(Key.PATH, REQUIRED_VALUE);
-            if (StringUtils.isBlank(pathInString)) {
-                throw AddaxException.asAddaxException(REQUIRED_VALUE, "the path is required");
-            }
-            List<String> path;
-            if (!pathInString.startsWith("[") && !pathInString.endsWith("]")) {
-                path = new ArrayList<>();
-                path.add(pathInString);
-            }
-            else {
-                path = this.originConfig.getList(Key.PATH, String.class);
-                if (null == path || path.isEmpty()) {
-                    throw AddaxException.asAddaxException(REQUIRED_VALUE, "the path is required");
-                }
-            }
-
-            this.sourceFiles = FileHelper.buildSourceTargets(path);
-            if (sourceFiles.isEmpty()) {
+            this.sourceFiles = FileHelper.buildSourceTargets(this.path);
+            if (this.sourceFiles.isEmpty()) {
                 throw AddaxException.asAddaxException(CONFIG_ERROR,
-                        "Cannot find any file in path: " + path + ", assuring the path(s) exists and has right permission");
+                        "Cannot find any file in path: " + this.path + ", assuring the path(s) exists and has right permission");
             }
-            List<Configuration> columns = this.originConfig.getListConfiguration(Key.COLUMN);
-            if (null != columns && !columns.isEmpty()) {
-                for (Configuration eachColumnConf : columns) {
-                    if (null != eachColumnConf.getString(Key.NAME)) {
-                        needReadColumnName = true;
-                    }
-                }
-            }
-            if (needReadColumnName) {
+            if (this.hasColumnName) {
                 convertColumnNameToIndex(this.sourceFiles.get(0));
+                StorageReaderUtil.validateParameter(this.originConfig);
             }
             LOG.info("The number of files to read is: [{}]", this.sourceFiles.size());
         }
@@ -119,7 +149,7 @@ public class TxtFileReader
             LOG.debug("split() begin...");
             List<Configuration> readerSplitConfigs = new ArrayList<>();
 
-            int splitNumber = sourceFiles.size() > 10 ? adviceNumber : sourceFiles.size();
+            int splitNumber = Math.min(this.sourceFiles.size(), Math.max(adviceNumber, 1));
 
             List<List<String>> splitSourceFiles = FileHelper.splitSourceFiles(this.sourceFiles, splitNumber);
             for (List<String> files : splitSourceFiles) {
@@ -148,26 +178,47 @@ public class TxtFileReader
         {
             String encoding = this.originConfig.getString(Key.ENCODING, Constant.DEFAULT_ENCODING);
             int bufferSize = this.originConfig.getInt(Key.BUFFER_SIZE, Constant.DEFAULT_BUFFER_SIZE);
-            String delimiter = this.originConfig.getString(Key.FIELD_DELIMITER, Constant.DEFAULT_FIELD_DELIMITER + "");
+            String delimiter = this.originConfig.getString(Key.FIELD_DELIMITER, String.valueOf(Constant.DEFAULT_FIELD_DELIMITER));
+            if (delimiter == null || delimiter.length() != 1) {
+                throw AddaxException.illegalConfigValue(Key.FIELD_DELIMITER, delimiter);
+            }
             List<Configuration> columns = this.originConfig.getListConfiguration(Key.COLUMN);
-            BufferedReader reader = FileHelper.readCompressFile(fileName, encoding, bufferSize);
-            try {
+            try (BufferedReader reader = FileHelper.readCompressFile(fileName, encoding, bufferSize)) {
                 String fetchLine = reader.readLine();
-                String[] columnNames = fetchLine.split(delimiter);
-                int index;
+                if (fetchLine == null) {
+                    throw AddaxException.asAddaxException(CONFIG_ERROR,
+                            "The file '" + fileName + "' is empty; cannot resolve column names from header");
+                }
+                String[] columnNames = parseHeaderLine(fetchLine, delimiter.charAt(0));
                 for (Configuration column : columns) {
-                    if (column.getString(Key.NAME) != null) {
-                        index = getIndexByName(column.getString(Key.NAME), columnNames);
-                        column.set(Key.INDEX, index);
+                    String name = column.getString(Key.NAME);
+                    if (name != null) {
+                        column.set(Key.INDEX, getIndexByName(name, columnNames));
                     }
                 }
                 this.originConfig.set(Key.COLUMN, columns);
             }
             catch (IOException e) {
-                LOG.error(e.getMessage());
+                throw AddaxException.asAddaxException(IO_ERROR,
+                        "Failed to read header line from file '" + fileName + "'", e);
             }
-            finally {
-                IOUtils.closeQuietly(reader, null);
+        }
+
+        private String[] parseHeaderLine(String headerLine, char delimiter)
+                throws IOException
+        {
+            CSVFormat format = CSVFormat.DEFAULT.builder().setDelimiter(delimiter).get();
+            try (CSVParser parser = CSVParser.parse(headerLine, format)) {
+                List<CSVRecord> records = parser.getRecords();
+                if (records.isEmpty()) {
+                    return new String[0];
+                }
+                CSVRecord header = records.get(0);
+                String[] names = new String[header.size()];
+                for (int i = 0; i < header.size(); i++) {
+                    names[i] = header.get(i);
+                }
+                return names;
             }
         }
     }
@@ -198,16 +249,17 @@ public class TxtFileReader
         public void startRead(RecordSender recordSender)
         {
             LOG.debug("Begin to read source files...");
-            FileInputStream inputStream;
             for (String fileName : this.sourceFiles) {
                 LOG.info("Reading file {}", fileName);
-                try {
-                    inputStream = new FileInputStream(fileName);
+                try (FileInputStream inputStream = new FileInputStream(fileName)) {
+                    StorageReaderUtil.readFromStream(inputStream, fileName, readerSliceConfig, recordSender, getTaskPluginCollector());
                 }
                 catch (FileNotFoundException e) {
-                    throw AddaxException.asAddaxException(CONFIG_ERROR, "The file '" + fileName + "' does not exists");
+                    throw AddaxException.asAddaxException(CONFIG_ERROR, "The file '" + fileName + "' does not exist", e);
                 }
-                StorageReaderUtil.readFromStream(inputStream, fileName, readerSliceConfig, recordSender, getTaskPluginCollector());
+                catch (IOException e) {
+                    throw AddaxException.asAddaxException(IO_ERROR, "Failed to read file '" + fileName + "'", e);
+                }
             }
             LOG.debug("end read source files...");
         }
