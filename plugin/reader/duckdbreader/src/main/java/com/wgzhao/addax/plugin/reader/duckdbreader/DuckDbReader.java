@@ -56,7 +56,7 @@ public class DuckDbReader
         }
 
         @Override
-        public void prepare()
+        public void preCheck()
         {
             this.commonRdbmsReaderJob.preCheck(this.originalConfig, DATABASE_TYPE);
         }

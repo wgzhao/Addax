@@ -56,7 +56,8 @@ class DuckdbReaderTask
 
     // the shared reader keeps its own metadata cache private, so this task needs its own
     private ResultSetMetaData cachedMetaData;
-    private String[] cachedTypeNames;
+    // base type names are resolved once per ResultSet, not per cell
+    private String[] cachedBaseTypeNames;
 
     @Override
     protected Column createColumn(ResultSet rs, ResultSetMetaData metaData, int i)
@@ -66,13 +67,13 @@ class DuckdbReaderTask
             int columnCount = metaData.getColumnCount();
             String[] typeNames = new String[columnCount + 1];
             for (int k = 1; k <= columnCount; k++) {
-                typeNames[k] = metaData.getColumnTypeName(k);
+                typeNames[k] = baseTypeName(metaData.getColumnTypeName(k));
             }
-            cachedTypeNames = typeNames;
+            cachedBaseTypeNames = typeNames;
             cachedMetaData = metaData;
         }
 
-        switch (baseTypeName(cachedTypeNames[i])) {
+        switch (cachedBaseTypeNames[i]) {
             case "BIT":
                 // DuckDB's BIT is a bit string of arbitrary width and its driver rejects both
                 // getBoolean and getBytes for it, which would drop the whole row as a dirty
