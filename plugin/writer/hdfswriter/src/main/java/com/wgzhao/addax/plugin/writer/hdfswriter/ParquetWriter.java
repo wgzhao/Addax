@@ -30,16 +30,13 @@ import com.wgzhao.addax.core.plugin.RecordReceiver;
 import com.wgzhao.addax.core.plugin.TaskPluginCollector;
 import com.wgzhao.addax.core.util.Configuration;
 import org.apache.hadoop.fs.Path;
-import org.apache.parquet.avro.AvroReadSupport;
-import org.apache.parquet.avro.AvroWriteSupport;
 import org.apache.parquet.column.ParquetProperties;
-import org.apache.parquet.example.data.Group;
-import org.apache.parquet.example.data.simple.SimpleGroupFactory;
-import org.apache.parquet.hadoop.example.ExampleParquetWriter;
-import org.apache.parquet.hadoop.example.GroupWriteSupport;
+import org.apache.parquet.hadoop.api.WriteSupport;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.hadoop.util.HadoopOutputFile;
+import org.apache.parquet.io.OutputFile;
 import org.apache.parquet.io.api.Binary;
+import org.apache.parquet.io.api.RecordConsumer;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
@@ -51,16 +48,16 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.time.ZoneId;
-import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
+import static com.wgzhao.addax.core.spi.ErrorCode.IO_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.NOT_SUPPORT_TYPE;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.decimalType;
 
@@ -92,12 +89,185 @@ public class ParquetWriter
      * @param name the field name
      * @param declaredType the type as configured, for diagnostics
      * @param kind whether the column holds a single value, an array or a map
-     * @param type the resolved type of a scalar column
+     * @param type the resolved scalar type, or element/value type for ARRAY/MAP
      * @param scale the decimal scale
      */
     private record ColumnPlan(String name, String declaredType, ColumnKind kind,
             SupportHiveDataType type, int scale)
     {
+    }
+
+    /** Pre-converted map entries ready for direct RecordConsumer emission. */
+    private record MapData(Binary[] keys, Object[] values)
+    {
+    }
+
+    /**
+     * Reusable per-task row buffer staged before emitting to Parquet's {@link RecordConsumer}.
+     * <p>
+     * Staging all fields first keeps dirty-record handling atomic (a mid-row conversion error
+     * never leaves a half-written Parquet message) while avoiding {@code SimpleGroup}, per-column
+     * {@code ArrayList}, and boxed {@code Primitive} wrapper allocations on every row.
+     */
+    private static final class RowBuffer
+    {
+        final boolean[] isNull;
+        final long[] longValues;
+        final double[] doubleValues;
+        final Object[] objectValues;
+
+        RowBuffer(int columnCount)
+        {
+            this.isNull = new boolean[columnCount];
+            this.longValues = new long[columnCount];
+            this.doubleValues = new double[columnCount];
+            this.objectValues = new Object[columnCount];
+        }
+    }
+
+    /** Direct WriteSupport emitting staged {@link RowBuffer} rows straight into {@link RecordConsumer}. */
+    private static final class DirectWriteSupport
+            extends WriteSupport<RowBuffer>
+    {
+        private final MessageType schema;
+        private final ColumnPlan[] plans;
+        private final Map<String, String> extraMetaData;
+        private RecordConsumer recordConsumer;
+
+        DirectWriteSupport(MessageType schema, ColumnPlan[] plans, Map<String, String> extraMetaData)
+        {
+            this.schema = schema;
+            this.plans = plans;
+            this.extraMetaData = extraMetaData;
+        }
+
+        @Override
+        public WriteContext init(org.apache.hadoop.conf.Configuration configuration)
+        {
+            return new WriteContext(schema, extraMetaData);
+        }
+
+        @Override
+        public void prepareForWrite(RecordConsumer recordConsumer)
+        {
+            this.recordConsumer = recordConsumer;
+        }
+
+        @Override
+        public void write(RowBuffer row)
+        {
+            recordConsumer.startMessage();
+            for (int i = 0; i < plans.length; i++) {
+                if (row.isNull[i]) {
+                    continue;
+                }
+                ColumnPlan plan = plans[i];
+                recordConsumer.startField(plan.name(), i);
+                switch (plan.kind()) {
+                    case SCALAR -> writeScalar(plan.type(), row, i);
+                    case ARRAY -> writeArray(plan.type(), (Object[]) row.objectValues[i]);
+                    case MAP -> writeMap(plan.type(), (MapData) row.objectValues[i]);
+                }
+                recordConsumer.endField(plan.name(), i);
+            }
+            recordConsumer.endMessage();
+        }
+
+        private void writeScalar(SupportHiveDataType type, RowBuffer row, int index)
+        {
+            switch (type) {
+                case TINYINT, SMALLINT, INT, DATE -> recordConsumer.addInteger((int) row.longValues[index]);
+                case BIGINT -> recordConsumer.addLong(row.longValues[index]);
+                case FLOAT -> recordConsumer.addFloat((float) row.doubleValues[index]);
+                case DOUBLE -> recordConsumer.addDouble(row.doubleValues[index]);
+                case BOOLEAN -> recordConsumer.addBoolean(row.longValues[index] != 0L);
+                case DECIMAL, TIMESTAMP, BINARY, STRING, VARCHAR, CHAR ->
+                        recordConsumer.addBinary((Binary) row.objectValues[index]);
+                default -> throw AddaxException.asAddaxException(NOT_SUPPORT_TYPE,
+                        String.format("Unsupported field type: [%s].", type));
+            }
+        }
+
+        private void writeArray(SupportHiveDataType elementType, Object[] elements)
+        {
+            recordConsumer.startGroup();
+            if (elements.length > 0) {
+                recordConsumer.startField("list", 0);
+                for (Object element : elements) {
+                    recordConsumer.startGroup();
+                    if (element != null) {
+                        recordConsumer.startField("element", 0);
+                        writeBoxedPrimitive(elementType, element);
+                        recordConsumer.endField("element", 0);
+                    }
+                    recordConsumer.endGroup();
+                }
+                recordConsumer.endField("list", 0);
+            }
+            recordConsumer.endGroup();
+        }
+
+        private void writeMap(SupportHiveDataType valueType, MapData mapData)
+        {
+            recordConsumer.startGroup();
+            Binary[] keys = mapData.keys();
+            Object[] values = mapData.values();
+            if (keys.length > 0) {
+                recordConsumer.startField("key_value", 0);
+                for (int i = 0; i < keys.length; i++) {
+                    recordConsumer.startGroup();
+                    recordConsumer.startField("key", 0);
+                    recordConsumer.addBinary(keys[i]);
+                    recordConsumer.endField("key", 0);
+                    if (values[i] != null) {
+                        recordConsumer.startField("value", 1);
+                        writeBoxedPrimitive(valueType, values[i]);
+                        recordConsumer.endField("value", 1);
+                    }
+                    recordConsumer.endGroup();
+                }
+                recordConsumer.endField("key_value", 0);
+            }
+            recordConsumer.endGroup();
+        }
+
+        private void writeBoxedPrimitive(SupportHiveDataType type, Object value)
+        {
+            switch (type) {
+                case TINYINT, SMALLINT, INT, DATE -> recordConsumer.addInteger((Integer) value);
+                case BIGINT -> recordConsumer.addLong((Long) value);
+                case FLOAT -> recordConsumer.addFloat((Float) value);
+                case DOUBLE -> recordConsumer.addDouble((Double) value);
+                case BOOLEAN -> recordConsumer.addBoolean((Boolean) value);
+                case DECIMAL, TIMESTAMP, BINARY, STRING, VARCHAR, CHAR -> recordConsumer.addBinary((Binary) value);
+                default -> throw AddaxException.asAddaxException(NOT_SUPPORT_TYPE,
+                        String.format("Unsupported field type: [%s].", type));
+            }
+        }
+    }
+
+    private static final class DirectParquetWriterBuilder
+            extends org.apache.parquet.hadoop.ParquetWriter.Builder<RowBuffer, DirectParquetWriterBuilder>
+    {
+        private final DirectWriteSupport writeSupport;
+
+        DirectParquetWriterBuilder(OutputFile outputFile, DirectWriteSupport writeSupport)
+        {
+            super(outputFile);
+            this.writeSupport = writeSupport;
+        }
+
+        @Override
+        protected DirectParquetWriterBuilder self()
+        {
+            return this;
+        }
+
+        @Override
+        protected WriteSupport<RowBuffer> getWriteSupport(org.apache.hadoop.conf.Configuration conf)
+        {
+            return writeSupport;
+        }
     }
 
     /** Parquetwriter. */
@@ -107,47 +277,25 @@ public class ParquetWriter
         getFileSystem(conf);
     }
 
-    /*
-     * the schema of a parquet file is as follows:
-     * {
-     *    "type":	"record",
-     *    "name":	"testFile",
-     *    "doc":	"test records",
-     *    "fields":
-     *      [{
-     *        "name":	"id",
-     *        "type":	["null", "int"]
-     *
-     *      },
-     *      {
-     *        "name":	"empName",
-     *        "type":	"string"
-     *      }
-     *    ]
-     *  }
-     * "null" indicates that the field is optional
-     */
     @Override
     public void write(RecordReceiver lineReceiver, Configuration config, String fileName, TaskPluginCollector taskPluginCollector)
     {
         List<Configuration> columns = config.getListConfiguration(Key.COLUMN);
-        String compress = config.getString(Key.COMPRESS, "UNCOMPRESSED").toUpperCase().trim();
+        String compress = config.getString(Key.COMPRESS, "UNCOMPRESSED").toUpperCase(Locale.ROOT).trim();
         CompressionCodecName codecName = resolveCodec(compress);
 
         // Construct parquet schema, which also validates the configured types
         MessageType schema = generateParquetSchema(columns);
-        List<ColumnPlan> plans = resolveColumns(columns);
+        ColumnPlan[] plans = resolveColumns(columns);
         Path path = new Path(fileName);
         logger.info("Begin to write parquet file [{}]", fileName);
 
-        // Configure Hadoop and Parquet settings
-        setupHadoopConfiguration(schema);
-
-        try (org.apache.parquet.hadoop.ParquetWriter<Group> writer = createParquetWriter(path, codecName, schema)) {
-            writeRecords(lineReceiver, plans, taskPluginCollector, writer, schema);
+        try (org.apache.parquet.hadoop.ParquetWriter<RowBuffer> writer = createParquetWriter(path, codecName, schema, plans)) {
+            writeRecords(lineReceiver, plans, taskPluginCollector, writer);
         }
         catch (IOException e) {
-            throw new RuntimeException("Failed to write Parquet file: " + fileName, e);
+            logger.error("IO exception occurred while writing parquet file [{}]: {}", fileName, e.getMessage());
+            throw AddaxException.asAddaxException(IO_ERROR, e);
         }
     }
 
@@ -164,23 +312,16 @@ public class ParquetWriter
         return codecName == CompressionCodecName.LZ4 ? CompressionCodecName.LZ4_RAW : codecName;
     }
 
-    private void setupHadoopConfiguration(MessageType schema)
-    {
-        hadoopConf.setBoolean(AvroReadSupport.READ_INT96_AS_FIXED, true);
-        hadoopConf.setBoolean(AvroWriteSupport.WRITE_FIXED_AS_INT96, true);
-        GroupWriteSupport.setSchema(schema, hadoopConf);
-    }
-
-    private org.apache.parquet.hadoop.ParquetWriter<Group> createParquetWriter(
-            Path path, CompressionCodecName codecName, MessageType schema)
+    private org.apache.parquet.hadoop.ParquetWriter<RowBuffer> createParquetWriter(
+            Path path, CompressionCodecName codecName, MessageType schema, ColumnPlan[] plans)
             throws IOException
     {
-
         Map<String, String> extraMeta = new HashMap<>();
         // Hive needs timezone info to handle timestamp
         extraMeta.put(WRITER_TIME_ZONE, ZoneId.systemDefault().toString());
 
-        return ExampleParquetWriter.builder(HadoopOutputFile.fromPath(path, hadoopConf))
+        DirectWriteSupport writeSupport = new DirectWriteSupport(schema, plans, extraMeta);
+        return new DirectParquetWriterBuilder(HadoopOutputFile.fromPath(path, hadoopConf), writeSupport)
                 .withCompressionCodec(codecName)
                 .withConf(hadoopConf)
                 .enableDictionaryEncoding()
@@ -188,59 +329,148 @@ public class ParquetWriter
                 .withDictionaryPageSize(DICTIONARY_PAGE_SIZE)
                 .withValidation(false)
                 .withWriterVersion(ParquetProperties.WriterVersion.PARQUET_1_0)
-                .withExtraMetaData(extraMeta)
                 .build();
     }
 
-    private void writeRecords(RecordReceiver lineReceiver, List<ColumnPlan> plans,
-            TaskPluginCollector taskPluginCollector, org.apache.parquet.hadoop.ParquetWriter<Group> writer,
-            MessageType schema)
+    private void writeRecords(RecordReceiver lineReceiver, ColumnPlan[] plans,
+            TaskPluginCollector taskPluginCollector, org.apache.parquet.hadoop.ParquetWriter<RowBuffer> writer)
             throws IOException
     {
-
-        SimpleGroupFactory simpleGroupFactory = new SimpleGroupFactory(schema);
+        RowBuffer rowBuffer = new RowBuffer(plans.length);
         Record record;
         while ((record = lineReceiver.getFromReader()) != null) {
-            Group group = buildRecord(record, plans, taskPluginCollector, simpleGroupFactory);
-            if (group == null) {
-                // a field could not be converted; the record has been reported as dirty
-                continue;
+            if (populateRowBuffer(record, plans, rowBuffer, taskPluginCollector)) {
+                writer.write(rowBuffer);
             }
-            writer.write(group);
         }
     }
 
-    /** Buildrecord. */
-    public Group buildRecord(
-            Record record, List<ColumnPlan> plans,
-            TaskPluginCollector taskPluginCollector, SimpleGroupFactory simpleGroupFactory)
+    /**
+     * Populate the reusable {@link RowBuffer} from {@code record}.
+     *
+     * @return {@code true} if every field converted cleanly, {@code false} if the record was collected as dirty
+     */
+    private boolean populateRowBuffer(
+            Record record, ColumnPlan[] plans, RowBuffer row, TaskPluginCollector taskPluginCollector)
     {
-        Group group = simpleGroupFactory.newGroup();
-        for (int i = 0; i < record.getColumnNumber(); i++) {
-            Column column = record.getColumn(i);
+        int recordColCount = record.getColumnNumber();
+        for (int i = 0; i < plans.length; i++) {
+            Column column = i < recordColCount ? record.getColumn(i) : null;
             if (null == column || column.getRawData() == null) {
+                row.isNull[i] = true;
                 continue;
             }
 
-            ColumnPlan plan = plans.get(i);
+            row.isNull[i] = false;
+            ColumnPlan plan = plans[i];
             try {
                 switch (plan.kind()) {
-                    case ARRAY -> appendArrayValue(group, column, plan.name());
-                    case MAP -> appendMapValue(group, column, plan.name());
-                    case SCALAR -> appendValueByType(group, column, plan);
+                    case SCALAR -> populateScalar(row, i, column, plan);
+                    case ARRAY -> {
+                        Object[] elements = convertArrayElements(column, plan);
+                        if (elements == null) {
+                            row.isNull[i] = true;
+                        }
+                        else {
+                            row.objectValues[i] = elements;
+                        }
+                    }
+                    case MAP -> {
+                        MapData mapData = convertMapEntries(column, plan);
+                        if (mapData == null) {
+                            row.isNull[i] = true;
+                        }
+                        else {
+                            row.objectValues[i] = mapData;
+                        }
+                    }
                 }
             }
             catch (Exception e) {
-                // a value the declared type cannot hold is a dirty record, not a string to stuff
-                // into a typed field: SimpleGroup accepts it and the parquet writer then dies with
-                // a ClassCastException once the group reaches it
                 taskPluginCollector.collectDirtyRecord(record, String.format(
                         "Type conversion error: target field type: [%s], field value: [%s], error: %s",
                         plan.declaredType(), column.getRawData(), e.getMessage()));
-                return null;
+                return false;
             }
         }
-        return group;
+        return true;
+    }
+
+    private void populateScalar(RowBuffer row, int index, Column column, ColumnPlan plan)
+    {
+        switch (plan.type()) {
+            case TINYINT, SMALLINT, INT -> row.longValues[index] = column.asLong().intValue();
+            case BIGINT -> row.longValues[index] = column.asLong();
+            case FLOAT -> row.doubleValues[index] = column.asDouble().floatValue();
+            case DOUBLE -> row.doubleValues[index] = column.asDouble();
+            case BOOLEAN -> row.longValues[index] = column.asBoolean() ? 1L : 0L;
+            case DECIMAL -> row.objectValues[index] = decimalToBinary(column.asBigDecimal(), plan.scale());
+            case TIMESTAMP -> row.objectValues[index] = tsToBinary(column.asTimestamp());
+            case DATE -> row.longValues[index] = dateToEpochDay(column);
+            case BINARY -> row.objectValues[index] = Binary.fromConstantByteArray(column.asBytes());
+            default -> {
+                String value = column.getType() == Column.Type.STRING
+                        ? (String) column.getRawData()
+                        : formatTimeWithNanos(column, columnTimeZone);
+                row.objectValues[index] = Binary.fromString(value);
+            }
+        }
+    }
+
+    private Object[] convertArrayElements(Column column, ColumnPlan plan)
+    {
+        JSONArray jsonArray = JSONArray.parseArray(column.asString());
+        if (jsonArray == null) {
+            return null;
+        }
+        int size = jsonArray.size();
+        Object[] converted = new Object[size];
+        for (int i = 0; i < size; i++) {
+            Object raw = jsonArray.get(i);
+            if (raw != null) {
+                converted[i] = convertCollectionElement(raw, plan.type(), plan.scale());
+            }
+        }
+        return converted;
+    }
+
+    private MapData convertMapEntries(Column column, ColumnPlan plan)
+    {
+        JSONObject jsonObject = JSONObject.parseObject(column.asString());
+        if (jsonObject == null) {
+            return null;
+        }
+        int size = jsonObject.size();
+        Binary[] keys = new Binary[size];
+        Object[] values = new Object[size];
+        int idx = 0;
+        for (Map.Entry<String, Object> entry : jsonObject.entrySet()) {
+            keys[idx] = Binary.fromString(entry.getKey());
+            Object raw = entry.getValue();
+            if (raw != null) {
+                values[idx] = convertCollectionElement(raw, plan.type(), plan.scale());
+            }
+            idx++;
+        }
+        return new MapData(keys, values);
+    }
+
+    private Object convertCollectionElement(Object raw, SupportHiveDataType targetType, int scale)
+    {
+        return switch (targetType) {
+            case TINYINT, SMALLINT, INT -> raw instanceof Number n ? n.intValue() : Integer.parseInt(raw.toString());
+            case BIGINT -> raw instanceof Number n ? n.longValue() : Long.parseLong(raw.toString());
+            case FLOAT -> raw instanceof Number n ? n.floatValue() : Float.parseFloat(raw.toString());
+            case DOUBLE -> raw instanceof Number n ? n.doubleValue() : Double.parseDouble(raw.toString());
+            case BOOLEAN -> raw instanceof Boolean b ? b : Boolean.parseBoolean(raw.toString());
+            case DECIMAL -> decimalToBinary(
+                    raw instanceof BigDecimal bd ? bd : new BigDecimal(raw.toString()), scale);
+            case DATE -> (int) millisToEpochDay(java.sql.Date.valueOf(raw.toString()).getTime(), defaultTimeZone);
+            case TIMESTAMP -> tsToBinary(Timestamp.valueOf(raw.toString()));
+            case BINARY -> Binary.fromConstantByteArray(
+                    raw instanceof byte[] b ? b : raw.toString().getBytes(StandardCharsets.UTF_8));
+            default -> Binary.fromString(raw.toString());
+        };
     }
 
     /**
@@ -253,52 +483,75 @@ public class ParquetWriter
      * @param columns the configured columns
      * @return the resolved plans, in column order
      */
-    private static List<ColumnPlan> resolveColumns(List<Configuration> columns)
+    private static ColumnPlan[] resolveColumns(List<Configuration> columns)
     {
-        List<ColumnPlan> plans = new ArrayList<>(columns.size());
-        for (Configuration column : columns) {
+        ColumnPlan[] plans = new ColumnPlan[columns.size()];
+        for (int i = 0; i < columns.size(); i++) {
+            Configuration column = columns.get(i);
             String declaredType = column.getString(Key.TYPE);
             String name = column.getString(Key.NAME);
             String upper = declaredType.trim().toUpperCase(Locale.ROOT);
             int scale = column.getInt(Key.SCALE, Constant.DEFAULT_DECIMAL_MAX_SCALE);
 
             ColumnKind kind;
-            SupportHiveDataType type = null;
+            SupportHiveDataType type;
             if (upper.startsWith("ARRAY<")) {
                 kind = ColumnKind.ARRAY;
+                String elementType = upper.substring(6, upper.length() - 1).trim();
+                type = resolveScalarType(name, elementType, declaredType);
+                if (type == SupportHiveDataType.DECIMAL) {
+                    scale = extractDecimalScale(elementType, scale);
+                }
             }
             else if (upper.startsWith("MAP<")) {
                 kind = ColumnKind.MAP;
+                String mapTypes = upper.substring(4, upper.length() - 1);
+                String[] keyValueTypes = mapTypes.split(",", 2);
+                String valueType = keyValueTypes[1].trim();
+                type = resolveScalarType(name, valueType, declaredType);
+                if (type == SupportHiveDataType.DECIMAL) {
+                    scale = extractDecimalScale(valueType, scale);
+                }
             }
             else {
                 kind = ColumnKind.SCALAR;
-                try {
-                    type = SupportHiveDataType.of(upper);
-                }
-                catch (IllegalArgumentException e) {
-                    throw AddaxException.asAddaxException(NOT_SUPPORT_TYPE,
-                            String.format("Unsupported field type. Field name: [%s], Field type: [%s].",
-                                    name, declaredType));
-                }
+                type = resolveScalarType(name, upper, declaredType);
             }
-            plans.add(new ColumnPlan(name, declaredType, kind, type, scale));
+            plans[i] = new ColumnPlan(name, declaredType, kind, type, scale);
         }
         return plans;
     }
 
-    private void appendValueByType(Group group, Column column, ColumnPlan plan)
+    private static SupportHiveDataType resolveScalarType(String fieldName, String upperType, String declaredType)
     {
-        switch (plan.type()) {
-            case TINYINT, SMALLINT, INT -> group.append(plan.name(), Integer.parseInt(column.getRawData().toString()));
-            case BIGINT -> group.append(plan.name(), column.asLong());
-            case FLOAT -> group.append(plan.name(), column.asDouble().floatValue());
-            case DOUBLE -> group.append(plan.name(), column.asDouble());
-            case BOOLEAN -> group.append(plan.name(), column.asBoolean());
-            case DECIMAL -> group.append(plan.name(), decimalToBinary(column.asBigDecimal(), plan.scale()));
-            case TIMESTAMP -> group.append(plan.name(), tsToBinary(column.asTimestamp()));
-            case DATE -> group.append(plan.name(), dateToEpochDay(column));
-            default -> group.append(plan.name(), formatTimeWithNanos(column, columnTimeZone));
+        if ("BYTES".equals(upperType)) {
+            return SupportHiveDataType.BINARY;
         }
+        try {
+            return SupportHiveDataType.of(upperType);
+        }
+        catch (IllegalArgumentException e) {
+            throw AddaxException.asAddaxException(NOT_SUPPORT_TYPE,
+                    String.format("Unsupported field type. Field name: [%s], Field type: [%s].",
+                            fieldName, declaredType));
+        }
+    }
+
+    private static int extractDecimalScale(String typeSpec, int defaultScale)
+    {
+        int open = typeSpec.indexOf('(');
+        int close = typeSpec.lastIndexOf(')');
+        if (open < 0 || close <= open) {
+            return defaultScale;
+        }
+        String[] parts = typeSpec.substring(open + 1, close).split(",");
+        if (parts.length == 2) {
+            return Integer.parseInt(parts[1].trim());
+        }
+        if (parts.length == 1) {
+            return 0;
+        }
+        return defaultScale;
     }
 
     /**
@@ -312,95 +565,12 @@ public class ParquetWriter
      * @param column the column holding the date value
      * @return the epoch day of the date
      */
-    private static int dateToEpochDay(Column column)
+    private int dateToEpochDay(Column column)
     {
-        return (int) new java.sql.Date(column.asLong()).toLocalDate().toEpochDay();
-    }
-
-    /**
-     * Appends an array value to a Parquet group structure.
-     * <p>
-     * This method processes a JSON array string representation from a column
-     * and converts it into a properly nested Parquet array structure.
-     * The array is added to the specified group with the given column name.
-     *
-     * @param group The Parquet group to which the array will be added
-     * @param column The column containing the array data as a JSON string
-     * @param colName The name of the column/field in the Parquet schema
-     */
-    private void appendArrayValue(Group group, Column column, String colName)
-    {
-        //  "['value1', 'value2', ...]"
-        JSONArray jsonArray = JSONArray.parseArray(column.asString());
-        Group arrayGroup = group.addGroup(colName);
-
-        for (Object value : jsonArray) {
-            Group listItem = arrayGroup.addGroup("list");
-            if (value == null) {
-                // keep null value
-                continue;
-            }
-            appendPrimitiveValue(value, "element", listItem);
-        }
-    }
-
-    private static void appendPrimitiveValue(Object value, String element, Group group)
-    {
-        if (value instanceof Number number) {
-            if (value instanceof Integer i ) {
-                group.append(element, i);
-            }
-            else if (value instanceof Long i) {
-                group.append(element, i);
-            }
-            else if (value instanceof Short i) {
-                group.append(element, i);
-            }
-            else if (value instanceof Float || value instanceof Double) {
-                group.append(element, number.doubleValue());
-            }
-            else {
-                // BigDecimal
-                group.append(element, value.toString());
-            }
-        }
-        else if (value instanceof Boolean) {
-            group.append(element, (Boolean) value);
-        }
-        else {
-            // string or other type
-            group.append(element, value.toString());
-        }
-    }
-
-    /**
-     * Appends a map value to a Parquet group structure.
-     * <p>
-     * This method processes a JSON object string representation from a column
-     * and converts it into a properly nested Parquet map structure.
-     * The map is added to the specified group with the given column name.
-     *
-     * @param group The Parquet group to which the map will be added
-     * @param column The column containing the map data as a JSON string
-     * @param colName The name of the column/field in the Parquet schema
-     */
-    private void appendMapValue(Group group, Column column, String colName)
-    {
-        //  {'key1':'value1', 'key2':'value2', ...}
-        JSONObject jsonObject = JSONObject.parseObject(column.asString());
-
-        Group mapGroup = group.addGroup(colName);
-
-        for (Map.Entry<String, Object> entry : jsonObject.entrySet()) {
-            Group kvGroup = mapGroup.addGroup("key_value");
-            kvGroup.append("key", entry.getKey());
-
-            Object value = entry.getValue();
-            if (value == null) {
-                continue;
-            }
-            appendPrimitiveValue(value, "value", kvGroup);
-        }
+        long millis = column.getType() == Column.Type.DATE
+                ? (Long) column.getRawData()
+                : column.asLong();
+        return (int) millisToEpochDay(millis, defaultTimeZone);
     }
 
     /**
@@ -423,17 +593,26 @@ public class ParquetWriter
         long nanosOfDay = Math.floorMod(millis, MILLIS_PER_DAY) * NANOS_PER_MILLISECOND
                 + ts.getNanos() % NANOS_PER_MILLISECOND;
 
-        // Write INT96 timestamp
-        byte[] timestampBuffer = new byte[12];
-        ByteBuffer buf = ByteBuffer.wrap(timestampBuffer);
-        buf.order(ByteOrder.LITTLE_ENDIAN).putLong(nanosOfDay).putInt(julianDays);
+        // Write INT96 timestamp directly in little-endian without allocating a ByteBuffer
+        byte[] buf = new byte[12];
+        buf[0] = (byte) nanosOfDay;
+        buf[1] = (byte) (nanosOfDay >>> 8);
+        buf[2] = (byte) (nanosOfDay >>> 16);
+        buf[3] = (byte) (nanosOfDay >>> 24);
+        buf[4] = (byte) (nanosOfDay >>> 32);
+        buf[5] = (byte) (nanosOfDay >>> 40);
+        buf[6] = (byte) (nanosOfDay >>> 48);
+        buf[7] = (byte) (nanosOfDay >>> 56);
+        buf[8] = (byte) julianDays;
+        buf[9] = (byte) (julianDays >>> 8);
+        buf[10] = (byte) (julianDays >>> 16);
+        buf[11] = (byte) (julianDays >>> 24);
 
-        // This is the properly encoded INT96 timestamp
-        return Binary.fromConstantByteArray(timestampBuffer);
+        return Binary.fromConstantByteArray(buf);
     }
 
     /**
-     * Convert Decimal to {@link Binary} using fixed 16 bytes array
+     * Convert Decimal to {@link Binary} using fixed 16 bytes array in big-endian two's complement.
      *
      * @param bigDecimal the decimal value to convert
      * @param scale the desired scale
@@ -448,12 +627,13 @@ public class ParquetWriter
                 .unscaledValue()
                 .toByteArray();
 
-        // Preallocate fixed size array
-        byte[] fixedSizeBytes = new byte[DECIMAL_BYTE_LENGTH];
-
         if (decimalBytes.length <= DECIMAL_BYTE_LENGTH) {
-            // Pad left with zeros (copy from right to left)
+            byte[] fixedSizeBytes = new byte[DECIMAL_BYTE_LENGTH];
             int destPos = DECIMAL_BYTE_LENGTH - decimalBytes.length;
+            // Sign-extend negative two's-complement values with 0xFF instead of 0x00
+            if (decimalBytes[0] < 0) {
+                Arrays.fill(fixedSizeBytes, 0, destPos, (byte) 0xFF);
+            }
             System.arraycopy(decimalBytes, 0, fixedSizeBytes, destPos, decimalBytes.length);
             return Binary.fromConstantByteArray(fixedSizeBytes);
         }
@@ -482,9 +662,9 @@ public class ParquetWriter
     private Type createFieldByType(String type, String fieldName, Type.Repetition repetition, Configuration column)
     {
         if (type.startsWith("ARRAY<")) {
-            // extract element type，e.g the String of ARRAY<STRING>
-            String elementType = type.substring(6, type.length() - 1).trim().toUpperCase();
-            PrimitiveType element = getPrimitiveType(elementType, "element", Type.Repetition.REQUIRED, column);
+            // extract element type, e.g. STRING from ARRAY<STRING>; OPTIONAL allows null array elements
+            String elementType = type.substring(6, type.length() - 1).trim().toUpperCase(Locale.ROOT);
+            PrimitiveType element = getPrimitiveType(elementType, "element", Type.Repetition.OPTIONAL, column);
             return Types.optionalList()
                     .element(element)
                     .named(fieldName);
@@ -493,10 +673,11 @@ public class ParquetWriter
             // MAP<STRING,STRING>
             String mapTypes = type.substring(4, type.length() - 1);
             String[] keyValueTypes = mapTypes.split(",", 2);
-            String keyType = keyValueTypes[0].trim().toUpperCase();
-            String valueType = keyValueTypes[1].trim().toUpperCase();
+            String valueType = keyValueTypes[1].trim().toUpperCase(Locale.ROOT);
 
-            Type keyField = Types.required(PrimitiveType.PrimitiveTypeName.BINARY).named("key");
+            Type keyField = Types.required(PrimitiveType.PrimitiveTypeName.BINARY)
+                    .as(LogicalTypeAnnotation.stringType())
+                    .named("key");
             Type valueField = getPrimitiveType(valueType, "value", repetition, column);
 
             return Types.map(repetition)
@@ -551,6 +732,15 @@ public class ParquetWriter
             case "DECIMAL" -> {
                 int precision = column.getInt(Key.PRECISION, Constant.DEFAULT_DECIMAL_MAX_PRECISION);
                 int scale = column.getInt(Key.SCALE, Constant.DEFAULT_DECIMAL_MAX_SCALE);
+                int open = type.indexOf('(');
+                int close = type.lastIndexOf(')');
+                if (open >= 0 && close > open) {
+                    String[] parts = type.substring(open + 1, close).split(",");
+                    if (parts.length >= 1) {
+                        precision = Integer.parseInt(parts[0].trim());
+                    }
+                    scale = parts.length >= 2 ? Integer.parseInt(parts[1].trim()) : 0;
+                }
                 return Types.primitive(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY, repetition)
                         .length(DECIMAL_BYTE_LENGTH)
                         .as(decimalType(scale, precision))

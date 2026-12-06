@@ -87,6 +87,9 @@ public class HdfsHelper
     /** The zone used to render DATE/TIME columns. */
     protected TimeZone columnTimeZone = TimeZone.getTimeZone(DEFAULT_COLUMN_TIME_ZONE);
 
+    /** Cached JVM default time zone for allocation-free DATE epoch-day conversion. */
+    protected final TimeZone defaultTimeZone = TimeZone.getDefault();
+
     record BloomFilterConfig(String columns, double fpp)
     {
     }
@@ -480,5 +483,17 @@ public class HdfsHelper
             }
         }
         return column.asString();
+    }
+
+    /**
+     * Convert epoch milliseconds to the local calendar epoch day without allocating Date/LocalDate objects.
+     *
+     * @param millis epoch milliseconds
+     * @param timeZone the time zone to interpret the calendar date in
+     * @return days since 1970-01-01
+     */
+    protected static long millisToEpochDay(long millis, TimeZone timeZone)
+    {
+        return Math.floorDiv(millis + timeZone.getOffset(millis), MILLIS_PER_DAY);
     }
 }

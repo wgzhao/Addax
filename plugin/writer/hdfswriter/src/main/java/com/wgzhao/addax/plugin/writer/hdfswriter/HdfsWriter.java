@@ -36,7 +36,6 @@ import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -101,7 +100,7 @@ public class HdfsWriter
             //fileType check
             String fileType = this.writerSliceConfig.getNecessaryValue(Key.FILE_TYPE, REQUIRED_VALUE).toUpperCase();
             if (!SUPPORT_FORMAT.contains(fileType)) {
-                String message = String.format("The file format [%s] is supported yet,  the plugin currently only supports: [%s].", fileType, SUPPORT_FORMAT);
+                String message = String.format("The file format [%s] is not supported yet, the plugin currently only supports: [%s].", fileType, SUPPORT_FORMAT);
                 throw AddaxException.asAddaxException(ILLEGAL_VALUE, message);
             }
             //path
@@ -227,8 +226,9 @@ public class HdfsWriter
 
             hdfsHelper.moveFilesToDest(new Path(this.tmpStorePath), new Path(this.path));
 
-            // remove the staging directory, whether or not post() already did
+            // remove the staging directory and clear the reference so destroy() skips a redundant RPC
             hdfsHelper.deleteDir(new Path(tmpStorePath));
+            this.tmpStorePath = null;
 
             //check postShell item
             List<String> postShells = this.writerSliceConfig.getList(POST_SHELL, String.class);
@@ -299,7 +299,7 @@ public class HdfsWriter
 
             while (true) {
                 tmpDir = "." + UUID.randomUUID().toString().replace('-', '_');
-                tmpFilePath = Paths.get(userPath, tmpDir).toString();
+                tmpFilePath = new Path(userPath, tmpDir).toString();
                 if (!hdfsHelper.isPathExists(tmpFilePath)) {
                     return tmpFilePath;
                 }
@@ -445,7 +445,7 @@ public class HdfsWriter
                 case "ORC" -> new OrcWriter(this.writerSliceConfig);
                 case "PARQUET" -> new ParquetWriter(this.writerSliceConfig);
                 default -> throw AddaxException.asAddaxException(ILLEGAL_VALUE,
-                        String.format("The file format [%s] is supported yet,  the plugin currently only supports: [%s].", fileType, Job.SUPPORT_FORMAT));
+                        String.format("The file format [%s] is not supported yet, the plugin currently only supports: [%s].", fileType, Job.SUPPORT_FORMAT));
             };
             // absolute path，eg：/user/hive/warehouse/writer.db/text/test.snappy
             String fileName = this.writerSliceConfig.getString(Key.FILE_NAME);
