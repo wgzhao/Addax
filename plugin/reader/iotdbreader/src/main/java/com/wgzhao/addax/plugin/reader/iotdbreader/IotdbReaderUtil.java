@@ -35,6 +35,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.math.BigDecimal;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
@@ -101,6 +102,9 @@ final class IotdbReaderUtil
         }
         if (raw instanceof List<?>) {
             List<Configuration> connections = conf.getListConfiguration(Key.CONNECTION);
+            if (connections == null || connections.isEmpty()) {
+                throw AddaxException.asAddaxException(REQUIRED_VALUE, "The parameter [connection] is required.");
+            }
             if (connections.size() > 1) {
                 throw AddaxException.asAddaxException(CONFIG_ERROR,
                         "The IoTDB reader supports exactly one connection, but " + connections.size() + " were configured.");
@@ -135,7 +139,17 @@ final class IotdbReaderUtil
             return new ArrayList<>();
         }
         if (raw instanceof List<?>) {
-            return conf.getList(key, String.class);
+            List<String> values = conf.getList(key, String.class);
+            List<String> result = new ArrayList<>();
+            if (values != null) {
+                for (String value : values) {
+                    String trimmed = StringUtils.trimToNull(value);
+                    if (trimmed != null) {
+                        result.add(trimmed);
+                    }
+                }
+            }
+            return result;
         }
         String value = StringUtils.trimToNull(String.valueOf(raw));
         List<String> result = new ArrayList<>();
@@ -168,10 +182,14 @@ final class IotdbReaderUtil
     static String appendDialect(String jdbcUrl, String dialect)
     {
         String normalized = normalizeJdbcUrl(jdbcUrl);
+        String lower = normalized.toLowerCase(Locale.ROOT);
         if (!isTable(dialect)) {
+            if (lower.contains("sql_dialect=table")) {
+                throw AddaxException.asAddaxException(CONFIG_ERROR,
+                        "The jdbcUrl sets sql_dialect=table which conflicts with sqlDialect=tree: " + jdbcUrl);
+            }
             return normalized;
         }
-        String lower = normalized.toLowerCase(Locale.ROOT);
         if (lower.contains("sql_dialect=")) {
             if (lower.contains("sql_dialect=table")) {
                 return normalized;
@@ -189,6 +207,9 @@ final class IotdbReaderUtil
      */
     private static String normalizeJdbcUrl(String jdbcUrl)
     {
+        if (!jdbcUrl.regionMatches(true, 0, "jdbc:iotdb://", 0, "jdbc:iotdb://".length())) {
+            return jdbcUrl;
+        }
         try {
             java.net.URI uri = java.net.URI.create(jdbcUrl.substring("jdbc:".length()));
             if (uri.getRawAuthority() == null) {
@@ -262,8 +283,14 @@ final class IotdbReaderUtil
 
     private static long parseDateTime(String value, String key)
     {
-        if (value.matches("\\d+")) {
-            return Long.parseLong(value);
+        if (value.matches("-?\\d+")) {
+            try {
+                return Long.parseLong(value);
+            }
+            catch (NumberFormatException e) {
+                throw AddaxException.asAddaxException(ILLEGAL_VALUE,
+                        "The parameter [" + key + "] epoch milliseconds overflow long: " + value, e);
+            }
         }
         SimpleDateFormat format = new SimpleDateFormat(Constant.DEFAULT_DATE_FORMAT);
         format.setLenient(false);
@@ -273,7 +300,7 @@ final class IotdbReaderUtil
         catch (ParseException e) {
             throw AddaxException.asAddaxException(ILLEGAL_VALUE,
                     "The parameter [" + key + "] must use the format " + Constant.DEFAULT_DATE_FORMAT
-                            + " or epoch milliseconds, but was: " + value);
+                            + " or epoch milliseconds, but was: " + value, e);
         }
     }
 
@@ -284,19 +311,25 @@ final class IotdbReaderUtil
             throw AddaxException.asAddaxException(ILLEGAL_VALUE,
                     "The parameter [" + IotdbKey.SPLIT_INTERVAL + "] must look like 1d, 6h, 30m, 10s or 500ms, but was: " + value);
         }
-        long amount = Long.parseLong(matcher.group(1));
-        if (amount <= 0) {
-            throw AddaxException.asAddaxException(ILLEGAL_VALUE,
-                    "The parameter [" + IotdbKey.SPLIT_INTERVAL + "] must be greater than zero.");
+        try {
+            long amount = Long.parseLong(matcher.group(1));
+            if (amount <= 0) {
+                throw AddaxException.asAddaxException(ILLEGAL_VALUE,
+                        "The parameter [" + IotdbKey.SPLIT_INTERVAL + "] must be greater than zero.");
+            }
+            return switch (matcher.group(2).toLowerCase(Locale.ROOT)) {
+                case "ms" -> amount;
+                case "s" -> Math.multiplyExact(amount, SECOND);
+                case "m" -> Math.multiplyExact(amount, MINUTE);
+                case "h" -> Math.multiplyExact(amount, HOUR);
+                case "d" -> Math.multiplyExact(amount, DAY);
+                default -> throw AddaxException.asAddaxException(ILLEGAL_VALUE, "Unsupported split interval: " + value);
+            };
         }
-        return switch (matcher.group(2).toLowerCase(Locale.ROOT)) {
-            case "ms" -> amount;
-            case "s" -> amount * SECOND;
-            case "m" -> amount * MINUTE;
-            case "h" -> amount * HOUR;
-            case "d" -> amount * DAY;
-            default -> throw AddaxException.asAddaxException(ILLEGAL_VALUE, "Unsupported split interval: " + value);
-        };
+        catch (NumberFormatException | ArithmeticException e) {
+            throw AddaxException.asAddaxException(ILLEGAL_VALUE,
+                    "The parameter [" + IotdbKey.SPLIT_INTERVAL + "] overflows long milliseconds: " + value, e);
+        }
     }
 
     static String buildQuery(String select, String from, String where, long[] range)
@@ -320,10 +353,9 @@ final class IotdbReaderUtil
      * Converts a JDBC cell to an Addax column. The single-argument getTimestamp is used on
      * purpose: IoTDB implements it, while the Calendar overload throws "Method not supported".
      */
-    static Column convertColumn(ResultSet rs, ResultSetMetaData metaData, int index)
+    static Column convertColumn(ResultSet rs, ResultSetMetaData metaData, int index, int type)
             throws SQLException
     {
-        int type = metaData.getColumnType(index);
         switch (type) {
             case Types.TIMESTAMP:
             case Types.TIMESTAMP_WITH_TIMEZONE:
@@ -346,11 +378,15 @@ final class IotdbReaderUtil
                 return rs.wasNull() ? new LongColumn((Long) null) : new LongColumn(longValue);
             case Types.FLOAT:
             case Types.REAL:
+                float floatValue = rs.getFloat(index);
+                return rs.wasNull() ? new DoubleColumn((Double) null) : new DoubleColumn(floatValue);
             case Types.DOUBLE:
-            case Types.NUMERIC:
-            case Types.DECIMAL:
                 double doubleValue = rs.getDouble(index);
                 return rs.wasNull() ? new DoubleColumn((Double) null) : new DoubleColumn(doubleValue);
+            case Types.NUMERIC:
+            case Types.DECIMAL:
+                BigDecimal decimalValue = rs.getBigDecimal(index);
+                return decimalValue == null ? new DoubleColumn((Double) null) : new DoubleColumn(decimalValue);
             case Types.CHAR:
             case Types.NCHAR:
             case Types.VARCHAR:
