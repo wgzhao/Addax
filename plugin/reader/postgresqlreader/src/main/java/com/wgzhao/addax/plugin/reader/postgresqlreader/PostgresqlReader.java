@@ -70,6 +70,12 @@ public class PostgresqlReader
         }
 
         @Override
+        public void preCheck()
+        {
+            this.commonRdbmsReaderMaster.preCheck(this.originalConfig, DATABASE_TYPE);
+        }
+
+        @Override
         public List<Configuration> split(int adviceNumber)
         {
             return this.commonRdbmsReaderMaster.split(this.originalConfig, adviceNumber);
@@ -102,21 +108,54 @@ public class PostgresqlReader
             this.readerSliceConfig = super.getPluginJobConf();
             this.commonRdbmsReaderSlave = new CommonRdbmsReader.Task(DATABASE_TYPE, super.getTaskGroupId(), super.getTaskId())
             {
+                private ResultSetMetaData cachedMetaData;
+                private boolean[] cachedIsMoney;
+                private boolean[] cachedIsMultiBit;
+                private int[] cachedBitPrecision;
+
                 @Override
                 protected Column createColumn(ResultSet rs, ResultSetMetaData metaData, int i)
                         throws SQLException, UnsupportedEncodingException
                 {
-                    if (metaData.getColumnType(i) == Types.DOUBLE && metaData.isCurrency(i)) {
-                        // money type has currency symbol( etc $) and thousands separator(,)
-                        return new DoubleColumn(Double.valueOf(rs.getString(i).substring(1).replace(",", "")));
+                    if (cachedMetaData != metaData) {
+                        int columnCount = metaData.getColumnCount();
+                        boolean[] isMoney = new boolean[columnCount + 1];
+                        boolean[] isMultiBit = new boolean[columnCount + 1];
+                        int[] bitPrecision = new int[columnCount + 1];
+                        for (int k = 1; k <= columnCount; k++) {
+                            int colType = columnType(metaData, k);
+                            if (colType == Types.DOUBLE && metaData.isCurrency(k)) {
+                                isMoney[k] = true;
+                            }
+                            else if (colType == Types.BIT) {
+                                int precision = metaData.getPrecision(k);
+                                if (precision != 1) {
+                                    isMultiBit[k] = true;
+                                    bitPrecision[k] = precision;
+                                }
+                            }
+                        }
+                        cachedIsMoney = isMoney;
+                        cachedIsMultiBit = isMultiBit;
+                        cachedBitPrecision = bitPrecision;
+                        cachedMetaData = metaData;
                     }
-                    if (metaData.getColumnType(i) == Types.BIT && metaData.getPrecision(i) != 1) {
+
+                    if (cachedIsMoney[i]) {
+                        String raw = rs.getString(i);
+                        if (raw == null) {
+                            return new DoubleColumn((Double) null);
+                        }
+                        // money type carries a currency symbol, optional negative sign/parens, and thousands separators
+                        return new DoubleColumn(parseMoney(raw));
+                    }
+                    if (cachedIsMultiBit[i]) {
                         // pgjdbc hands over the printable form of a bit(n) value while the other
                         // drivers return it packed, so normalize it here and let the writers see
                         // one convention; a value without a declared width (a function result,
                         // for instance) is packed by its own length
                         String bits = rs.getString(i);
-                        int precision = metaData.getPrecision(i);
+                        int precision = cachedBitPrecision[i];
                         return new BytesColumn(bits == null ? null
                                 : BitUtil.toPackedBytes(BitUtil.parseBitString(bits),
                                         precision > 1 ? precision : Math.max(1, bits.trim().length())));
@@ -125,6 +164,23 @@ public class PostgresqlReader
                 }
             };
             this.commonRdbmsReaderSlave.init(this.readerSliceConfig);
+        }
+
+        private static double parseMoney(String raw)
+        {
+            String trimmed = raw.trim();
+            boolean negative = (trimmed.startsWith("(") && trimmed.endsWith(")")) || trimmed.indexOf('-') >= 0;
+            StringBuilder numeric = new StringBuilder(trimmed.length());
+            if (negative) {
+                numeric.append('-');
+            }
+            for (int idx = 0; idx < trimmed.length(); idx++) {
+                char c = trimmed.charAt(idx);
+                if ((c >= '0' && c <= '9') || c == '.') {
+                    numeric.append(c);
+                }
+            }
+            return Double.parseDouble(numeric.toString());
         }
 
         @Override
