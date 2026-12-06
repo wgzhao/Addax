@@ -27,27 +27,22 @@ import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordReceiver;
 import com.wgzhao.addax.core.plugin.TaskPluginCollector;
 import com.wgzhao.addax.core.util.Configuration;
-import org.apache.commons.lang3.tuple.MutablePair;
+import org.apache.hadoop.fs.FSDataOutputStream;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.hive.common.type.HiveDecimal;
-import org.apache.hadoop.io.NullWritable;
-import org.apache.hadoop.io.Text;
 import org.apache.hadoop.io.compress.CompressionCodec;
-import org.apache.hadoop.mapred.FileOutputFormat;
-import org.apache.hadoop.mapred.JobContext;
-import org.apache.hadoop.mapred.RecordWriter;
-import org.apache.hadoop.mapred.Reporter;
-import org.apache.hadoop.mapred.TextOutputFormat;
+import org.apache.hadoop.util.ReflectionUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.BufferedOutputStream;
+import java.io.BufferedWriter;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.io.OutputStreamWriter;
 import java.nio.charset.Charset;
 import java.sql.Timestamp;
-import java.text.SimpleDateFormat;
-import java.util.ArrayList;
 import java.util.Base64;
-import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 
@@ -59,7 +54,9 @@ public class TextWriter
         extends HdfsHelper
         implements IHDFSWriter
 {
-    private final static Logger logger = LoggerFactory.getLogger(TextWriter.class.getName());
+    private static final Logger logger = LoggerFactory.getLogger(TextWriter.class.getName());
+    private static final int IO_BUFFER_SIZE = 64 * 1024;
+    private static final int INITIAL_CHAR_BUF_SIZE = 1024;
 
     /**
      * The resolved shape of one configured column.
@@ -82,7 +79,7 @@ public class TextWriter
      * @param columns the resolved columns, in the configured order
      */
     private record TextPlan(char fieldDelimiter, Charset encoding, String nullFormat,
-            List<ColumnPlan> columns)
+            ColumnPlan[] columns)
     {
     }
 
@@ -99,8 +96,9 @@ public class TextWriter
     private static TextPlan buildPlan(Configuration config)
     {
         List<Configuration> columns = config.getListConfiguration(Key.COLUMN);
-        List<ColumnPlan> resolved = new ArrayList<>(columns.size());
-        for (Configuration column : columns) {
+        ColumnPlan[] resolved = new ColumnPlan[columns.size()];
+        for (int i = 0; i < columns.size(); i++) {
+            Configuration column = columns.get(i);
             String declaredType = column.getString(Key.TYPE);
             SupportHiveDataType type;
             try {
@@ -116,7 +114,7 @@ public class TextWriter
                         String.format("Unsupported field type. Field name: [%s], Field type: [%s].",
                                 column.getString(Key.NAME), declaredType));
             }
-            resolved.add(new ColumnPlan(column.getString(Key.NAME), declaredType, type));
+            resolved[i] = new ColumnPlan(column.getString(Key.NAME), declaredType, type);
         }
 
         return new TextPlan(
@@ -139,74 +137,104 @@ public class TextWriter
         String compress = config.getString(Key.COMPRESS, "NONE").toUpperCase(Locale.ROOT).trim();
         TextPlan plan = buildPlan(config);
 
-        SimpleDateFormat dateFormat = new SimpleDateFormat("yyyyMMddHHmm");
-        String attempt = "attempt_" + dateFormat.format(new Date()) + "_0001_m_000000_0";
-        conf.set(JobContext.TASK_ATTEMPT_ID, attempt);
+        CompressionCodec codec = null;
+        String targetFileName = fileName;
         if (!"NONE".equals(compress)) {
-            // fileName must remove suffix, because the FileOutputFormat will add suffix
-            fileName = fileName.substring(0, fileName.lastIndexOf("."));
             Class<? extends CompressionCodec> codecClass = getCompressCodec(compress);
-            if (null != codecClass) {
-                FileOutputFormat.setOutputCompressorClass(conf, codecClass);
-            }
+            codec = ReflectionUtils.newInstance(codecClass, conf);
+            // Strip only the file extension (after the last path separator), never a dot in a hidden directory
+            int lastDot = fileName.lastIndexOf('.');
+            int lastSlash = fileName.lastIndexOf('/');
+            String baseName = (lastDot > lastSlash) ? fileName.substring(0, lastDot) : fileName;
+            targetFileName = baseName + codec.getDefaultExtension();
         }
-        Path outputPath = new Path(fileName);
-        FileOutputFormat.setOutputPath(conf, outputPath);
-        FileOutputFormat.setWorkOutputPath(conf, outputPath);
-        try {
-            RecordWriter<NullWritable, Text> writer = new TextOutputFormat<NullWritable, Text>()
-                    .getRecordWriter(fileSystem, conf, outputPath.toString(), Reporter.NULL);
+
+        Path outputPath = new Path(targetFileName);
+        StringBuilder line = new StringBuilder(Math.max(256, plan.columns().length * 16));
+        char[] copyBuf = new char[INITIAL_CHAR_BUF_SIZE];
+
+        try (OutputStream out = openOutputStream(outputPath, codec);
+                BufferedWriter writer = new BufferedWriter(
+                        new OutputStreamWriter(out, plan.encoding()), IO_BUFFER_SIZE)) {
             Record record;
             while ((record = lineReceiver.getFromReader()) != null) {
-                MutablePair<Text, Boolean> transportResult = transportOneRecord(record, plan, taskPluginCollector);
-                if (Boolean.FALSE.equals(transportResult.getRight())) {
-                    writer.write(NullWritable.get(), transportResult.getLeft());
+                line.setLength(0);
+                if (formatRecord(record, plan, line, taskPluginCollector)) {
+                    line.append('\n');
+                    int len = line.length();
+                    if (len > copyBuf.length) {
+                        copyBuf = new char[Math.max(len, copyBuf.length * 2)];
+                    }
+                    line.getChars(0, len, copyBuf, 0);
+                    writer.write(copyBuf, 0, len);
                 }
             }
-            writer.close(Reporter.NULL);
         }
         catch (IOException e) {
-            logger.error("IO exception occurred while writing text file [{}]", fileName);
+            logger.error("IO exception occurred while writing text file [{}]", targetFileName);
             // no per-task cleanup here: the parent is the staging directory shared by every split
             // task, and Job.destroy() removes the whole staging directory on failure anyway
             throw AddaxException.asAddaxException(IO_ERROR, e);
         }
     }
 
+    private OutputStream openOutputStream(Path outputPath, CompressionCodec codec)
+            throws IOException
+    {
+        FSDataOutputStream fsOut = fileSystem.create(outputPath, true);
+        try {
+            if (codec != null) {
+                OutputStream bufferedFsOut = new BufferedOutputStream(fsOut, IO_BUFFER_SIZE);
+                return new BufferedOutputStream(codec.createOutputStream(bufferedFsOut), IO_BUFFER_SIZE);
+            }
+            return new BufferedOutputStream(fsOut, IO_BUFFER_SIZE);
+        }
+        catch (Throwable t) {
+            try {
+                fsOut.close();
+            }
+            catch (IOException suppressed) {
+                t.addSuppressed(suppressed);
+            }
+            throw t;
+        }
+    }
+
     /**
-     * Render one record into the line that will be written.
+     * Render one record into the reusable {@code line} buffer.
      *
      * @param record the record to render
      * @param plan the resolved task options
+     * @param line the reusable output buffer
      * @param taskPluginCollector collects the record when a field cannot be converted
-     * @return the line, and whether the record was rejected as dirty
+     * @return {@code true} if the record was formatted cleanly, {@code false} if rejected as dirty
      */
-    public MutablePair<Text, Boolean> transportOneRecord(
-            Record record, TextPlan plan, TaskPluginCollector taskPluginCollector)
+    private boolean formatRecord(
+            Record record, TextPlan plan, StringBuilder line, TaskPluginCollector taskPluginCollector)
     {
-        MutablePair<Text, Boolean> transportResult = new MutablePair<>();
-        transportResult.setRight(false);
+        ColumnPlan[] columns = plan.columns();
+        int recordLength = Math.min(record.getColumnNumber(), columns.length);
+        char delimiter = plan.fieldDelimiter();
+        String nullFormat = plan.nullFormat();
 
-        StringBuilder line = new StringBuilder(64);
-        int recordLength = record.getColumnNumber();
         for (int i = 0; i < recordLength; i++) {
             if (i > 0) {
-                line.append(plan.fieldDelimiter());
+                line.append(delimiter);
             }
 
             Column column = record.getColumn(i);
             if (null == column || null == column.getRawData()) {
                 // nullFormat stays null when it is not configured, which renders as an empty
                 // field exactly as an unset field always has
-                if (null != plan.nullFormat()) {
-                    line.append(plan.nullFormat());
+                if (null != nullFormat) {
+                    line.append(nullFormat);
                 }
                 continue;
             }
 
-            ColumnPlan columnPlan = plan.columns().get(i);
+            ColumnPlan columnPlan = columns[i];
             try {
-                line.append(formatValue(column, columnPlan.type()));
+                appendValue(line, column, columnPlan.type());
             }
             catch (Exception e) {
                 logger.warn("Warn: convert field[{}] from [{}] to [{}] error.",
@@ -214,44 +242,101 @@ public class TextWriter
                 taskPluginCollector.collectDirtyRecord(record, String.format(
                         "Type conversion error: target field type: [%s], field value: [%s].",
                         columnPlan.declaredType(), column.getRawData()));
-                transportResult.setRight(true);
-                return transportResult;
+                return false;
             }
         }
-
-        // a Text is a plain byte container: encoding the line here is what makes the configured
-        // encoding reach the file, because LineRecordWriter writes the bytes through untouched
-        transportResult.setLeft(new Text(line.toString().getBytes(plan.encoding())));
-        return transportResult;
+        return true;
     }
 
     /**
-     * Convert one field into the value the line renders.
+     * Convert and append one field directly into {@code line}, avoiding unnecessary intermediate
+     * String/boxed-number round trips.
      *
+     * @param line the destination line buffer
      * @param column the column holding the value
      * @param columnType the resolved destination type
-     * @return the converted value
      */
-    private Object formatValue(Column column, SupportHiveDataType columnType)
+    private void appendValue(StringBuilder line, Column column, SupportHiveDataType columnType)
     {
-        String rowData = column.getRawData().toString();
-        return switch (columnType) {
-            case TINYINT -> Byte.valueOf(rowData);
-            case SMALLINT -> Short.valueOf(rowData);
-            case INT -> Integer.valueOf(rowData);
-            case BIGINT -> column.asLong();
-            case FLOAT -> Float.valueOf(rowData);
-            case DOUBLE -> column.asDouble();
-            case STRING, VARCHAR, CHAR -> formatTimeWithNanos(column, columnTimeZone);
-            case DECIMAL -> HiveDecimal.create(column.asBigDecimal());
-            case BOOLEAN -> column.asBoolean();
-            case DATE -> org.apache.hadoop.hive.common.type.Date.valueOf(column.asString());
-            case TIMESTAMP -> Timestamp.valueOf(column.asString());
+        Column.Type sourceType = column.getType();
+        switch (columnType) {
+            case TINYINT -> {
+                if (sourceType == Column.Type.LONG) {
+                    long v = column.asLong();
+                    if (v < Byte.MIN_VALUE || v > Byte.MAX_VALUE) {
+                        throw new NumberFormatException("Value out of TINYINT range: " + v);
+                    }
+                    line.append((byte) v);
+                }
+                else {
+                    line.append(Byte.parseByte(column.getRawData().toString()));
+                }
+            }
+            case SMALLINT -> {
+                if (sourceType == Column.Type.LONG) {
+                    long v = column.asLong();
+                    if (v < Short.MIN_VALUE || v > Short.MAX_VALUE) {
+                        throw new NumberFormatException("Value out of SMALLINT range: " + v);
+                    }
+                    line.append((short) v);
+                }
+                else {
+                    line.append(Short.parseShort(column.getRawData().toString()));
+                }
+            }
+            case INT -> {
+                if (sourceType == Column.Type.LONG) {
+                    long v = column.asLong();
+                    if (v < Integer.MIN_VALUE || v > Integer.MAX_VALUE) {
+                        throw new NumberFormatException("Value out of INT range: " + v);
+                    }
+                    line.append((int) v);
+                }
+                else {
+                    line.append(Integer.parseInt(column.getRawData().toString()));
+                }
+            }
+            case BIGINT -> line.append(column.asLong().longValue());
+            case FLOAT -> {
+                if (sourceType == Column.Type.DOUBLE || sourceType == Column.Type.LONG) {
+                    line.append(column.asDouble().floatValue());
+                }
+                else {
+                    line.append(Float.parseFloat(column.getRawData().toString()));
+                }
+            }
+            case DOUBLE -> line.append(column.asDouble().doubleValue());
+            case STRING, VARCHAR, CHAR -> {
+                if (sourceType == Column.Type.STRING) {
+                    line.append((String) column.getRawData());
+                }
+                else {
+                    line.append(formatTimeWithNanos(column, columnTimeZone));
+                }
+            }
+            case DECIMAL -> {
+                HiveDecimal hd = HiveDecimal.create(column.asBigDecimal());
+                if (hd == null) {
+                    throw new IllegalArgumentException(
+                            "Decimal value out of HiveDecimal range: " + column.getRawData());
+                }
+                line.append(hd);
+            }
+            case BOOLEAN -> line.append(column.asBoolean().booleanValue());
+            case DATE -> line.append(org.apache.hadoop.hive.common.type.Date.valueOf(column.asString()));
+            case TIMESTAMP -> {
+                if (sourceType == Column.Type.TIMESTAMP) {
+                    line.append(column.asTimestamp());
+                }
+                else {
+                    line.append(Timestamp.valueOf(column.asString()));
+                }
+            }
             // base64 rather than the raw array: appending a byte[] would render its identity hash
             // and lose the content entirely
-            case BINARY -> Base64.getEncoder().encodeToString(column.asBytes());
+            case BINARY -> line.append(Base64.getEncoder().encodeToString(column.asBytes()));
             default -> throw AddaxException.asAddaxException(NOT_SUPPORT_TYPE,
                     String.format("Unsupported field type: [%s].", columnType));
-        };
+        }
     }
 }

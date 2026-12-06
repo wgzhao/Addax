@@ -24,6 +24,7 @@ import com.alibaba.fastjson2.JSONObject;
 import com.wgzhao.addax.core.base.Constant;
 import com.wgzhao.addax.core.base.Key;
 import com.wgzhao.addax.core.element.Column;
+import com.wgzhao.addax.core.element.DateColumn;
 import com.wgzhao.addax.core.element.Record;
 import com.wgzhao.addax.core.element.StringColumn;
 import com.wgzhao.addax.core.exception.AddaxException;
@@ -41,7 +42,6 @@ import org.apache.hadoop.hive.ql.exec.vector.LongColumnVector;
 import org.apache.hadoop.hive.ql.exec.vector.MapColumnVector;
 import org.apache.hadoop.hive.ql.exec.vector.TimestampColumnVector;
 import org.apache.hadoop.hive.ql.exec.vector.VectorizedRowBatch;
-import org.apache.hadoop.hive.serde2.io.HiveDecimalWritable;
 import org.apache.orc.CompressionKind;
 import org.apache.orc.OrcFile;
 import org.apache.orc.TypeDescription;
@@ -52,11 +52,11 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
-import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+
 import static com.wgzhao.addax.core.spi.ErrorCode.IO_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.NOT_SUPPORT_TYPE;
 import static com.wgzhao.addax.core.spi.ErrorCode.RUNTIME_ERROR;
@@ -67,7 +67,7 @@ public class OrcWriter
         implements IHDFSWriter
 {
     private static final Logger logger = LoggerFactory.getLogger(OrcWriter.class);
-    private static final int DEFAULT_BATCH_SIZE = 1024;
+    private static final int DEFAULT_BATCH_SIZE = 4096;
     private static final ThreadLocal<SimpleDateFormat> TIMESTAMP_FORMAT =
             ThreadLocal.withInitial(() -> new SimpleDateFormat("yyyy-MM-dd HH:mm:ss"));
 
@@ -99,7 +99,7 @@ public class OrcWriter
      * @param schema the ORC schema
      * @param columns the resolved columns, in the configured order
      */
-    private record OrcLayout(TypeDescription schema, List<ColumnPlan> columns)
+    private record OrcLayout(TypeDescription schema, ColumnPlan[] columns)
     {
     }
 
@@ -111,24 +111,24 @@ public class OrcWriter
     }
 
     /**
-     * write an orc record
+     * Write an ORC record into the current row of {@code batch}.
      *
      * @param batch {@link VectorizedRowBatch}
      * @param row row number
      * @param record {@link Record}
-     * @param columns table columns, {@link List}
      * @param taskPluginCollector {@link TaskPluginCollector}
-     * @param layout the schema and the resolved column plans
+     * @param plans the resolved column plans
      */
-    private void setRow(VectorizedRowBatch batch, int row, Record record, List<Configuration> columns,
-            TaskPluginCollector taskPluginCollector, OrcLayout layout)
+    private void setRow(VectorizedRowBatch batch, int row, Record record,
+            TaskPluginCollector taskPluginCollector, ColumnPlan[] plans)
     {
-        for (int i = 0; i < columns.size(); i++) {
-            ColumnPlan plan = layout.columns().get(i);
+        int recordColCount = record.getColumnNumber();
+        for (int i = 0; i < plans.length; i++) {
+            ColumnPlan plan = plans[i];
             ColumnVector col = batch.cols[i];
 
-            // Handle null values
-            Column recordColumn = record.getColumn(i);
+            // Handle null values (or records with fewer columns than the target schema)
+            Column recordColumn = i < recordColCount ? record.getColumn(i) : null;
             if (recordColumn == null || recordColumn.getRawData() == null) {
                 col.isNull[row] = true;
                 col.noNulls = false;
@@ -172,20 +172,39 @@ public class OrcWriter
         switch (columnType) {
             case TINYINT, SMALLINT, INT, BIGINT, BOOLEAN -> ((LongColumnVector) col).vector[row] = recordColumn.asLong();
             case DATE -> {
-                java.sql.Date sqlDate = new java.sql.Date(recordColumn.asDate().getTime());
-                ((LongColumnVector) col).vector[row] = sqlDate.toLocalDate().toEpochDay();
+                long millis = recordColumn.getType() == Column.Type.DATE
+                        ? (Long) recordColumn.getRawData()
+                        : recordColumn.asDate().getTime();
+                ((LongColumnVector) col).vector[row] = millisToEpochDay(millis, defaultTimeZone);
             }
             case FLOAT, DOUBLE -> ((DoubleColumnVector) col).vector[row] = recordColumn.asDouble();
             case DECIMAL -> {
-                HiveDecimalWritable hdw = new HiveDecimalWritable();
-                hdw.set(HiveDecimal.create(recordColumn.asBigDecimal())
-                        .setScale(scale, HiveDecimal.ROUND_HALF_UP));
-                ((DecimalColumnVector) col).set(row, hdw);
+                HiveDecimal hd = HiveDecimal.create(recordColumn.asBigDecimal());
+                if (hd == null) {
+                    throw new IllegalArgumentException(
+                            "Decimal value out of HiveDecimal range: " + recordColumn.getRawData());
+                }
+                ((DecimalColumnVector) col).set(row, hd.setScale(scale, HiveDecimal.ROUND_HALF_UP));
             }
-            case TIMESTAMP -> ((TimestampColumnVector) col).set(row, recordColumn.asTimestamp());
+            case TIMESTAMP -> {
+                TimestampColumnVector tcv = (TimestampColumnVector) col;
+                if (recordColumn.getType() == Column.Type.DATE) {
+                    long millis = (Long) recordColumn.getRawData();
+                    tcv.time[row] = millis;
+                    long subSecNanos = Math.floorMod(millis, 1000L) * NANOS_PER_MILLISECOND;
+                    long extraNanos = ((DateColumn) recordColumn).getNanos();
+                    if (extraNanos > 0) {
+                        subSecNanos += extraNanos % NANOS_PER_MILLISECOND;
+                    }
+                    tcv.nanos[row] = (int) subSecNanos;
+                }
+                else {
+                    tcv.set(row, recordColumn.asTimestamp());
+                }
+            }
             case STRING, VARCHAR, CHAR -> setStringValue(col, row, recordColumn);
             case BINARY -> {
-                byte[] content = (byte[]) recordColumn.getRawData();
+                byte[] content = recordColumn.asBytes();
                 ((BytesColumnVector) col).setRef(row, content, 0, content.length);
             }
             default -> throw AddaxException.asAddaxException(
@@ -205,23 +224,34 @@ public class OrcWriter
      */
     private void appendArrayValue(int row, Column recordColumn, ListColumnVector col, ColumnPlan plan)
     {
-        // "['value1','value2'] ,convert the string to a list of V
+        // "['value1','value2']" -> convert the JSON string to a list of V
         String arrayString = recordColumn.asString();
         JSONArray jsonArray = JSONArray.parseArray(arrayString);
+        if (jsonArray == null) {
+            col.isNull[row] = true;
+            col.noNulls = false;
+            return;
+        }
+
+        int size = jsonArray.size();
         col.offsets[row] = col.childCount;
-        col.lengths[row] = jsonArray.size();
+        col.lengths[row] = size;
 
-        for (Object o : jsonArray) {
-            if (o == null) {
-                col.child.isNull[col.childCount] = true;
-                col.child.noNulls = false;
+        if (size > 0) {
+            // Child vector starts with batchSize capacity and does not auto-grow
+            col.child.ensureSize(col.childCount + size, true);
+            for (Object o : jsonArray) {
+                if (o == null) {
+                    col.child.isNull[col.childCount] = true;
+                    col.child.noNulls = false;
+                }
+                else {
+                    col.child.isNull[col.childCount] = false;
+                    appendPrimitiveColumn(col.childCount, plan.type(), plan.scale(), plan.name(), col.child,
+                            new StringColumn(o.toString()));
+                }
                 col.childCount++;
-                continue;
             }
-            appendPrimitiveColumn(col.childCount, plan.type(), plan.scale(), plan.name(), col.child,
-                    new StringColumn(o.toString()));
-
-            col.childCount++;
         }
     }
 
@@ -239,29 +269,43 @@ public class OrcWriter
         // {key1:value1,key2:value2}
         String mapString = recordColumn.asString();
         JSONObject jsonObject = JSONObject.parseObject(mapString);
-        // convert the string to a map of V
+        if (jsonObject == null) {
+            col.isNull[row] = true;
+            col.noNulls = false;
+            return;
+        }
+
+        int size = jsonObject.size();
         col.offsets[row] = col.childCount;
-        col.lengths[row] = jsonObject.size();
-        // buildOrcSchema rejects every other key type, so this cast cannot fail here
-        BytesColumnVector mapKeyVector = (BytesColumnVector) col.keys;
-        ColumnVector mapValueVector = col.values;
-        for (Map.Entry<String, Object> entry : jsonObject.entrySet()) {
-            byte[] keyBytes = entry.getKey().getBytes(StandardCharsets.UTF_8);
+        col.lengths[row] = size;
 
-            mapKeyVector.setRef(col.childCount, keyBytes, 0, keyBytes.length);
+        if (size > 0) {
+            // Key/value child vectors start with batchSize capacity and do not auto-grow
+            int needed = col.childCount + size;
+            col.keys.ensureSize(needed, true);
+            col.values.ensureSize(needed, true);
 
-            Object value = entry.getValue();
+            // buildOrcSchema rejects every other key type, so this cast cannot fail here
+            BytesColumnVector mapKeyVector = (BytesColumnVector) col.keys;
+            ColumnVector mapValueVector = col.values;
+            for (Map.Entry<String, Object> entry : jsonObject.entrySet()) {
+                byte[] keyBytes = entry.getKey().getBytes(StandardCharsets.UTF_8);
 
-            if (value == null) {
-                mapValueVector.isNull[col.childCount] = true;
-                mapValueVector.noNulls = false;
+                mapKeyVector.setRef(col.childCount, keyBytes, 0, keyBytes.length);
+
+                Object value = entry.getValue();
+
+                if (value == null) {
+                    mapValueVector.isNull[col.childCount] = true;
+                    mapValueVector.noNulls = false;
+                }
+                else {
+                    mapValueVector.isNull[col.childCount] = false;
+                    appendPrimitiveColumn(col.childCount, plan.type(), plan.scale(), plan.name(), mapValueVector,
+                            new StringColumn(value.toString()));
+                }
+                col.childCount++;
             }
-            else {
-                col.values.isNull[col.childCount] = false;
-                appendPrimitiveColumn(col.childCount, plan.type(), plan.scale(), plan.name(), mapValueVector,
-                        new StringColumn(value.toString()));
-            }
-            col.childCount++;
         }
     }
 
@@ -277,7 +321,10 @@ public class OrcWriter
         byte[] buffer;
         Column.Type colType = column.getType();
 
-        if (colType == Column.Type.BYTES) {
+        if (colType == Column.Type.STRING) {
+            buffer = ((String) column.getRawData()).getBytes(StandardCharsets.UTF_8);
+        }
+        else if (colType == Column.Type.BYTES) {
             buffer = Base64.getEncoder().encode((byte[]) column.getRawData());
         }
         else if (colType == Column.Type.DATE) {
@@ -306,6 +353,7 @@ public class OrcWriter
 
         OrcLayout layout = buildOrcSchema(columns);
         TypeDescription schema = layout.schema();
+        ColumnPlan[] plans = layout.columns();
         Path filePath = new Path(fileName);
         org.apache.orc.OrcFile.WriterOptions writerOptions =
                 buildWriterOptions(conf, config, schema, columns, compress);
@@ -317,7 +365,7 @@ public class OrcWriter
 
             while ((record = lineReceiver.getFromReader()) != null) {
                 int row = batch.size++;
-                setRow(batch, row, record, columns, taskPluginCollector, layout);
+                setRow(batch, row, record, taskPluginCollector, plans);
 
                 if (batch.size == batch.getMaxSize()) {
                     writer.addRowBatch(batch);
@@ -358,6 +406,26 @@ public class OrcWriter
     }
 
     /**
+     * Extract decimal scale from a parameterised type such as {@code decimal(10,2)}.
+     */
+    private static int extractDecimalScale(String typeSpec, int defaultScale)
+    {
+        int open = typeSpec.indexOf('(');
+        int close = typeSpec.lastIndexOf(')');
+        if (open < 0 || close <= open) {
+            return defaultScale;
+        }
+        String[] parts = typeSpec.substring(open + 1, close).split(",");
+        if (parts.length == 2) {
+            return Integer.parseInt(parts[1].trim());
+        }
+        if (parts.length == 1) {
+            return 0;
+        }
+        return defaultScale;
+    }
+
+    /**
      * Reject a map key type the writer cannot produce.
      * <p>
      * The key is always read out of a JSON object, so it is a string, and {@code appendMapValue}
@@ -387,9 +455,10 @@ public class OrcWriter
     private OrcLayout buildOrcSchema(List<Configuration> columns)
     {
         TypeDescription schema = TypeDescription.createStruct().setAttribute("creator", "addax");
-        List<ColumnPlan> plans = new ArrayList<>(columns.size());
+        ColumnPlan[] plans = new ColumnPlan[columns.size()];
 
-        for (Configuration column : columns) {
+        for (int i = 0; i < columns.size(); i++) {
+            Configuration column = columns.get(i);
             String typeName = column.getString(Key.TYPE).toLowerCase(Locale.ROOT);
             String fieldName = column.getString(Key.NAME);
             int scale = column.getInt(Key.SCALE, Constant.DEFAULT_DECIMAL_MAX_SCALE);
@@ -402,29 +471,37 @@ public class OrcWriter
                 schema.addField(fieldName, TypeDescription.createDecimal().withScale(scale).withPrecision(precision));
             }
             else if (typeName.startsWith("array")) {
-                String elementTypeName = typeName.substring(typeName.indexOf("<") + 1, typeName.lastIndexOf(">"));
+                String elementTypeName = typeName.substring(typeName.indexOf("<") + 1, typeName.lastIndexOf(">")).trim();
                 kind = ColumnKind.ARRAY;
                 type = resolveFieldType(fieldName, elementTypeName);
+                if (type == SupportHiveDataType.DECIMAL) {
+                    scale = extractDecimalScale(elementTypeName, scale);
+                }
                 schema.addField(fieldName, TypeDescription.createList(
-                        TypeDescription.fromString(toOrcTypeName(elementTypeName.trim()))));
+                        TypeDescription.fromString(toOrcTypeName(elementTypeName))));
             }
             else if (typeName.startsWith("map")) {
                 String keyValueType = typeName.substring(typeName.indexOf("<") + 1, typeName.lastIndexOf(">"));
                 // limit 2: a parameterised value type carries its own comma, e.g. map<string,decimal(10,2)>
                 String[] keyValueTypes = keyValueType.split(",", 2);
-                validateMapKeyType(fieldName, keyValueTypes[0]);
+                String keyTypeName = keyValueTypes[0].trim();
+                String valTypeName = keyValueTypes[1].trim();
+                validateMapKeyType(fieldName, keyTypeName);
                 kind = ColumnKind.MAP;
-                type = resolveFieldType(fieldName, keyValueTypes[1]);
+                type = resolveFieldType(fieldName, valTypeName);
+                if (type == SupportHiveDataType.DECIMAL) {
+                    scale = extractDecimalScale(valTypeName, scale);
+                }
                 schema.addField(fieldName, TypeDescription.createMap(
-                        TypeDescription.fromString(toOrcTypeName(keyValueTypes[0].trim())),
-                        TypeDescription.fromString(toOrcTypeName(keyValueTypes[1].trim()))));
+                        TypeDescription.fromString(toOrcTypeName(keyTypeName)),
+                        TypeDescription.fromString(toOrcTypeName(valTypeName))));
             }
             else {
                 type = resolveFieldType(fieldName, typeName);
                 schema.addField(fieldName, TypeDescription.fromString(toOrcTypeName(typeName.trim())));
             }
 
-            plans.add(new ColumnPlan(kind, fieldName, type, scale));
+            plans[i] = new ColumnPlan(kind, fieldName, type, scale);
         }
         return new OrcLayout(schema, plans);
     }
