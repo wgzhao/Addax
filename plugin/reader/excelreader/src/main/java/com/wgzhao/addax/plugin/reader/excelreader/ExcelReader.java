@@ -22,7 +22,6 @@
 package com.wgzhao.addax.plugin.reader.excelreader;
 
 import com.wgzhao.addax.core.base.Key;
-import com.wgzhao.addax.core.element.Record;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordSender;
 import com.wgzhao.addax.core.spi.Reader;
@@ -87,7 +86,7 @@ public class ExcelReader
             LOG.debug("Begin to split...");
             List<Configuration> readerSplitConfigs = new ArrayList<>();
 
-            int splitNumber = Math.min(this.sourceFiles.size(), adviceNumber);
+            int splitNumber = Math.min(this.sourceFiles.size(), Math.max(adviceNumber, 1));
 
             List<List<String>> splitSourceFiles = FileHelper.splitSourceFiles(this.sourceFiles, splitNumber);
             for (List<String> files : splitSourceFiles) {
@@ -148,12 +147,17 @@ public class ExcelReader
                 try {
                     // a directory beside the workbooks may hold anything, only a file that starts
                     // with a workbook magic is worth opening
-                    if (!Files.isRegularFile(path) || !ExcelHelper.isExcel(path)) {
+                    if (!Files.isRegularFile(path)) {
+                        LOG.warn("Skip {}, it is not an Excel file", file);
+                        continue;
+                    }
+                    var maybeHelper = ExcelHelper.openIfExcel(path, options);
+                    if (maybeHelper.isEmpty()) {
                         LOG.warn("Skip {}, it is not an Excel file", file);
                         continue;
                     }
                     LOG.info("Begin to read file {}", file);
-                    try (ExcelHelper helper = ExcelHelper.open(path, options)) {
+                    try (ExcelHelper helper = maybeHelper.get()) {
                         helper.read(recordSender::createRecord, recordSender::sendToWriter);
                     }
                 }

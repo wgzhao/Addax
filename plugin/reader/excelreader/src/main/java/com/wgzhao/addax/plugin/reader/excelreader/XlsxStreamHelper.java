@@ -48,9 +48,11 @@ import javax.xml.parsers.SAXParserFactory;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
+import java.time.ZoneId;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Date;
@@ -103,7 +105,10 @@ final class XlsxStreamHelper
             reader.setUseReadOnlySharedStringsTable(true);
             SharedStrings strings = reader.getSharedStringsTable();
             StylesTable styles = reader.getStylesTable();
-            WorkbookMeta meta = readWorkbookMeta(reader.getWorkbookData());
+            WorkbookMeta meta;
+            try (InputStream workbookData = reader.getWorkbookData()) {
+                meta = readWorkbookMeta(workbookData);
+            }
             try (InputStream sheet = openSheet(reader, meta)) {
                 SAXParser parser = newParserFactory().newSAXParser();
                 parser.parse(new InputSource(sheet), new SheetHandler(strings, styles, meta.date1904()));
@@ -235,7 +240,7 @@ final class XlsxStreamHelper
             extends DefaultHandler
     {
         private final SharedStrings strings;
-        private final StylesTable styles;
+        private final boolean[] dateStyles;
         private final boolean date1904;
 
         /** Column formats set by a {@code col} element, they apply to cells without a style of
@@ -256,15 +261,34 @@ final class XlsxStreamHelper
         SheetHandler(SharedStrings strings, StylesTable styles, boolean date1904)
         {
             this.strings = strings;
-            this.styles = styles;
+            this.dateStyles = buildDateStyleFlags(styles);
             this.date1904 = date1904;
+        }
+
+        private static boolean[] buildDateStyleFlags(StylesTable styles)
+        {
+            if (styles == null) {
+                return new boolean[0];
+            }
+            // Precompute once per sheet to avoid per-cell XSSFCellStyle allocation and format regexes
+            int count = styles.getNumCellStyles();
+            boolean[] flags = new boolean[count];
+            for (int i = 0; i < count; i++) {
+                XSSFCellStyle cellStyle = styles.getStyleAt(i);
+                flags[i] = cellStyle != null
+                        && DateUtil.isADateFormat(cellStyle.getDataFormat(), cellStyle.getDataFormatString());
+            }
+            return flags;
         }
 
         @Override
         public void startElement(String uri, String localName, String qName, Attributes attributes)
         {
             switch (localName) {
-                case "row" -> beginRow();
+                case "row" -> {
+                    nextColumn = 0;
+                    beginRow();
+                }
                 case "c" -> {
                     reference = attributes.getValue("r");
                     type = attributes.getValue("t");
@@ -353,7 +377,7 @@ final class XlsxStreamHelper
             return switch (type) {
                 case "s" -> sharedString(value);
                 case "inlineStr", "str" -> stringColumn(value, options.trim());
-                case "b" -> new BoolColumn("1".equals(value) || "true".equalsIgnoreCase(value));
+                case "b" -> value.isEmpty() ? NULL : new BoolColumn("1".equals(value) || "true".equalsIgnoreCase(value));
                 // a cell that failed to compute holds no data, the same as an empty one
                 case "e" -> NULL;
                 case "d" -> date(value);
@@ -385,51 +409,51 @@ final class XlsxStreamHelper
         private Column sharedString(String index)
         {
             int idx = intValue(index, -1);
-            if (idx < 0 || idx >= strings.getCount()) {
+            if (strings == null || idx < 0) {
                 return NULL;
             }
-            return stringColumn(strings.getItemAt(idx).getString(), options.trim());
+            // Do not gate on strings.getCount(): ReadOnlySharedStringsTable returns 0 when <sst> omits count
+            try {
+                return stringColumn(strings.getItemAt(idx).getString(), options.trim());
+            }
+            catch (IllegalStateException | IndexOutOfBoundsException e) {
+                return NULL;
+            }
         }
 
         /** xlsx allows an ISO 8601 string in a cell instead of the day count Excel writes. */
         private Column date(String value)
         {
-            LocalDateTime dateTime = parseDateTime(value);
-            if (dateTime == null) {
+            Instant instant = parseDateTime(value, LocaleUtil.getUserTimeZone().toZoneId());
+            if (instant == null) {
                 return stringColumn(value, options.trim());
             }
-            // the same time zone the day counts are turned into instants with
-            return new DateColumn(Date.from(dateTime.atZone(LocaleUtil.getUserTimeZone().toZoneId()).toInstant()));
+            return new DateColumn(Date.from(instant));
         }
 
         private boolean isDateStyle(int style)
         {
-            if (style < 0 || style >= styles.getNumCellStyles()) {
-                return false;
-            }
-            XSSFCellStyle cellStyle = styles.getStyleAt(style);
-            return cellStyle != null
-                    && DateUtil.isADateFormat(cellStyle.getDataFormat(), cellStyle.getDataFormatString());
+            return style >= 0 && style < dateStyles.length && dateStyles[style];
         }
     }
 
-    /** An ISO 8601 value, which may carry an offset or no time at all. */
-    private static LocalDateTime parseDateTime(String value)
+    /** An ISO 8601 value, preserving explicit timezone offsets and applying {@code zone} otherwise. */
+    private static Instant parseDateTime(String value, ZoneId zone)
     {
         try {
-            return LocalDateTime.parse(value);
+            return OffsetDateTime.parse(value).toInstant();
         }
         catch (DateTimeParseException ignored) {
-            // fall through to the other shapes of an ISO date
+            // fall through to local date-time without an offset
         }
         try {
-            return OffsetDateTime.parse(value).toLocalDateTime();
+            return LocalDateTime.parse(value).atZone(zone).toInstant();
         }
         catch (DateTimeParseException ignored) {
             // fall through to a date without a time
         }
         try {
-            return LocalDate.parse(value).atStartOfDay();
+            return LocalDate.parse(value).atStartOfDay(zone).toInstant();
         }
         catch (DateTimeParseException ignored) {
             return null;

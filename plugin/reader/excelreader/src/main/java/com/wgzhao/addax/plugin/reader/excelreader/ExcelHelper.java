@@ -38,6 +38,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Optional;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -106,6 +107,19 @@ abstract class ExcelHelper
             return new XlsDomHelper(file, options);
         }
         throw AddaxException.asAddaxException(CONFIG_ERROR, file + " is neither an xls nor an xlsx file");
+    }
+
+    static Optional<ExcelHelper> openIfExcel(Path file, Options options)
+            throws IOException
+    {
+        byte[] magic = magic(file);
+        if (isZip(magic)) {
+            return Optional.of(new XlsxStreamHelper(file, options));
+        }
+        if (isOle2(magic)) {
+            return Optional.of(new XlsDomHelper(file, options));
+        }
+        return Optional.empty();
     }
 
     /**
@@ -179,7 +193,7 @@ abstract class ExcelHelper
     void endRow()
     {
         int parsed = rowsParsed++;
-        boolean isHeaderRow = parsed < (options.header() ? 1 : 0);
+        boolean isHeaderRow = options.header() && parsed == droppedRows - 1;
         boolean dropped = parsed < droppedRows;
         // the header row says how many columns the sheet has, the rows dropped by skipRows are
         // usually titles and would only seed a width the data rows do not share
