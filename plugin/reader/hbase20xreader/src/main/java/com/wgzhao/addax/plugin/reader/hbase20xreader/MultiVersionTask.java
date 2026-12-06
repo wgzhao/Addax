@@ -22,29 +22,34 @@ package com.wgzhao.addax.plugin.reader.hbase20xreader;
 import com.wgzhao.addax.core.base.HBaseConstant;
 import com.wgzhao.addax.core.base.HBaseKey;
 import com.wgzhao.addax.core.element.LongColumn;
-import com.wgzhao.addax.core.util.Configuration;
 import com.wgzhao.addax.core.element.Record;
+import com.wgzhao.addax.core.element.StringColumn;
+import com.wgzhao.addax.core.exception.AddaxException;
+import com.wgzhao.addax.core.util.Configuration;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.CellUtil;
 import org.apache.hadoop.hbase.client.Result;
 import org.apache.hadoop.hbase.client.Scan;
-import org.apache.hadoop.hbase.util.Bytes;
 
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import static com.wgzhao.addax.core.spi.ErrorCode.ILLEGAL_VALUE;
+
 /** Multi Version Task. */
 public abstract class MultiVersionTask
         extends HbaseAbstractTask
 {
-    private static final byte[] colonByte = ":".getBytes(StandardCharsets.UTF_8);
-    /** The List. */
-    public static List<Map> column;
+    private record ColumnMeta(ColumnType type, String dateFormat) {}
+
+    /** Configured columns for this task instance. */
+    protected final List<Map> column;
     private final int maxVersion;
-    private final HashMap<String, HashMap<String, String>> familyQualifierMap;
+    private final ColumnMeta rowkeyMeta;
+    private final Map<String, ColumnMeta> columnMetaMap;
     private Cell[] cellArr = null;
     private int currentReadPosition = 0;
 
@@ -53,31 +58,39 @@ public abstract class MultiVersionTask
         super(configuration);
 
         this.maxVersion = configuration.getInt(HBaseKey.MAX_VERSION);
-        column = configuration.getList(HBaseKey.COLUMN, Map.class);
-        this.familyQualifierMap = Hbase20xHelper.parseColumnOfMultiversionMode(column);
+        this.column = configuration.getList(HBaseKey.COLUMN, Map.class);
+        Map<String, HashMap<String, String>> rawMap = Hbase20xHelper.parseColumnOfMultiversionMode(this.column);
+        this.columnMetaMap = new HashMap<>(rawMap.size());
+        for (Map.Entry<String, HashMap<String, String>> entry : rawMap.entrySet()) {
+            ColumnType colType = ColumnType.getByTypeName(entry.getValue().get(HBaseKey.TYPE));
+            String fmt = entry.getValue().get(HBaseKey.FORMAT);
+            if (StringUtils.isBlank(fmt)) {
+                fmt = HBaseConstant.DEFAULT_DATE_FORMAT;
+            }
+            this.columnMetaMap.put(entry.getKey(), new ColumnMeta(colType, fmt));
+        }
+        this.rowkeyMeta = this.columnMetaMap.get(HBaseConstant.ROWKEY_FLAG);
+        if (this.rowkeyMeta == null) {
+            throw AddaxException.asAddaxException(ILLEGAL_VALUE,
+                    "Missing '" + HBaseConstant.ROWKEY_FLAG + "' column definition in multi-version mode");
+        }
     }
 
     @Override
     public boolean fetchLine(Record record)
             throws Exception
     {
-        Result result;
-        if (this.cellArr == null || this.cellArr.length == this.currentReadPosition) {
-            result = super.getNextHbaseRow();
+        while (this.cellArr == null || this.currentReadPosition >= this.cellArr.length) {
+            Result result = super.getNextHbaseRow();
             if (result == null) {
                 return false;
             }
             super.lastResult = result;
-
             this.cellArr = result.rawCells();
-            if (this.cellArr == null || this.cellArr.length == 0) {
-                return false;
-            }
             this.currentReadPosition = 0;
         }
         try {
             Cell cell = this.cellArr[this.currentReadPosition];
-
             convertCellToLine(cell, record);
         }
         finally {
@@ -91,22 +104,20 @@ public abstract class MultiVersionTask
     {
         byte[] rawRowkey = CellUtil.cloneRow(cell);
         long timestamp = cell.getTimestamp();
-        byte[] cfAndQualifierName = Bytes.add(CellUtil.cloneFamily(cell), MultiVersionTask.colonByte, CellUtil.cloneQualifier(cell));
+        String family = new String(cell.getFamilyArray(), cell.getFamilyOffset(), cell.getFamilyLength(), StandardCharsets.UTF_8);
+        String qualifier = new String(cell.getQualifierArray(), cell.getQualifierOffset(), cell.getQualifierLength(), StandardCharsets.UTF_8);
+        String familyQualifier = family + ":" + qualifier;
+        ColumnMeta valueMeta = columnMetaMap.get(familyQualifier);
+        if (valueMeta == null) {
+            throw AddaxException.asAddaxException(ILLEGAL_VALUE,
+                    "Unconfigured column [" + familyQualifier + "] returned by HBase scan");
+        }
         byte[] columnValue = CellUtil.cloneValue(cell);
 
-        ColumnType rawRowkeyType = ColumnType.getByTypeName(familyQualifierMap.get(HBaseConstant.ROWKEY_FLAG).get(HBaseKey.TYPE));
-        String familyQualifier = new String(cfAndQualifierName, StandardCharsets.UTF_8);
-        ColumnType columnValueType = ColumnType.getByTypeName(familyQualifierMap.get(familyQualifier).get(HBaseKey.TYPE));
-        String columnValueFormat = familyQualifierMap.get(familyQualifier).get(HBaseKey.FORMAT);
-        if (StringUtils.isBlank(columnValueFormat)) {
-            columnValueFormat = HBaseConstant.DEFAULT_DATE_FORMAT;
-        }
-
-        record.addColumn(convertBytesToAssignType(rawRowkeyType, rawRowkey, columnValueFormat));
-        record.addColumn(convertBytesToAssignType(ColumnType.STRING, cfAndQualifierName, columnValueFormat));
-        // 直接忽略了用户配置的 timestamp 的类型
+        record.addColumn(convertBytesToAssignType(rowkeyMeta.type(), rawRowkey, rowkeyMeta.dateFormat()));
+        record.addColumn(new StringColumn(familyQualifier));
         record.addColumn(new LongColumn(timestamp));
-        record.addColumn(convertBytesToAssignType(columnValueType, columnValue, columnValueFormat));
+        record.addColumn(convertBytesToAssignType(valueMeta.type(), columnValue, valueMeta.dateFormat()));
     }
 
     /** Sets the maxversions. */
