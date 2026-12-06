@@ -25,6 +25,10 @@ import com.wgzhao.addax.core.base.Key;
 public class KafkaKey
         extends Key
 {
+    private KafkaKey()
+    {
+    }
+
     /** The Static. */
     public final static String BROKER_LIST = "brokerList";
     /** The Static. */

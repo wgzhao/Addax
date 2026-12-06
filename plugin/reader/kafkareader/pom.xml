@@ -39,11 +39,6 @@
             <artifactId>addax-core</artifactId>
         </dependency>
 
-        <dependency>
-            <groupId>com.wgzhao.addax</groupId>
-            <artifactId>addax-rdbms</artifactId>
-        </dependency>
-
         <!-- LZ4 codec for LZ4-compressed topics; kafka-clients only declares it at
              runtime scope, so pin the maintained fork explicitly -->
         <dependency>
@@ -52,18 +47,13 @@
         </dependency>
 
         <dependency>
-            <groupId>com.esotericsoftware</groupId>
-            <artifactId>kryo</artifactId>
-        </dependency>
-
-        <dependency>
-            <groupId>org.apache.hadoop</groupId>
-            <artifactId>hadoop-common</artifactId>
-        </dependency>
-
-        <dependency>
             <groupId>org.apache.kafka</groupId>
             <artifactId>kafka-clients</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-api</artifactId>
         </dependency>
 
         <dependency>
