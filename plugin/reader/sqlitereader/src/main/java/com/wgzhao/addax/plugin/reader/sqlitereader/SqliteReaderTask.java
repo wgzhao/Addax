@@ -49,7 +49,7 @@ class SqliteReaderTask
 
     // the shared reader keeps its own metadata cache private, so this task needs its own
     private ResultSetMetaData cachedMetaData;
-    private String[] cachedTypeNames;
+    private boolean[] cachedIsDecimal;
 
     @Override
     protected Column createColumn(ResultSet rs, ResultSetMetaData metaData, int i)
@@ -57,16 +57,16 @@ class SqliteReaderTask
     {
         if (cachedMetaData != metaData) {
             int columnCount = metaData.getColumnCount();
-            String[] typeNames = new String[columnCount + 1];
+            boolean[] isDecimal = new boolean[columnCount + 1];
             for (int k = 1; k <= columnCount; k++) {
-                typeNames[k] = metaData.getColumnTypeName(k);
+                String typeName = baseTypeName(metaData.getColumnTypeName(k));
+                isDecimal[k] = "DECIMAL".equals(typeName) || "NUMERIC".equals(typeName);
             }
-            cachedTypeNames = typeNames;
+            cachedIsDecimal = isDecimal;
             cachedMetaData = metaData;
         }
 
-        String typeName = baseTypeName(cachedTypeNames[i]);
-        if ("DECIMAL".equals(typeName) || "NUMERIC".equals(typeName)) {
+        if (cachedIsDecimal[i]) {
             // the declared type is authoritative; the driver's JDBC type follows the
             // first row's storage class and cannot be trusted for this column
             return new DoubleColumn(rs.getString(i));
