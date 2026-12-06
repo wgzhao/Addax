@@ -337,10 +337,8 @@ public final class WriterUtil
      */
     public static String[] getStrings(String merge)
     {
-        merge = merge.replace("update", "");
-        merge = merge.replace("(", "");
-        merge = merge.replace(")", "");
-        merge = merge.replace(" ", "");
+        merge = merge.trim().replaceFirst("(?i)^update", "");
+        merge = merge.replace("(", "").replace(")", "").replace(" ", "");
         return merge.split(",");
     }
 

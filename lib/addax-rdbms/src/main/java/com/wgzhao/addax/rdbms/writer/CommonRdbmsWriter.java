@@ -472,29 +472,26 @@ public class CommonRdbmsWriter
                                 "None of the configured columns matches the update key columns declared in writeMode ["
                                         + this.writeMode + "], configured columns: " + StringUtils.join(this.columns, ","));
                     }
-                    int i = 0;
-                    for (String column : columnsOne) {
-                        mergeColumns.add(i++, column);
-                    }
-                    for (String column : columnsTwo) {
-                        mergeColumns.add(i++, column);
-                    }
+                    mergeColumns.addAll(columnsOne);
+                    mergeColumns.addAll(columnsTwo);
                     // the merge template binds key columns, then non-key columns, then all columns again
-                    List<Integer> order = new ArrayList<>(this.columns.size() * 2);
-                    for (int k = 0; k < this.columns.size(); k++) {
+                    int colCount = this.columns.size();
+                    int[] order = new int[colCount * 2];
+                    int pos = 0;
+                    for (int k = 0; k < colCount; k++) {
                         if (this.mergeKeyPositions[k]) {
-                            order.add(k);
+                            order[pos++] = k;
                         }
                     }
-                    for (int k = 0; k < this.columns.size(); k++) {
+                    for (int k = 0; k < colCount; k++) {
                         if (!this.mergeKeyPositions[k]) {
-                            order.add(k);
+                            order[pos++] = k;
                         }
                     }
-                    for (int k = 0; k < this.columns.size(); k++) {
-                        order.add(k);
+                    for (int k = 0; k < colCount; k++) {
+                        order[pos++] = k;
                     }
-                    this.mergeRecordOrder = order.stream().mapToInt(Integer::intValue).toArray();
+                    this.mergeRecordOrder = order;
                 }
                 mergeColumns.addAll(this.columns);
 
@@ -632,21 +629,9 @@ public class CommonRdbmsWriter
                     batchStatement = connection.prepareStatement(writeRecordSql);
                 }
                 preparedStatement = batchStatement;
-                if (mergeRecordOrder != null) {
-                    // Oracle/SQLServer update: reorder each record to the merge parameter order
-                    // computed once in startWriteWithConnection
-
-                    for (Record record : buffer) {
-                        reorderRecord(record, mergeRecordOrder);
-                        preparedStatement = fillPreparedStatement(preparedStatement, record);
-                        preparedStatement.addBatch();
-                    }
-                }
-                else {
-                    for (Record record : buffer) {
-                        preparedStatement = fillPreparedStatement(preparedStatement, record);
-                        preparedStatement.addBatch();
-                    }
+                for (Record record : buffer) {
+                    preparedStatement = fillPreparedStatement(preparedStatement, record);
+                    preparedStatement.addBatch();
                 }
                 preparedStatement.executeBatch();
                 // free the batch buffer so the same statement serves the next batch
@@ -668,22 +653,6 @@ public class CommonRdbmsWriter
             catch (Exception e) {
                 throw AddaxException.asAddaxException(
                         EXECUTE_FAIL, e);
-            }
-        }
-
-        /**
-         * Reorders the columns of a record in place according to the given index order.
-         * The original columns are read into a temporary list first, because setColumn
-         * overwrites positions that later indexes may still reference.
-         */
-        private static void reorderRecord(Record record, int[] order)
-        {
-            List<Column> reordered = new ArrayList<>(order.length);
-            for (int pos : order) {
-                reordered.add(record.getColumn(pos));
-            }
-            for (int j = 0; j < reordered.size(); j++) {
-                record.setColumn(j, reordered.get(j));
             }
         }
 
@@ -741,8 +710,19 @@ public class CommonRdbmsWriter
         {
             LOG.debug("Record info: {}", record);
             ensureBindingArrays();
-            for (int i = 1, len = record.getColumnNumber(); i <= len; i++) {
-                preparedStatement = fillPreparedStatementColumnType(preparedStatement, i, bindingSqlTypes[i], record.getColumn(i - 1));
+            if (mergeRecordOrder != null) {
+                // Oracle/SQLServer merge binds parameters in key, non-key, all-columns order
+                // without mutating the record in place (keeps fallback doOneInsert and dirty records intact)
+                for (int i = 0; i < mergeRecordOrder.length; i++) {
+                    preparedStatement = fillPreparedStatementColumnType(
+                            preparedStatement, i + 1, bindingSqlTypes[i + 1], record.getColumn(mergeRecordOrder[i]));
+                }
+            }
+            else {
+                for (int i = 1, len = record.getColumnNumber(); i <= len; i++) {
+                    preparedStatement = fillPreparedStatementColumnType(
+                            preparedStatement, i, bindingSqlTypes[i], record.getColumn(i - 1));
+                }
             }
             return preparedStatement;
         }
