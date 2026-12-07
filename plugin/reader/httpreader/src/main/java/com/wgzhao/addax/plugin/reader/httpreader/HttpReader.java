@@ -30,7 +30,6 @@ import com.wgzhao.addax.core.plugin.RecordSender;
 import com.wgzhao.addax.core.spi.Reader;
 import com.wgzhao.addax.core.util.Configuration;
 
-import java.io.IOException;
 import java.net.Authenticator;
 import java.net.InetSocketAddress;
 import java.net.PasswordAuthentication;
@@ -171,6 +170,7 @@ public class HttpReader
         private URI baseUri;
         private String method;
         private String resultKey;
+        private JSONPath resultKeyPath;
         private Map<String, Object> requestParams;
         private Map<String, String> headers;
         private Charset charset;
@@ -189,6 +189,8 @@ public class HttpReader
         private PageConfig pageConfig;
         private boolean wildcard;
         private List<Column> columns;
+        private List<Column> resolvedWildcardColumns;
+        private Set<String> resolvedWildcardKeys;
         private AuthConfig authConfig;
         private HttpClient httpClient;
 
@@ -202,8 +204,15 @@ public class HttpReader
                         "The parameter [%s] only supports GET and POST, but got [%s]".formatted(HttpKey.METHOD, method));
             }
             this.timeoutSec = conf.getInt(HttpKey.TIMEOUT_SEC, DEFAULT_TIMEOUT_SEC);
+            if (timeoutSec <= 0) {
+                throw AddaxException.asAddaxException(ILLEGAL_VALUE,
+                        "The parameter [%s] must be greater than 0".formatted(HttpKey.TIMEOUT_SEC));
+            }
             this.charset = resolveCharset(conf);
             this.resultKey = conf.getString(HttpKey.RESULT_KEY, "");
+            if (!this.resultKey.isEmpty()) {
+                this.resultKeyPath = compilePath(this.resultKey, HttpKey.RESULT_KEY);
+            }
             this.baseUri = resolveUri(conf.getNecessaryValue(HttpKey.CONNECTION + "." + HttpKey.URL, REQUIRED_VALUE), HttpKey.URL);
             this.requestParams = new LinkedHashMap<>(conf.getMap(HttpKey.REQUEST_PARAMETERS, new LinkedHashMap<>()));
             this.headers = toStringMap(conf.getMap(HttpKey.HEADERS, new LinkedHashMap<>()));
@@ -333,13 +342,24 @@ public class HttpReader
             Map<String, String> authHeaders = toStringMap(authConf.getMap(HttpKey.HEADERS, new LinkedHashMap<>()));
             validateHeaders(authHeaders);
 
+            String configuredTokenHeader = authConf.getString(HttpKey.TOKEN_HEADER, DEFAULT_TOKEN_HEADER);
+            if (configuredTokenHeader == null || configuredTokenHeader.isBlank()) {
+                throw AddaxException.asAddaxException(ILLEGAL_VALUE,
+                        "The parameter [authConfig.%s] must not be blank".formatted(HttpKey.TOKEN_HEADER));
+            }
+            if (RESTRICTED_HEADERS.contains(configuredTokenHeader.toLowerCase(Locale.ROOT))) {
+                throw AddaxException.asAddaxException(ILLEGAL_VALUE,
+                        "The header [%s] cannot be set by the http client, change [authConfig.%s]"
+                                .formatted(configuredTokenHeader, HttpKey.TOKEN_HEADER));
+            }
+
             this.authConfig = new AuthConfig(
                     resolveUri(authUrl, "authConfig." + HttpKey.URL),
                     authMethod,
                     new LinkedHashMap<>(authConf.getMap(HttpKey.REQUEST_PARAMETERS, new LinkedHashMap<>())),
                     authHeaders,
                     authConf.getString(HttpKey.RESULT_KEY, "token"),
-                    authConf.getString(HttpKey.TOKEN_HEADER, DEFAULT_TOKEN_HEADER),
+                    configuredTokenHeader,
                     authConf.getString(HttpKey.TOKEN_PREFIX, DEFAULT_TOKEN_PREFIX));
             this.tokenHeader = authConfig.tokenHeader();
             this.tokenPrefix = authConfig.tokenPrefix() == null ? "" : authConfig.tokenPrefix();
@@ -552,7 +572,7 @@ public class HttpReader
             int pageSize = pageConfig.initialSize();
             PagePipeline pipeline = new PagePipeline(pageConfig.initialIndex());
             int pages = 0;
-            int records = 0;
+            long records = 0;
             String previousBody = null;
             int previousCount = -1;
 
@@ -683,7 +703,7 @@ public class HttpReader
                 return 0;
             }
 
-            List<Column> pageColumns = wildcard ? wildcardColumns(jsonArray) : columns;
+            List<Column> pageColumns = wildcard ? resolveWildcardColumns(jsonArray) : columns;
             for (int i = 0; i < jsonArray.size(); i++) {
                 Object element = jsonArray.get(i);
                 if (!(element instanceof JSONObject row)) {
@@ -708,7 +728,7 @@ public class HttpReader
                 throw AddaxException.asAddaxException(RUNTIME_ERROR, "The response body is empty, no record can be extracted");
             }
 
-            Object jsonData = resultKey.isEmpty() ? parsed : extractByPath(parsed, resultKey);
+            Object jsonData = resultKeyPath == null ? parsed : resultKeyPath.eval(parsed);
             if (jsonData instanceof JSONArray array) {
                 return array;
             }
@@ -723,6 +743,54 @@ public class HttpReader
             }
             throw AddaxException.asAddaxException(RUNTIME_ERROR,
                     "The result key [%s] points to [%s], but a JSON object or array is required".formatted(resultKey, describe(jsonData)));
+        }
+
+        /**
+         * Keep a single stable column layout across pages when wildcard mode is active. Rebuilding the
+         * column list per page would shift or widen columns mid-stream if later pages emit keys in a
+         * different order or include extra keys.
+         */
+        private List<Column> resolveWildcardColumns(JSONArray jsonArray)
+        {
+            if (resolvedWildcardColumns == null) {
+                resolvedWildcardColumns = wildcardColumns(jsonArray);
+                Set<String> keySet = new LinkedHashSet<>(resolvedWildcardColumns.size());
+                for (Column col : resolvedWildcardColumns) {
+                    keySet.add(col.name());
+                }
+                resolvedWildcardKeys = keySet;
+                return resolvedWildcardColumns;
+            }
+            Set<String> unseenKeys = null;
+            for (int i = 0; i < jsonArray.size(); i++) {
+                Object element = jsonArray.get(i);
+                if (element instanceof JSONObject row) {
+                    for (String key : row.keySet()) {
+                        if (!resolvedWildcardKeys.contains(key)) {
+                            if (unseenKeys == null) {
+                                unseenKeys = new LinkedHashSet<>();
+                            }
+                            unseenKeys.add(key);
+                        }
+                    }
+                }
+            }
+            if (unseenKeys != null) {
+                LOG.warn("Subsequent page contains keys not present on the first page; ignoring {} to keep column layout consistent with {}",
+                        unseenKeys, resolvedWildcardKeys);
+            }
+            return resolvedWildcardColumns;
+        }
+
+        private static JSONPath compilePath(String path, String keyName)
+        {
+            try {
+                return JSONPath.of(path.startsWith("$") ? path : "$." + path);
+            }
+            catch (RuntimeException e) {
+                throw AddaxException.asAddaxException(ILLEGAL_VALUE,
+                        "Invalid JSONPath for [%s]: %s".formatted(keyName, path));
+            }
         }
 
         /**
@@ -807,7 +875,8 @@ public class HttpReader
             }
 
             if (LOG.isInfoEnabled()) {
-                LOG.info("Requesting: {}", requestUri);
+                // Omit query string on auth requests so credentials in GET params are not logged
+                LOG.info("Requesting: {}", withAuth ? requestUri : redactQuery(requestUri));
             }
             return httpClient.sendAsync(requestBuilder.build(), HttpResponse.BodyHandlers.ofString(charset));
         }
@@ -932,6 +1001,18 @@ public class HttpReader
         {
             // URLEncoder encodes for form bodies, where a space is '+'; '%20' stays unambiguous in a query string
             return URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20");
+        }
+
+        private static String redactQuery(URI uri)
+        {
+            StringBuilder sb = new StringBuilder()
+                    .append(uri.getScheme()).append("://")
+                    .append(uri.getRawAuthority())
+                    .append(uri.getRawPath() == null ? "" : uri.getRawPath());
+            if (uri.getRawQuery() != null) {
+                sb.append("?<redacted>");
+            }
+            return sb.toString();
         }
 
         private static Object extractByPath(Object root, String path)
