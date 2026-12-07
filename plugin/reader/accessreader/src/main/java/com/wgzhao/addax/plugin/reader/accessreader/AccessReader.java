@@ -21,7 +21,9 @@ package com.wgzhao.addax.plugin.reader.accessreader;
 
 import com.wgzhao.addax.core.base.Constant;
 import com.wgzhao.addax.core.base.Key;
+import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordSender;
+import com.wgzhao.addax.core.spi.ErrorCode;
 import com.wgzhao.addax.core.spi.Reader;
 import com.wgzhao.addax.core.util.Configuration;
 import com.wgzhao.addax.rdbms.reader.CommonRdbmsReader;
@@ -43,6 +45,12 @@ public class AccessReader extends Reader {
         @Override
         public void init() {
             this.configuration = getPluginJobConf();
+            int fetchSize = this.configuration.getInt(Key.FETCH_SIZE, Constant.DEFAULT_FETCH_SIZE);
+            if (fetchSize < 1) {
+                throw AddaxException.asAddaxException(ErrorCode.ILLEGAL_VALUE,
+                        "The value of fetchSize [" + fetchSize + "] in AccessReader can not be less than 1.");
+            }
+            this.configuration.set(Key.FETCH_SIZE, fetchSize);
             this.commonRdbmsReaderJob = new CommonRdbmsReader.Job(DATABASE_TYPE);
             this.configuration = this.commonRdbmsReaderJob.init(this.configuration);
         }
@@ -50,6 +58,11 @@ public class AccessReader extends Reader {
         @Override
         public void preCheck() {
             this.commonRdbmsReaderJob.preCheck(this.configuration, DATABASE_TYPE);
+        }
+
+        @Override
+        public void post() {
+            this.commonRdbmsReaderJob.post(this.configuration);
         }
 
         @Override
@@ -71,7 +84,6 @@ public class AccessReader extends Reader {
 
         @Override
         public void startRead(RecordSender recordSender) {
-
             int fetchSize = this.configuration.getInt(Key.FETCH_SIZE, Constant.DEFAULT_FETCH_SIZE);
             this.commonRdbmsReaderTask.startRead(this.configuration, recordSender, this.getTaskPluginCollector(), fetchSize);
         }
@@ -84,10 +96,13 @@ public class AccessReader extends Reader {
         }
 
         @Override
+        public void post() {
+            this.commonRdbmsReaderTask.post(this.configuration);
+        }
+
+        @Override
         public void destroy() {
-
             this.commonRdbmsReaderTask.destroy(this.configuration);
-
         }
     }
 }
