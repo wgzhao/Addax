@@ -164,6 +164,8 @@ public class EsReader
     {
         private static final Logger log = LoggerFactory.getLogger(Task.class);
         private static final Type SOURCE_TYPE = new TypeToken<Map<String, Object>>() {}.getType();
+        // Omit null members inside nested JsonObjects and disable HTML escaping to match fastjson2's JSON.toJSONString()
+        private static final Gson JSON_SERIALIZER = new GsonBuilder().disableHtmlEscaping().create();
         private final OgnlContext ognlContext = new OgnlContext(null, null, new DefaultMemberAccess(true));
         ESClient esClient = null;
         Gson gson = null;
@@ -352,7 +354,9 @@ public class EsReader
                 if (fetcher != null) {
                     fetcher.shutdownNow();
                     try {
-                        fetcher.awaitTermination(5, TimeUnit.SECONDS);
+                        if (!fetcher.awaitTermination(5, TimeUnit.SECONDS)) {
+                            log.warn("scroll prefetch thread did not terminate within 5s before clearing scroll[{}]", scrollId);
+                        }
                     }
                     catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
@@ -513,7 +517,8 @@ public class EsReader
                 if (primitive.isNumber()) {
                     String numStr = primitive.getAsString();
                     if (numStr.indexOf('.') >= 0 || numStr.indexOf('e') >= 0 || numStr.indexOf('E') >= 0) {
-                        return new DoubleColumn(new BigDecimal(numStr));
+                        double d = Double.parseDouble(numStr);
+                        return new DoubleColumn(Double.isFinite(d) ? BigDecimal.valueOf(d) : new BigDecimal(numStr));
                     }
                     try {
                         return new LongColumn(Long.parseLong(numStr));
@@ -523,7 +528,7 @@ public class EsReader
                     }
                 }
             }
-            return new StringColumn(element.toString());
+            return new StringColumn(JSON_SERIALIZER.toJson(element));
         }
 
         /**
