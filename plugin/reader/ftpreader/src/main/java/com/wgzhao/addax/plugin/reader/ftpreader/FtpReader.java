@@ -30,6 +30,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -39,6 +40,7 @@ import java.util.Set;
 import static com.wgzhao.addax.core.base.Key.SOURCE_FILES;
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.ILLEGAL_VALUE;
+import static com.wgzhao.addax.core.spi.ErrorCode.IO_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.NOT_SUPPORT_TYPE;
 import static com.wgzhao.addax.core.spi.ErrorCode.PERMISSION_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.REQUIRED_VALUE;
@@ -88,17 +90,23 @@ public class FtpReader
             FtpProtocol protocol = FtpProtocol.of(this.originConfig.getNecessaryValue(PROTOCOL, REQUIRED_VALUE));
             this.maxTraversalLevel = originConfig.getInt(MAX_TRAVERSAL_LEVEL, DEFAULT_MAX_TRAVERSAL_LEVEL);
 
-            //path check
-            String pathInString = this.originConfig.getNecessaryValue(Key.PATH, REQUIRED_VALUE);
-            if (!pathInString.startsWith("[") && !pathInString.endsWith("]")) {
-                path = new ArrayList<>();
-                path.add(pathInString);
+            // path check
+            Object rawPath = this.originConfig.get(Key.PATH);
+            if (rawPath == null) {
+                throw AddaxException.asAddaxException(REQUIRED_VALUE, "the path is required");
             }
-            else {
+            if (rawPath instanceof List<?>) {
                 path = this.originConfig.getList(Key.PATH, String.class);
-                if (null == path || path.isEmpty()) {
+                if (path == null || path.isEmpty()) {
                     throw AddaxException.asAddaxException(REQUIRED_VALUE, "the path is required");
                 }
+            }
+            else {
+                String pathInString = this.originConfig.getString(Key.PATH);
+                if (pathInString == null || pathInString.isBlank()) {
+                    throw AddaxException.asAddaxException(REQUIRED_VALUE, "the path is required");
+                }
+                path = List.of(pathInString);
             }
 
             // A relative path is resolved against the session's working directory, which the ftp
@@ -120,8 +128,10 @@ public class FtpReader
                 this.originConfig.set(CONNECT_PATTERN, connectPattern);
             }
             else if (originConfig.getBool(USE_KEY, false)) {
-                String privateKey = originConfig.getString(KEY_PATH, DEFAULT_PRIVATE_KEY)
-                        .replaceFirst("^~", System.getProperty("user.home"));
+                String rawKeyPath = originConfig.getString(KEY_PATH, DEFAULT_PRIVATE_KEY);
+                String privateKey = rawKeyPath.startsWith("~")
+                        ? System.getProperty("user.home") + rawKeyPath.substring(1)
+                        : rawKeyPath;
                 // check privateKey does exist or not
                 File file = new File(privateKey);
                 if (!file.isFile()) {
@@ -154,6 +164,9 @@ public class FtpReader
         @Override
         public void destroy()
         {
+            if (this.ftpHelper == null) {
+                return;
+            }
             try {
                 this.ftpHelper.logoutFtpServer();
             }
@@ -169,7 +182,7 @@ public class FtpReader
             LOG.debug("split() begin...");
             List<Configuration> readerSplitConfigs = new ArrayList<>();
 
-            int splitNumber = Math.min(sourceFiles.size(), adviceNumber);
+            int splitNumber = Math.min(sourceFiles.size(), Math.max(adviceNumber, 1));
             List<List<String>> splitSourceFiles = FileHelper.splitSourceFiles(new ArrayList<>(sourceFiles), splitNumber);
             for (List<String> files : splitSourceFiles) {
                 Configuration splitConfig = this.originConfig.clone();
@@ -204,6 +217,9 @@ public class FtpReader
         @Override
         public void destroy()
         {
+            if (this.ftpHelper == null) {
+                return;
+            }
             try {
                 this.ftpHelper.logoutFtpServer();
             }
@@ -216,13 +232,16 @@ public class FtpReader
         public void startRead(RecordSender recordSender)
         {
             LOG.debug("start read source files...");
-            InputStream inputStream;
             for (String fileName : sourceFiles) {
                 LOG.info("reading file : {}", fileName);
-                inputStream = ftpHelper.getInputStream(fileName);
-                StorageReaderUtil.readFromStream(inputStream, fileName, readerSliceConfig,
-                        recordSender, getTaskPluginCollector());
-                recordSender.flush();
+                try (InputStream inputStream = ftpHelper.getInputStream(fileName)) {
+                    StorageReaderUtil.readFromStream(inputStream, fileName, readerSliceConfig,
+                            recordSender, getTaskPluginCollector());
+                    recordSender.flush();
+                }
+                catch (IOException e) {
+                    throw AddaxException.asAddaxException(IO_ERROR, "Failed to read file: " + fileName, e);
+                }
             }
             LOG.debug("end read source files...");
         }

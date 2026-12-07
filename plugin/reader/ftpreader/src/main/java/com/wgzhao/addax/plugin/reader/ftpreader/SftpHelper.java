@@ -86,9 +86,10 @@ public class SftpHelper
             session.connect(connection.timeout());
 
             channelSftp = (ChannelSftp) session.openChannel("sftp");
-            channelSftp.connect();
+            channelSftp.connect(connection.timeout());
         }
         catch (JSchException e) {
+            logoutFtpServer();
             throw AddaxException.asAddaxException(CONNECT_ERROR,
                     "Failed to connect server " + connection.host() + ":" + connection.port()
                             + " with user " + connection.username(), e
@@ -111,7 +112,8 @@ public class SftpHelper
     protected boolean isDirectory(String directoryPath)
     {
         try {
-            SftpATTRS sftpATTRS = channelSftp.lstat(directoryPath);
+            // stat() follows symlinks so a symlink to a directory is not misclassified as a file
+            SftpATTRS sftpATTRS = channelSftp.stat(directoryPath);
             return sftpATTRS.isDir();
         }
         catch (SftpException e) {
@@ -141,15 +143,18 @@ public class SftpHelper
 
                     PathMatcher matcher = compileWildcard(filePattern);
                     Vector<LsEntry> vector = channelSftp.ls(parentDir);
+                    String normalizedParent = parentDir.endsWith("/") ? parentDir : parentDir + "/";
                     int matched = 0;
-                    for (LsEntry entry : vector) {
-                        String fileName = entry.getFilename();
-                        if (!".".equals(fileName) && !"..".equals(fileName) &&
-                                !entry.getAttrs().isDir() && matcher.matches(Path.of(fileName))) {
-                            String filePath = parentDir + "/" + fileName;
-                            sourceFiles.add(filePath);
-                            matched++;
-                            LOG.debug("Added file (wildcard match): {}", filePath);
+                    if (vector != null) {
+                        for (LsEntry entry : vector) {
+                            String fileName = entry.getFilename();
+                            if (!".".equals(fileName) && !"..".equals(fileName) &&
+                                    !entry.getAttrs().isDir() && matcher.matches(Path.of(fileName))) {
+                                String filePath = normalizedParent + fileName;
+                                sourceFiles.add(filePath);
+                                matched++;
+                                LOG.debug("Added file (wildcard match): {}", filePath);
+                            }
                         }
                     }
                     if (matched == 0) {

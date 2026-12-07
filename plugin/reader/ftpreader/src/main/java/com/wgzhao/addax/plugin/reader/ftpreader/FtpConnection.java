@@ -31,6 +31,7 @@ import static com.wgzhao.addax.plugin.reader.ftpreader.FtpKey.KEY_PASS;
 import static com.wgzhao.addax.plugin.reader.ftpreader.FtpKey.KEY_PATH;
 import static com.wgzhao.addax.plugin.reader.ftpreader.FtpKey.PORT;
 import static com.wgzhao.addax.plugin.reader.ftpreader.FtpKey.TIME_OUT;
+import static com.wgzhao.addax.plugin.reader.ftpreader.FtpKey.USE_KEY;
 import static com.wgzhao.addax.core.spi.ErrorCode.REQUIRED_VALUE;
 
 /**
@@ -59,13 +60,14 @@ public record FtpConnection(String host, int port, String username, String passw
      */
     public static FtpConnection from(Configuration configuration, FtpProtocol protocol)
     {
+        boolean useKey = protocol == FtpProtocol.SFTP && configuration.getBool(USE_KEY, false);
         return new FtpConnection(
                 configuration.getNecessaryValue(HOST, REQUIRED_VALUE),
                 configuration.getInt(PORT, protocol.getDefaultPort()),
                 configuration.getNecessaryValue(USERNAME, REQUIRED_VALUE),
                 configuration.getString(PASSWORD),
-                configuration.getString(KEY_PATH, null),
-                configuration.getString(KEY_PASS, null),
+                useKey ? configuration.getString(KEY_PATH, null) : null,
+                useKey ? configuration.getString(KEY_PASS, null) : null,
                 configuration.getInt(TIME_OUT, DEFAULT_TIMEOUT_MS),
                 protocol == FtpProtocol.FTP
                         ? configuration.getString(CONNECT_PATTERN, DEFAULT_FTP_CONNECT_PATTERN)

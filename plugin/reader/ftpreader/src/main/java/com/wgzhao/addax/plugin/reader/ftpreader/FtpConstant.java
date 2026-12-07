@@ -22,11 +22,12 @@ package com.wgzhao.addax.plugin.reader.ftpreader;
 import com.wgzhao.addax.core.base.Constant;
 
 /** Ftp Constant configuration keys. */
-public class FtpConstant extends Constant
+public final class FtpConstant extends Constant
 {
 
-    /** Ftpconstant. */
-    public FtpConstant() {super();}
+    private FtpConstant()
+    {
+    }
 
     /** Default ftp port. */
     public static final int DEFAULT_FTP_PORT = 21;
