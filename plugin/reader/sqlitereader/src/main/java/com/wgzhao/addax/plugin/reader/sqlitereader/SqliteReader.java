@@ -20,7 +20,9 @@
 package com.wgzhao.addax.plugin.reader.sqlitereader;
 
 import com.wgzhao.addax.core.base.Key;
+import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordSender;
+import com.wgzhao.addax.core.spi.ErrorCode;
 import com.wgzhao.addax.core.spi.Reader;
 import com.wgzhao.addax.core.util.Configuration;
 import com.wgzhao.addax.rdbms.reader.CommonRdbmsReader;
@@ -48,6 +50,12 @@ public class SqliteReader
         public void init()
         {
             this.originalConfig = getPluginJobConf();
+            int fetchSize = this.originalConfig.getInt(Key.FETCH_SIZE, DEFAULT_FETCH_SIZE);
+            if (fetchSize < 1) {
+                throw AddaxException.asAddaxException(ErrorCode.ILLEGAL_VALUE,
+                        "The value of fetchSize [" + fetchSize + "] in SqliteReader can not be less than 1.");
+            }
+            this.originalConfig.set(Key.FETCH_SIZE, fetchSize);
             // SQLite authenticates nobody, but the shared reader rejects a blank username,
             // which is what the plugin template configures
             this.originalConfig.set(Key.USERNAME, "addax");
@@ -57,7 +65,7 @@ public class SqliteReader
         }
 
         @Override
-        public void prepare()
+        public void preCheck()
         {
             this.commonRdbmsReaderJob.preCheck(this.originalConfig, DATABASE_TYPE);
         }
