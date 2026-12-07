@@ -23,6 +23,7 @@ import com.wgzhao.addax.core.element.BytesColumn;
 import com.wgzhao.addax.core.element.Column;
 import com.wgzhao.addax.core.element.StringColumn;
 import com.wgzhao.addax.core.element.TimestampColumn;
+import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordSender;
 import com.wgzhao.addax.core.spi.Reader;
 import com.wgzhao.addax.core.util.Configuration;
@@ -48,6 +49,9 @@ import static com.wgzhao.addax.core.base.Key.HAVE_KERBEROS;
 import static com.wgzhao.addax.core.base.Key.KERBEROS_KEYTAB_FILE_PATH;
 import static com.wgzhao.addax.core.base.Key.KERBEROS_PRINCIPAL;
 import static com.wgzhao.addax.core.base.Key.SPLIT_PK;
+import static com.wgzhao.addax.core.spi.ErrorCode.ILLEGAL_VALUE;
+import static com.wgzhao.addax.core.spi.ErrorCode.LOGIN_ERROR;
+import static com.wgzhao.addax.core.spi.ErrorCode.REQUIRED_VALUE;
 
 /** Hive Reader. */
 public class HiveReader
@@ -70,12 +74,18 @@ public class HiveReader
         {
             this.originalConfig = getPluginJobConf();
 
+            int fetchSize = originalConfig.getInt(FETCH_SIZE, DEFAULT_FETCH_SIZE);
+            if (fetchSize < 1) {
+                throw AddaxException.asAddaxException(ILLEGAL_VALUE,
+                        "The value of fetchSize [" + fetchSize + "] in HiveReader can not be less than 1.");
+            }
+
             boolean haveKerberos = originalConfig.getBool(HAVE_KERBEROS, false);
             if (haveKerberos) {
                 LOG.info("Try to login Hadoop via kerberos");
                 org.apache.hadoop.conf.Configuration hadoopConf = new org.apache.hadoop.conf.Configuration();
-                String kerberosKeytabFilePath = originalConfig.getString(KERBEROS_KEYTAB_FILE_PATH);
-                String kerberosPrincipal = originalConfig.getString(KERBEROS_PRINCIPAL);
+                String kerberosKeytabFilePath = originalConfig.getNecessaryValue(KERBEROS_KEYTAB_FILE_PATH, REQUIRED_VALUE);
+                String kerberosPrincipal = originalConfig.getNecessaryValue(KERBEROS_PRINCIPAL, REQUIRED_VALUE);
                 hadoopConf.set("hadoop.security.authentication", "kerberos");
                 kerberosAuthentication(kerberosPrincipal, kerberosKeytabFilePath, hadoopConf);
             }
@@ -119,14 +129,13 @@ public class HiveReader
 
         private void kerberosAuthentication(String kerberosPrincipal, String kerberosKeytabFilePath, org.apache.hadoop.conf.Configuration hadoopConf)
         {
-            if (StringUtils.isNotBlank(kerberosPrincipal) && StringUtils.isNotBlank(kerberosKeytabFilePath)) {
-                UserGroupInformation.setConfiguration(hadoopConf);
-                try {
-                    UserGroupInformation.loginUserFromKeytab(kerberosPrincipal, kerberosKeytabFilePath);
-                }
-                catch (IOException e) {
-                    throw new RuntimeException(e);
-                }
+            UserGroupInformation.setConfiguration(hadoopConf);
+            try {
+                UserGroupInformation.loginUserFromKeytab(kerberosPrincipal, kerberosKeytabFilePath);
+            }
+            catch (IOException e) {
+                throw AddaxException.asAddaxException(LOGIN_ERROR,
+                        "Kerberos login failed for principal [" + kerberosPrincipal + "] with keytab [" + kerberosKeytabFilePath + "]", e);
             }
         }
     }
