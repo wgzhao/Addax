@@ -114,6 +114,9 @@ public class FileTypeUtils
         try {
             // figure out the size of the file using the option or filesystem
             long size = status.getLen();
+            if (size < ORC_MAGIC.length) {
+                return false;
+            }
 
             //read last bytes into buffer to get PostScript
             int readSize = (int) Math.min(size, DIRECTORY_SIZE_GUESS);

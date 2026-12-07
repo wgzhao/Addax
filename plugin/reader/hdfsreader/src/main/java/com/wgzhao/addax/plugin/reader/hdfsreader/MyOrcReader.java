@@ -56,6 +56,7 @@ import java.util.List;
 import java.util.StringJoiner;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
+import static com.wgzhao.addax.core.spi.ErrorCode.ILLEGAL_VALUE;
 import static com.wgzhao.addax.core.spi.ErrorCode.IO_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.NOT_SUPPORT_TYPE;
 
@@ -103,8 +104,7 @@ public class MyOrcReader
     {
         try (Reader reader = OrcFile.createReader(path, OrcFile.readerOptions(hadoopConf)); org.apache.orc.RecordReader rowIterator = reader.rows(reader.options().schema(reader.getSchema()))) {
             TypeDescription schema = reader.getSchema();
-            fillColumnsFromSchema(schema);
-            List<ColumnPlan> plans = resolveColumns();
+            List<ColumnPlan> plans = resolveColumns(schema);
             VectorizedRowBatch rowBatch = schema.createRowBatch(BATCH_SIZE);
             while (rowIterator.nextBatch(rowBatch)) {
                 buildRecords(rowBatch, plans, recordSender, taskPluginCollector);
@@ -114,26 +114,6 @@ public class MyOrcReader
             String message = "Exception occurred while reading the file [%s].".formatted(path);
             LOG.error(message, e);
             throw AddaxException.asAddaxException(IO_ERROR, message, e);
-        }
-    }
-
-    /**
-     * Derive the columns from the file schema when the job did not configure any, which is what
-     * the {@code "*"} column marker leaves behind.
-     *
-     * @param schema the schema of the file
-     */
-    private void fillColumnsFromSchema(TypeDescription schema)
-    {
-        if (!columnEntries.isEmpty()) {
-            return;
-        }
-        List<TypeDescription> children = schema.getChildren();
-        for (int i = 0; i < children.size(); i++) {
-            ColumnEntry columnEntry = new ColumnEntry();
-            columnEntry.setIndex(i);
-            columnEntry.setType(toJavaType(children.get(i)).name());
-            columnEntries.add(columnEntry);
         }
     }
 
@@ -171,14 +151,24 @@ public class MyOrcReader
     }
 
     /**
-     * Resolve every configured column before a single record is read. A type that cannot be read
-     * fails here rather than once per row, which would collect a dirty record for every record of
-     * the file and leave a job that reported success with no data behind.
+     * Resolve every configured column before a single record is read. A type or index that cannot
+     * be served fails here rather than once per row, which would collect a dirty record for every
+     * record of the file and leave a job that reported success with no data behind.
      *
+     * @param schema the schema of the ORC file
      * @return the resolved columns, in configuration order
      */
-    private List<ColumnPlan> resolveColumns()
+    private List<ColumnPlan> resolveColumns(TypeDescription schema)
     {
+        List<TypeDescription> children = schema.getChildren();
+        if (columnEntries == null || columnEntries.isEmpty()) {
+            List<ColumnPlan> plans = new ArrayList<>(children.size());
+            for (int i = 0; i < children.size(); i++) {
+                plans.add(new ColumnPlan(i, toJavaType(children.get(i)), null, false));
+            }
+            return plans;
+        }
+
         List<ColumnPlan> plans = new ArrayList<>(columnEntries.size());
         for (ColumnEntry columnEntry : columnEntries) {
             String constant = columnEntry.getValue();
@@ -187,10 +177,19 @@ public class MyOrcReader
                 plans.add(new ColumnPlan(-1, null, constant, "null".equals(constant)));
                 continue;
             }
+            Integer index = columnEntry.getIndex();
+            if (index == null) {
+                throw AddaxException.asAddaxException(CONFIG_ERROR,
+                        "The index or constant is required when type is present.");
+            }
+            if (index < 0 || index >= children.size()) {
+                throw AddaxException.asAddaxException(ILLEGAL_VALUE,
+                        "The column index [%d] is out of range, the file [%s] has [%d] columns.".formatted(index, path, children.size()));
+            }
             String configuredType = columnEntry.getType();
             if (configuredType == null) {
                 throw AddaxException.asAddaxException(CONFIG_ERROR,
-                        "The type of the column at index [%d] is required.".formatted(columnEntry.getIndex()));
+                        "The type of the column at index [%d] is required.".formatted(index));
             }
             JavaType type;
             try {
@@ -198,9 +197,9 @@ public class MyOrcReader
             }
             catch (IllegalArgumentException e) {
                 throw AddaxException.asAddaxException(NOT_SUPPORT_TYPE,
-                        "The column type [%s] of the column at index [%d] is not supported.".formatted(configuredType, columnEntry.getIndex()));
+                        "The column type [%s] of the column at index [%d] is not supported.".formatted(configuredType, index));
             }
-            plans.add(new ColumnPlan(columnEntry.getIndex(), type, null, false));
+            plans.add(new ColumnPlan(index, type, null, false));
         }
         return plans;
     }
@@ -239,35 +238,48 @@ public class MyOrcReader
             return new StringColumn(plan.constantIsNull() ? nullFormat : plan.constant());
         }
         ColumnVector col = rowBatch.cols[plan.index()];
-        if (col.isNull[row]) {
+        // ORC stores repeating values at index 0 and may leave stale isNull entries when noNulls is true
+        int idx = col.isRepeating ? 0 : row;
+        if (!col.noNulls && col.isNull[idx]) {
             return new StringColumn();
         }
         return switch (plan.type()) {
-            case ARRAY -> getArrayColumn(nullFormat, (ListColumnVector) col, row);
-            case MAP -> getMapColumn(nullFormat, (MapColumnVector) col, row);
-            default -> getPrimitiveColumn(nullFormat, plan.type(), col, row);
+            case ARRAY -> getArrayColumn(nullFormat, (ListColumnVector) col, idx);
+            case MAP -> getMapColumn(nullFormat, (MapColumnVector) col, idx);
+            default -> getPrimitiveColumn(nullFormat, plan.type(), col, idx);
         };
     }
 
     private static @NotNull Column getMapColumn(String nullFormat, MapColumnVector col, int row)
     {
         var mapBuilder = new StringBuilder("{");
-        // all value type must be same
-        for (int j = (int) col.offsets[row]; j < col.offsets[row] + col.lengths[row]; j++) {
-            if (j > col.offsets[row]) {
+        int start = (int) col.offsets[row];
+        int end = start + (int) col.lengths[row];
+        var keyCol = col.keys;
+        var valueCol = col.values;
+        for (int j = start; j < end; j++) {
+            if (j > start) {
                 mapBuilder.append(", ");
             }
+            int keyIdx = keyCol.isRepeating ? 0 : j;
+            if (!keyCol.noNulls && keyCol.isNull[keyIdx]) {
+                mapBuilder.append('"').append(nullFormat).append("\": ");
+            }
+            else if (keyCol instanceof BytesColumnVector bytesKey) {
+                mapBuilder.append('"').append(bytesKey.toString(keyIdx)).append("\": ");
+            }
+            else {
+                mapBuilder.append('"');
+                keyCol.stringifyValue(mapBuilder, keyIdx);
+                mapBuilder.append("\": ");
+            }
 
-            // The key must be string
-            var key = ((BytesColumnVector) col.keys).toString(j);
-            mapBuilder.append('"').append(key).append("\": ");
-
-            var valueCol = col.values;
-            if (valueCol.isNull[j]) {
+            int valIdx = valueCol.isRepeating ? 0 : j;
+            if (!valueCol.noNulls && valueCol.isNull[valIdx]) {
                 mapBuilder.append(nullFormat);
             }
             else {
-                valueCol.stringifyValue(mapBuilder, j);
+                valueCol.stringifyValue(mapBuilder, valIdx);
             }
         }
         return new StringColumn(mapBuilder.append('}').toString());
@@ -275,22 +287,23 @@ public class MyOrcReader
 
     private static @NotNull Column getArrayColumn(String nullFormat, ListColumnVector col, int row)
     {
-        // StringJoiner takes the CharSequence straight, a StringBuilder per element only to
-        // turn it into a String again is one allocation per element of every array
-        var joiner = new StringJoiner(", ");
+        var joiner = new StringJoiner(", ", "[", "]");
         var element = new StringBuilder();
-        for (var j = (int) col.offsets[row]; j < col.offsets[row] + col.lengths[row]; j++) {
-            var childCol = col.child;
-            if (childCol.isNull[j]) {
+        var childCol = col.child;
+        int start = (int) col.offsets[row];
+        int end = start + (int) col.lengths[row];
+        for (int j = start; j < end; j++) {
+            int childIdx = childCol.isRepeating ? 0 : j;
+            if (!childCol.noNulls && childCol.isNull[childIdx]) {
                 joiner.add(nullFormat);
             }
             else {
                 element.setLength(0);
-                childCol.stringifyValue(element, j);
+                childCol.stringifyValue(element, childIdx);
                 joiner.add(element);
             }
         }
-        return new StringColumn("[%s]".formatted(joiner));
+        return new StringColumn(joiner.toString());
     }
 
     private static @NotNull Column getPrimitiveColumn(String nullFormat, JavaType type, ColumnVector col, int row) {

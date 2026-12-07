@@ -21,6 +21,7 @@ package com.wgzhao.addax.plugin.reader.hdfsreader;
 
 import com.alibaba.fastjson2.JSONArray;
 import com.alibaba.fastjson2.JSONObject;
+import com.alibaba.fastjson2.JSONWriter;
 import com.google.common.primitives.Ints;
 import com.google.common.primitives.Longs;
 import com.wgzhao.addax.core.element.BoolColumn;
@@ -56,7 +57,6 @@ import java.math.BigInteger;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
@@ -75,10 +75,11 @@ public class MyParquetReader
     private static final long NANOS_PER_MILLISECOND = TimeUnit.MILLISECONDS.toNanos(1);
     private static final long MICROS_PER_MILLISECOND = TimeUnit.MILLISECONDS.toMicros(1);
 
+    private final org.apache.hadoop.conf.Configuration hadoopConf;
+    private final Path path;
     private final MessageType schema;
     private final String nullFormat;
     private final List<ColumnPlan> plans;
-    private final ParquetReader<Group> reader;
 
     /**
      * A column of the file with what the read loop needs for every row: the parquet field it
@@ -101,7 +102,8 @@ public class MyParquetReader
     /** Myparquetreader. */
     public MyParquetReader(org.apache.hadoop.conf.Configuration hadoopConf, Path path, String nullFormat, List<ColumnEntry> columns)
     {
-        hadoopConf.set("parquet.avro.readInt96AsFixed", "true");
+        this.hadoopConf = hadoopConf;
+        this.path = path;
         this.nullFormat = nullFormat;
         // the schema is a detached copy of the footer, holding the reader open for it only
         // keeps the file handle of every file of the job alive
@@ -112,18 +114,14 @@ public class MyParquetReader
             throw AddaxException.asAddaxException(IO_ERROR, "Failed to open the parquet file [%s].".formatted(path), e);
         }
         this.plans = resolveColumns(path, columns);
-        try {
-            this.reader = ParquetReader.builder(new GroupReadSupport(), path).withConf(hadoopConf).build();
-        }
-        catch (IOException e) {
-            throw AddaxException.asAddaxException(IO_ERROR, "Failed to read the parquet file [%s].".formatted(path), e);
-        }
     }
 
     /** Reader. */
     public void reader(RecordSender recordSender, TaskPluginCollector taskPluginCollector)
     {
-        try {
+        try (ParquetReader<Group> reader = ParquetReader.builder(new GroupReadSupport(), path)
+                .withConf(hadoopConf)
+                .build()) {
             Group group = reader.read();
             while (group != null) {
                 buildRecord(group, recordSender, taskPluginCollector);
@@ -131,7 +129,7 @@ public class MyParquetReader
             }
         }
         catch (IOException e) {
-            throw AddaxException.asAddaxException(IO_ERROR, "Failed to read the parquet file.", e);
+            throw AddaxException.asAddaxException(IO_ERROR, "Failed to read the parquet file [%s].".formatted(path), e);
         }
     }
 
@@ -323,8 +321,13 @@ public class MyParquetReader
         int size = list.getFieldRepetitionCount(0);
         JSONArray array = new JSONArray(size);
         for (int i = 0; i < size; i++) {
-            // the array in parquet is represented as a repeated group
-            array.add(getPrimitiveColumn(list.getGroup(0, i), plan.elementType(), 0, 0).getRawData());
+            Group elementGroup = list.getGroup(0, i);
+            if (elementGroup.getFieldRepetitionCount(0) == 0) {
+                array.add(null);
+            }
+            else {
+                array.add(getPrimitiveColumn(elementGroup, plan.elementType(), 0, 0).getRawData());
+            }
         }
         return new StringColumn(array.toString());
     }
@@ -344,9 +347,16 @@ public class MyParquetReader
         for (int i = 0; i < size; i++) {
             Group keyValue = map.getGroup(0, i);
             String key = keyValue.getString(0, 0);
-            object.put(key, getPrimitiveColumn(keyValue, plan.valueType(), 1, 0).getRawData());
+            if (keyValue.getFieldRepetitionCount(1) == 0) {
+                object.put(key, null);
+            }
+            else {
+                object.put(key, getPrimitiveColumn(keyValue, plan.valueType(), 1, 0).getRawData());
+            }
         }
-        return new StringColumn(object.toString());
+        // WriteNulls keeps a null entry in the map; the default writer drops it, which would
+        // silently lose a key the file holds
+        return new StringColumn(object.toString(JSONWriter.Feature.WriteNulls));
     }
 
     private Column getPrimitiveColumn(Group group, JavaType type, int fieldIndex, int valueIndex)
@@ -384,7 +394,9 @@ public class MyParquetReader
     private Column decimalColumn(Group group, int fieldIndex, int valueIndex)
     {
         Type field = group.getType().getType(fieldIndex);
-        var annotation = (LogicalTypeAnnotation.DecimalLogicalTypeAnnotation) field.getLogicalTypeAnnotation();
+        int scale = field.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.DecimalLogicalTypeAnnotation annotation
+                ? annotation.getScale()
+                : 0;
         BigInteger unscaled;
         if (field.asPrimitiveType().getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.INT32) {
             unscaled = BigInteger.valueOf(group.getInteger(fieldIndex, valueIndex));
@@ -399,7 +411,7 @@ public class MyParquetReader
             }
             unscaled = new BigInteger(binary.getBytes());
         }
-        return new DoubleColumn(new BigDecimal(unscaled, annotation.getScale()));
+        return new DoubleColumn(new BigDecimal(unscaled, scale));
     }
 
     /**
@@ -473,19 +485,24 @@ public class MyParquetReader
     {
         if (field.isPrimitive()) {
             LogicalTypeAnnotation logicalTypeAnnotation = field.asPrimitiveType().getLogicalTypeAnnotation();
-            if (logicalTypeAnnotation != null) {
-                String type = logicalTypeAnnotation.toString().toUpperCase(Locale.ROOT);
-                if (type.contains("(")) {
-                    // trim (), a decimal or a timestamp carries its parameters in the annotation
-                    type = type.substring(0, type.indexOf("("));
-                }
-                try {
-                    return JavaType.valueOf(type);
-                }
-                catch (IllegalArgumentException e) {
-                    // enums, json, uuid and bson are all backed by binary, they read as strings
-                    return JavaType.STRING;
-                }
+            if (logicalTypeAnnotation instanceof LogicalTypeAnnotation.IntLogicalTypeAnnotation intType) {
+                return intType.getBitWidth() == 64 ? JavaType.BIGINT : JavaType.INT;
+            }
+            if (logicalTypeAnnotation instanceof LogicalTypeAnnotation.DecimalLogicalTypeAnnotation) {
+                return JavaType.DECIMAL;
+            }
+            if (logicalTypeAnnotation instanceof LogicalTypeAnnotation.DateLogicalTypeAnnotation) {
+                return JavaType.DATE;
+            }
+            if (logicalTypeAnnotation instanceof LogicalTypeAnnotation.TimestampLogicalTypeAnnotation) {
+                return JavaType.TIMESTAMP;
+            }
+            if (logicalTypeAnnotation instanceof LogicalTypeAnnotation.StringLogicalTypeAnnotation
+                    || logicalTypeAnnotation instanceof LogicalTypeAnnotation.EnumLogicalTypeAnnotation
+                    || logicalTypeAnnotation instanceof LogicalTypeAnnotation.JsonLogicalTypeAnnotation
+                    || logicalTypeAnnotation instanceof LogicalTypeAnnotation.UUIDLogicalTypeAnnotation
+                    || logicalTypeAnnotation instanceof LogicalTypeAnnotation.BsonLogicalTypeAnnotation) {
+                return JavaType.STRING;
             }
             return switch (field.asPrimitiveType().getPrimitiveTypeName()) {
                 case INT32 -> JavaType.INT;
@@ -495,7 +512,7 @@ public class MyParquetReader
                 case DOUBLE -> JavaType.DOUBLE;
                 case BOOLEAN -> JavaType.BOOLEAN;
                 case FIXED_LEN_BYTE_ARRAY -> JavaType.BINARY;
-                default -> JavaType.STRING; //Binary as string
+                default -> JavaType.STRING;
             };
         }
         else {
