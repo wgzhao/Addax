@@ -103,9 +103,10 @@ public class TxtFileReader
             if (columns == null || columns.isEmpty()) {
                 return false;
             }
-            // Wildcard ["*"] is a list of strings, not column objects
-            List<String> rawColumns = this.originConfig.getList(Key.COLUMN, String.class);
-            if (rawColumns != null && rawColumns.size() == 1 && "*".equals(rawColumns.get(0))) {
+            // Wildcard ["*"] is a list of strings, not column objects. Use the untyped getList():
+            // getList(..., String.class) casts each element and throws on column objects.
+            List<Object> rawColumns = this.originConfig.getList(Key.COLUMN);
+            if (rawColumns != null && rawColumns.size() == 1 && "*".equals(String.valueOf(rawColumns.get(0)))) {
                 return false;
             }
             boolean foundName = false;
@@ -189,7 +190,12 @@ public class TxtFileReader
                     throw AddaxException.asAddaxException(CONFIG_ERROR,
                             "The file '" + fileName + "' is empty; cannot resolve column names from header");
                 }
-                String[] columnNames = parseHeaderLine(fetchLine, delimiter.charAt(0));
+                char delimiterChar = delimiter.charAt(0);
+                // A line-break delimiter means "one field per line" (see doReadFromStream);
+                // commons-csv refuses line-break delimiters, so the header is the whole line.
+                String[] columnNames = (delimiterChar == '\n' || delimiterChar == '\r')
+                        ? new String[]{fetchLine}
+                        : parseHeaderLine(fetchLine, delimiterChar);
                 for (Configuration column : columns) {
                     String name = column.getString(Key.NAME);
                     if (name != null) {
