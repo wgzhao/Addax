@@ -20,7 +20,6 @@
 package com.wgzhao.addax.plugin.reader.iotdbreader;
 
 import com.wgzhao.addax.core.base.Key;
-import com.wgzhao.addax.core.element.Column;
 import com.wgzhao.addax.core.element.Record;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordSender;
@@ -168,21 +167,14 @@ public class IotdbReader
             if (tables.isEmpty()) {
                 tables = IotdbReaderUtil.stringList(connection, Key.TABLE);
             }
-            String table;
-            if (!tables.isEmpty()) {
-                if (tables.size() > 1) {
-                    throw AddaxException.asAddaxException(CONFIG_ERROR,
-                            "The IoTDB reader supports one table per job, but " + tables.size() + " were configured.");
-                }
-                table = StringUtils.trimToNull(tables.get(0));
-            }
-            else {
-                table = StringUtils.trimToNull(conf.getString(Key.TABLE));
-            }
-            if (table == null) {
+            if (tables.isEmpty()) {
                 throw AddaxException.asAddaxException(REQUIRED_VALUE, "The parameter [table] is required in table mode.");
             }
-            return table;
+            if (tables.size() > 1) {
+                throw AddaxException.asAddaxException(CONFIG_ERROR,
+                        "The IoTDB reader supports one table per job, but " + tables.size() + " were configured.");
+            }
+            return tables.get(0);
         }
 
         private void verifyTableDialect()
@@ -312,18 +304,33 @@ public class IotdbReader
                 try (ResultSet rs = statement.executeQuery(this.querySql)) {
                     ResultSetMetaData metaData = rs.getMetaData();
                     int columnCount = metaData.getColumnCount();
+                    int[] columnTypes = new int[columnCount + 1];
+                    for (int i = 1; i <= columnCount; i++) {
+                        columnTypes[i] = metaData.getColumnType(i);
+                    }
                     boolean tree = !IotdbReaderUtil.isTable(this.dialect);
-                    // aggregate queries may not return the implicit time column
-                    boolean hasTime = tree && columnCount > 0 && metaData.getColumnType(1) == Types.TIMESTAMP;
+                    // aggregate queries may not return the implicit Time column
+                    boolean hasTime = tree && columnCount > 0
+                            && columnTypes[1] == Types.TIMESTAMP
+                            && "Time".equalsIgnoreCase(metaData.getColumnLabel(1));
+                    if (hasTime && this.timeColumnPosition > columnCount - 1) {
+                        throw AddaxException.asAddaxException(CONFIG_ERROR,
+                                "The parameter [" + IotdbKey.TIME_COLUMN_POSITION + "] is " + this.timeColumnPosition
+                                        + " but the result has only " + (columnCount - 1) + " measurement column(s).");
+                    }
+                    boolean reorderTime = hasTime && this.timeColumnPosition > 0;
                     while (rs.next()) {
                         Record record = recordSender.createRecord();
                         try {
-                            if (tree && hasTime) {
-                                fillTreeRecord(record, rs, metaData, columnCount);
+                            if (reorderTime) {
+                                fillTreeRecord(record, rs, metaData, columnTypes, columnCount);
                             }
                             else {
-                                fillRecord(record, rs, metaData, columnCount);
+                                fillRecord(record, rs, metaData, columnTypes, columnCount);
                             }
+                        }
+                        catch (AddaxException e) {
+                            throw e;
                         }
                         catch (Exception e) {
                             getTaskPluginCollector().collectDirtyRecord(record, e);
@@ -341,30 +348,27 @@ public class IotdbReader
             LOG.info("Finished reading {} record(s) from IoTDB.", count);
         }
 
-        private void fillTreeRecord(Record record, ResultSet rs, ResultSetMetaData metaData, int columnCount)
+        private void fillTreeRecord(Record record, ResultSet rs, ResultSetMetaData metaData,
+                int[] columnTypes, int columnCount)
                 throws SQLException
         {
-            Column time = IotdbReaderUtil.convertColumn(rs, metaData, 1);
-            List<Column> values = new ArrayList<>(columnCount);
-            for (int i = 2; i <= columnCount; i++) {
-                values.add(IotdbReaderUtil.convertColumn(rs, metaData, i));
+            // Insert column 1 (Time) at timeColumnPosition without allocating an intermediate list
+            int splitIndex = this.timeColumnPosition + 1;
+            for (int i = 2; i <= splitIndex; i++) {
+                record.addColumn(IotdbReaderUtil.convertColumn(rs, metaData, i, columnTypes[i]));
             }
-            if (this.timeColumnPosition > values.size()) {
-                throw AddaxException.asAddaxException(CONFIG_ERROR,
-                        "The parameter [" + IotdbKey.TIME_COLUMN_POSITION + "] is " + this.timeColumnPosition
-                                + " but the result has only " + values.size() + " measurement column(s).");
-            }
-            values.add(this.timeColumnPosition, time);
-            for (Column column : values) {
-                record.addColumn(column);
+            record.addColumn(IotdbReaderUtil.convertColumn(rs, metaData, 1, columnTypes[1]));
+            for (int i = splitIndex + 1; i <= columnCount; i++) {
+                record.addColumn(IotdbReaderUtil.convertColumn(rs, metaData, i, columnTypes[i]));
             }
         }
 
-        private void fillRecord(Record record, ResultSet rs, ResultSetMetaData metaData, int columnCount)
+        private void fillRecord(Record record, ResultSet rs, ResultSetMetaData metaData,
+                int[] columnTypes, int columnCount)
                 throws SQLException
         {
             for (int i = 1; i <= columnCount; i++) {
-                record.addColumn(IotdbReaderUtil.convertColumn(rs, metaData, i));
+                record.addColumn(IotdbReaderUtil.convertColumn(rs, metaData, i, columnTypes[i]));
             }
         }
 
