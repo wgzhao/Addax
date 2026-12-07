@@ -184,9 +184,15 @@ public enum DataBaseType
         }
 
         if (this == MySql) {
-            String suffix = "yearIsDateType=false&zeroDateTimeBehavior=convertToNull&tinyInt1isBit=false&rewriteBatchedStatements=true";
+            StringBuilder suffix = new StringBuilder();
+            if (!jdbc.contains("yearIsDateType=")) {
+                // Default YEAR columns to integer years rather than synthetic YYYY-01-01 dates,
+                // while letting callers opt back in explicitly via the JDBC URL.
+                suffix.append("yearIsDateType=false&");
+            }
+            suffix.append("zeroDateTimeBehavior=convertToNull&tinyInt1isBit=false&rewriteBatchedStatements=true");
             if (!"com.mysql.jdbc.Driver".equals(effectiveDriverClass(driverClassName)) && !jdbc.contains("useSSL=")) {
-                suffix += "&useSSL=false";
+                suffix.append("&useSSL=false");
             }
 
             if (jdbc.contains("?")) {
