@@ -39,6 +39,7 @@ import java.sql.SQLException;
 import java.sql.Types;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
 
@@ -69,7 +70,7 @@ public class OracleWriter
 
             String writeMode = originalConfig.getString(Key.WRITE_MODE);
             if (null != writeMode) {
-                if (!"insert".equalsIgnoreCase(writeMode) && !writeMode.startsWith("update")) {
+                if (!"insert".equalsIgnoreCase(writeMode) && !writeMode.toLowerCase(Locale.ROOT).startsWith("update")) {
                     throw AddaxException.asAddaxException(CONFIG_ERROR,
                             String.format("The item writeMode your configured [%s] is unsupported, it only supports insert and update mode.", writeMode));
                 }
@@ -147,7 +148,7 @@ public class OracleWriter
                     // server turns a value of any size into the LOB column value. The MERGE template
                     // resolves it from the surrounding expression instead, and that is the only
                     // statement shape that has to stage a large value in a temporary LOB first.
-                    if (writeMode == null || !writeMode.toLowerCase().startsWith("update")) {
+                    if (writeMode == null || !writeMode.toLowerCase(Locale.ROOT).startsWith("update")) {
                         return super.fillPreparedStatementColumnType(preparedStatement, columnIndex, columnSqlType, column);
                     }
 
