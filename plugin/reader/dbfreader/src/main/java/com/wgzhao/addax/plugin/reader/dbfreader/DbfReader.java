@@ -45,14 +45,12 @@ import org.slf4j.LoggerFactory;
 
 import java.io.BufferedInputStream;
 import java.io.FileInputStream;
-import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.math.BigDecimal;
 import java.nio.charset.Charset;
 import java.text.DateFormat;
 import java.text.ParseException;
-import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
@@ -60,6 +58,7 @@ import java.util.Locale;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.ILLEGAL_VALUE;
 import static com.wgzhao.addax.core.spi.ErrorCode.IO_ERROR;
+import static com.wgzhao.addax.core.spi.ErrorCode.NOT_SUPPORT_TYPE;
 import static com.wgzhao.addax.core.spi.ErrorCode.REQUIRED_VALUE;
 import static com.wgzhao.addax.core.spi.ErrorCode.RUNTIME_ERROR;
 
@@ -69,6 +68,25 @@ import static com.wgzhao.addax.core.spi.ErrorCode.RUNTIME_ERROR;
 public class DbfReader
         extends Reader
 {
+    private enum ColumnType
+    {
+        STRING, LONG, DOUBLE, DECIMAL, BOOLEAN, DATE, TIMESTAMP, BYTES;
+
+        static ColumnType parse(String type)
+        {
+            if (StringUtils.isBlank(type)) {
+                throw AddaxException.asAddaxException(NOT_SUPPORT_TYPE, "Column type must not be blank");
+            }
+            try {
+                return ColumnType.valueOf(type.trim().toUpperCase(Locale.ROOT));
+            }
+            catch (IllegalArgumentException e) {
+                throw AddaxException.asAddaxException(
+                        NOT_SUPPORT_TYPE, "Unsupported column type: '" + type + "'", e);
+            }
+        }
+    }
+
     /** Job. */
     public static class Job
             extends Reader.Job
@@ -108,6 +126,13 @@ public class DbfReader
                     throw AddaxException.asAddaxException(REQUIRED_VALUE, "The parameter 'path' is required.");
                 }
                 path = List.of(pathInString);
+            }
+
+            List<Configuration> columns = this.originConfig.getListConfiguration(Key.COLUMN);
+            if (columns != null) {
+                for (Configuration eachColumnConf : columns) {
+                    ColumnType.parse(eachColumnConf.getString(Key.TYPE));
+                }
             }
         }
 
@@ -188,15 +213,9 @@ public class DbfReader
             }
 
             int colNum = columns.size();
-            String[] colTypes = new String[colNum];
-            DateFormat[] dateFormats = new DateFormat[colNum];
+            ColumnType[] colTypes = new ColumnType[colNum];
             for (int i = 0; i < colNum; i++) {
-                ColumnEntry entry = columns.get(i);
-                colTypes[i] = entry.getType() == null ? "string" : entry.getType().toLowerCase(Locale.ROOT);
-                String fmt = entry.getFormat();
-                if (StringUtils.isNotBlank(fmt)) {
-                    dateFormats[i] = new SimpleDateFormat(fmt);
-                }
+                colTypes[i] = ColumnType.parse(columns.get(i).getType());
             }
 
             for (String fileName : this.sourceFiles) {
@@ -215,24 +234,21 @@ public class DbfReader
                         try {
                             for (int i = 0; i < colNum; i++) {
                                 ColumnEntry entry = columns.get(i);
-                                Column col;
-                                if (entry.getValue() != null) {
-                                    col = convertValue(entry.getValue(), colTypes[i], dateFormats[i], nullFormat, charset);
-                                }
-                                else {
-                                    col = convertValue(row.getObject(entry.getIndex()), colTypes[i], dateFormats[i], nullFormat, charset);
-                                }
-                                record.addColumn(col);
+                                Object raw = entry.getValue() != null
+                                        ? entry.getValue()
+                                        : row.getObject(entry.getIndex());
+                                record.addColumn(convertValue(raw, colTypes[i], entry.getDateFormat(), nullFormat, charset));
                             }
-                            recordSender.sendToWriter(record);
                         }
                         catch (Exception e) {
                             getTaskPluginCollector().collectDirtyRecord(record, e);
+                            continue;
                         }
+                        // Keep transport outside the conversion catch so fatal exchanger errors
+                        // (e.g. SHUT_DOWN_TASK, OVER_LIMIT_ERROR) abort the task instead of being
+                        // recorded as dirty rows.
+                        recordSender.sendToWriter(record);
                     }
-                }
-                catch (FileNotFoundException e) {
-                    throw AddaxException.asAddaxException(IO_ERROR, "The file '" + fileName + "' does not exist", e);
                 }
                 catch (IOException e) {
                     throw AddaxException.asAddaxException(IO_ERROR, "Failed to read file '" + fileName + "'", e);
@@ -256,17 +272,22 @@ public class DbfReader
             }
         }
 
-        private Column convertValue(Object raw, String type, DateFormat dateFormat, String nullFormat, Charset charset)
+        private Column convertValue(Object raw, ColumnType type, DateFormat dateFormat, String nullFormat, Charset charset)
                 throws ParseException
         {
             if (raw == null) {
                 return nullColumn(type);
             }
+            if (type != ColumnType.BYTES && raw instanceof byte[] bytes) {
+                // javadbf returns byte[] for VARCHAR when the table has no _NullFlags field;
+                // decode with the configured charset so text fields do not render as "[B@...".
+                raw = new String(bytes, charset);
+            }
             if (raw instanceof String str && str.equals(nullFormat)) {
                 return nullColumn(type);
             }
             return switch (type) {
-                case "long" -> {
+                case LONG -> {
                     if (raw instanceof BigDecimal bd) {
                         yield new LongColumn(bd.toBigInteger());
                     }
@@ -275,7 +296,7 @@ public class DbfReader
                     }
                     yield new LongColumn(raw.toString());
                 }
-                case "double", "decimal" -> {
+                case DOUBLE, DECIMAL -> {
                     if (raw instanceof BigDecimal bd) {
                         yield new DoubleColumn(bd);
                     }
@@ -284,13 +305,13 @@ public class DbfReader
                     }
                     yield new DoubleColumn(raw.toString());
                 }
-                case "boolean" -> {
+                case BOOLEAN -> {
                     if (raw instanceof Boolean b) {
                         yield new BoolColumn(b);
                     }
                     yield new BoolColumn(raw.toString());
                 }
-                case "date", "timestamp" -> {
+                case DATE, TIMESTAMP -> {
                     if (raw instanceof Date d) {
                         yield new DateColumn(d);
                     }
@@ -300,28 +321,28 @@ public class DbfReader
                     }
                     yield new DateColumn(new StringColumn(s).asDate());
                 }
-                case "bytes" -> {
+                case BYTES -> {
                     if (raw instanceof byte[] bytes) {
                         yield new BytesColumn(bytes);
                     }
                     yield new BytesColumn(raw.toString().getBytes(charset));
                 }
-                default -> {
+                case STRING -> {
                     String s = raw.toString();
                     yield s.equals(nullFormat) ? new StringColumn() : new StringColumn(s);
                 }
             };
         }
 
-        private static Column nullColumn(String type)
+        private static Column nullColumn(ColumnType type)
         {
             return switch (type) {
-                case "long" -> new LongColumn((Long) null);
-                case "double", "decimal" -> new DoubleColumn((Double) null);
-                case "boolean" -> new BoolColumn((Boolean) null);
-                case "date", "timestamp" -> new DateColumn();
-                case "bytes" -> new BytesColumn();
-                default -> new StringColumn();
+                case LONG -> new LongColumn((Long) null);
+                case DOUBLE, DECIMAL -> new DoubleColumn((Double) null);
+                case BOOLEAN -> new BoolColumn((Boolean) null);
+                case DATE, TIMESTAMP -> new DateColumn();
+                case BYTES -> new BytesColumn();
+                case STRING -> new StringColumn();
             };
         }
 
