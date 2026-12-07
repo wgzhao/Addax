@@ -49,7 +49,6 @@ import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
-import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.charset.UnsupportedCharsetException;
 import java.nio.file.Files;
@@ -355,7 +354,7 @@ public class JsonReader
                 // a container cannot be converted to a scalar type, keep its json text instead of dropping it
                 return plan.type().parse(jsonProvider.toJson(value), plan.dateFormat());
             }
-            // Fast-path native JSON primitives to avoid stringify-and-reparse per cell
+            // Fast-path the native JSON primitives whose column constructor would only parse them back
             return switch (plan.type()) {
                 case LONG -> {
                     if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
@@ -363,15 +362,6 @@ public class JsonReader
                     }
                     if (value instanceof BigInteger bi) {
                         yield new LongColumn(bi);
-                    }
-                    yield plan.type().parse(String.valueOf(value), plan.dateFormat());
-                }
-                case DOUBLE -> {
-                    if (value instanceof BigDecimal bd) {
-                        yield new DoubleColumn(bd);
-                    }
-                    if (value instanceof Double || value instanceof Float) {
-                        yield new DoubleColumn(((Number) value).doubleValue());
                     }
                     yield plan.type().parse(String.valueOf(value), plan.dateFormat());
                 }
