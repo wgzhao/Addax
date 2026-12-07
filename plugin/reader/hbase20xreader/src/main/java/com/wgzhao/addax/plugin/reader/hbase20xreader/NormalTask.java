@@ -57,7 +57,7 @@ public class NormalTask
             isConstant = cell.isConstant();
             isRowkeyColumn = Hbase20xHelper.isRowkeyColumn(cell.getColumnName());
             if (!isConstant && !isRowkeyColumn) {
-                this.scan.addColumn(cell.getColumnFamily(), cell.getQualifier());
+                scan.addColumn(cell.getColumnFamily(), cell.getQualifier());
             }
         }
     }

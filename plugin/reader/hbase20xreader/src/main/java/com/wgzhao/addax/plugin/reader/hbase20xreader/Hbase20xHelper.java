@@ -58,10 +58,10 @@ public class Hbase20xHelper
 {
 
     private static final Logger LOG = LoggerFactory.getLogger(Hbase20xHelper.class);
-    private static org.apache.hadoop.hbase.client.Connection H_CONNECTION = null;
+    private static volatile org.apache.hadoop.hbase.client.Connection H_CONNECTION = null;
 
     /** Returns the hbaseconnection. */
-    public static org.apache.hadoop.hbase.client.Connection getHbaseConnection(String hbaseConfig)
+    public static synchronized org.apache.hadoop.hbase.client.Connection getHbaseConnection(String hbaseConfig)
     {
         if (H_CONNECTION != null && !H_CONNECTION.isClosed()) {
             return H_CONNECTION;
@@ -72,20 +72,36 @@ public class Hbase20xHelper
         org.apache.hadoop.conf.Configuration hConfiguration = HBaseConfiguration.create();
 
         Map<String, String> hbaseConfigMap = JSON.parseObject(hbaseConfig, new TypeReference<Map<String, String>>() {});
-        // 用户配置的 key-value 对 来表示 hbaseConfig
         Validate.isTrue(hbaseConfigMap != null && !hbaseConfigMap.isEmpty(), "hbaseConfig can not be empty.");
         for (Map.Entry<String, String> entry : hbaseConfigMap.entrySet()) {
-            hConfiguration.set(entry.getKey(), entry.getValue());
+            if (entry.getValue() != null) {
+                hConfiguration.set(entry.getKey(), entry.getValue());
+            }
         }
 
         try {
             H_CONNECTION = ConnectionFactory.createConnection(hConfiguration);
         }
         catch (IOException e) {
-            Hbase20xHelper.closeConnection(H_CONNECTION);
             throw AddaxException.asAddaxException(IO_ERROR, e);
         }
         return H_CONNECTION;
+    }
+
+    /** Closes and clears the shared HBase connection at job teardown. */
+    public static synchronized void closeSharedConnection()
+    {
+        if (H_CONNECTION != null) {
+            try {
+                H_CONNECTION.close();
+            }
+            catch (IOException e) {
+                LOG.warn("Failed to close shared HBase connection: {}", e.getMessage(), e);
+            }
+            finally {
+                H_CONNECTION = null;
+            }
+        }
     }
 
     /** Returns the table. */
@@ -95,19 +111,13 @@ public class Hbase20xHelper
         String userTable = configuration.getString(HBaseKey.TABLE);
         org.apache.hadoop.hbase.client.Connection hConnection = Hbase20xHelper.getHbaseConnection(hbaseConfig);
         TableName hTableName = TableName.valueOf(userTable);
-        org.apache.hadoop.hbase.client.Admin admin = null;
-        org.apache.hadoop.hbase.client.Table hTable;
-        try {
-            admin = hConnection.getAdmin();
+        try (Admin admin = hConnection.getAdmin()) {
             Hbase20xHelper.checkHbaseTable(admin, hTableName);
-            hTable = hConnection.getTable(hTableName);
+            return hConnection.getTable(hTableName);
         }
         catch (IOException e) {
-            Hbase20xHelper.closeAdmin(admin);
-            Hbase20xHelper.closeConnection(hConnection);
             throw AddaxException.asAddaxException(IO_ERROR, e);
         }
-        return hTable;
     }
 
     /** Returns the regionlocator. */
@@ -117,19 +127,13 @@ public class Hbase20xHelper
         String userTable = configuration.getString(HBaseKey.TABLE);
         org.apache.hadoop.hbase.client.Connection hConnection = Hbase20xHelper.getHbaseConnection(hbaseConfig);
         TableName hTableName = TableName.valueOf(userTable);
-        org.apache.hadoop.hbase.client.Admin admin = null;
-        RegionLocator regionLocator;
-        try {
-            admin = hConnection.getAdmin();
+        try (Admin admin = hConnection.getAdmin()) {
             Hbase20xHelper.checkHbaseTable(admin, hTableName);
-            regionLocator = hConnection.getRegionLocator(hTableName);
+            return hConnection.getRegionLocator(hTableName);
         }
         catch (IOException e) {
-            Hbase20xHelper.closeAdmin(admin);
-            Hbase20xHelper.closeConnection(hConnection);
             throw AddaxException.asAddaxException(IO_ERROR, e);
         }
-        return regionLocator;
     }
 
     /** Closeconnection. */
@@ -211,7 +215,7 @@ public class Hbase20xHelper
     public static byte[] convertUserStartRowkey(Configuration configuration)
     {
         String startRowkey = configuration.getString(HBaseKey.START_ROW_KEY);
-        if (StringUtils.isBlank(startRowkey)) {
+        if (StringUtils.isEmpty(startRowkey)) {
             return HConstants.EMPTY_BYTE_ARRAY;
         }
         else {
@@ -224,7 +228,7 @@ public class Hbase20xHelper
     public static byte[] convertUserEndRowkey(Configuration configuration)
     {
         String endRowkey = configuration.getString(HBaseKey.END_ROW_KEY);
-        if (StringUtils.isBlank(endRowkey)) {
+        if (StringUtils.isEmpty(endRowkey)) {
             return HConstants.EMPTY_BYTE_ARRAY;
         }
         else {
@@ -243,7 +247,7 @@ public class Hbase20xHelper
     public static byte[] convertInnerStartRowkey(Configuration configuration)
     {
         String startRowkey = configuration.getString(HBaseKey.START_ROW_KEY);
-        if (StringUtils.isBlank(startRowkey)) {
+        if (StringUtils.isEmpty(startRowkey)) {
             return HConstants.EMPTY_BYTE_ARRAY;
         }
 
@@ -254,7 +258,7 @@ public class Hbase20xHelper
     public static byte[] convertInnerEndRowkey(Configuration configuration)
     {
         String endRowkey = configuration.getString(HBaseKey.END_ROW_KEY);
-        if (StringUtils.isBlank(endRowkey)) {
+        if (StringUtils.isEmpty(endRowkey)) {
             return HConstants.EMPTY_BYTE_ARRAY;
         }
 
@@ -345,7 +349,8 @@ public class Hbase20xHelper
                 familyQualifier = StringUtils.join(cfAndQualifier[0].trim(), ":", cfAndQualifier[1].trim());
             }
             else {
-                familyQualifier = columnName.trim();
+                // Normalize case (e.g. "ROWKEY" -> "rowkey") so MultiVersionTask lookups match
+                familyQualifier = HBaseConstant.ROWKEY_FLAG;
             }
 
             HashMap<String, String> typeAndFormat = new HashMap<String, String>();
@@ -398,12 +403,6 @@ public class Hbase20xHelper
 
             byte[] regionStartKey = regionRanges.getFirst()[i];
             byte[] regionEndKey = regionRanges.getSecond()[i];
-
-            if (Bytes.compareTo(regionEndKey, HConstants.EMPTY_BYTE_ARRAY) == 0
-                    && (endRowkeyByte.length != 0 && (Bytes.compareTo(
-                    regionStartKey, endRowkeyByte) > 0))) {
-                continue;
-            }
 
             if ((Bytes.compareTo(regionEndKey, HConstants.EMPTY_BYTE_ARRAY) != 0)
                     && (Bytes.compareTo(startRowkeyByte, regionEndKey) >= 0)) {
@@ -486,7 +485,7 @@ public class Hbase20xHelper
 
         String encoding = originalConfig.getString(HBaseKey.ENCODING, HBaseConstant.DEFAULT_ENCODING);
         if (!Charset.isSupported(encoding)) {
-            throw AddaxException.asAddaxException(ILLEGAL_VALUE, String.format("The encoding '" + encoding + "' is not supported."));
+            throw AddaxException.asAddaxException(ILLEGAL_VALUE, "The encoding '" + encoding + "' is not supported.");
         }
         originalConfig.set(HBaseKey.ENCODING, encoding);
         // 处理 range 的配置
@@ -530,10 +529,13 @@ public class Hbase20xHelper
                 break;
             }
             case MULTI_VERSION_FIXED_COLUMN: {
-                // multiVersionFixedColumn 模式需要配置 maxVersion
                 checkMaxVersion(originalConfig, mode);
 
-                Hbase20xHelper.parseColumnOfMultiversionMode(column);
+                Map<String, HashMap<String, String>> parsed = Hbase20xHelper.parseColumnOfMultiversionMode(column);
+                if (!parsed.containsKey(HBaseConstant.ROWKEY_FLAG)) {
+                    throw AddaxException.asAddaxException(REQUIRED_VALUE,
+                            "The column configuration must include a '" + HBaseConstant.ROWKEY_FLAG + "' entry in " + mode + " mode");
+                }
                 break;
             }
             default:

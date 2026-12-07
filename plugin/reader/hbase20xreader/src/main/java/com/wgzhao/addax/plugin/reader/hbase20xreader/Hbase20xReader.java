@@ -28,9 +28,11 @@ import com.wgzhao.addax.core.util.Configuration;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.util.List;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.ILLEGAL_VALUE;
+import static com.wgzhao.addax.core.spi.ErrorCode.IO_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.RUNTIME_ERROR;
 
 /**
@@ -62,7 +64,7 @@ public class Hbase20xReader
         @Override
         public void destroy()
         {
-            //
+            Hbase20xHelper.closeSharedConnection();
         }
     }
 
@@ -112,8 +114,14 @@ public class Hbase20xReader
                 try {
                     fetchOK = this.hbaseTaskProxy.fetchLine(record);
                 }
+                catch (IOException e) {
+                    throw AddaxException.asAddaxException(IO_ERROR, "Failed to read next HBase row", e);
+                }
+                catch (AddaxException e) {
+                    throw e;
+                }
                 catch (Exception e) {
-                    LOG.info("Exception", e);
+                    LOG.warn("Dirty HBase record encountered: {}", e.getMessage());
                     super.getTaskPluginCollector().collectDirtyRecord(record, e);
                     record = recordSender.createRecord();
                     continue;

@@ -115,12 +115,14 @@ public abstract class HbaseAbstractTask
             result = resultScanner.next();
         }
         catch (IOException e) {
+            Hbase20xHelper.closeResultScanner(resultScanner);
             if (lastResult != null) {
-                this.scan.withStopRow(lastResult.getRow());
+                // Resume strictly after the last successfully delivered row
+                this.scan.withStartRow(lastResult.getRow(), false);
             }
             resultScanner = this.htable.getScanner(scan);
             result = resultScanner.next();
-            if (lastResult != null && Bytes.equals(lastResult.getRow(), result.getRow())) {
+            if (result != null && lastResult != null && Bytes.equals(lastResult.getRow(), result.getRow())) {
                 result = resultScanner.next();
             }
         }
@@ -139,7 +141,7 @@ public abstract class HbaseAbstractTask
                 column = new BoolColumn(ArrayUtils.isEmpty(byteArray) ? null : Bytes.toBoolean(byteArray));
                 break;
             case SHORT:
-                column = new LongColumn(ArrayUtils.isEmpty(byteArray) ? null : String.valueOf(Bytes.toShort(byteArray)));
+                column = ArrayUtils.isEmpty(byteArray) ? new LongColumn((Long) null) : new LongColumn((long) Bytes.toShort(byteArray));
                 break;
             case INT:
                 column = new LongColumn(ArrayUtils.isEmpty(byteArray) ? null : Bytes.toInt(byteArray));
@@ -160,8 +162,9 @@ public abstract class HbaseAbstractTask
                 column = new StringColumn(ArrayUtils.isEmpty(byteArray) ? null : Bytes.toStringBinary(byteArray));
                 break;
             case DATE:
-                String dateValue = Bytes.toStringBinary(byteArray);
-                column = new DateColumn(ArrayUtils.isEmpty(byteArray) ? null : DateUtils.parseDate(dateValue, dateformat));
+                column = ArrayUtils.isEmpty(byteArray)
+                        ? new DateColumn()
+                        : new DateColumn(DateUtils.parseDate(Bytes.toStringBinary(byteArray), dateformat));
                 break;
             default:
                 throw AddaxException.asAddaxException(ILLEGAL_VALUE, "The column type '" + columnType + "' is not supported");
