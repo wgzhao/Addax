@@ -265,6 +265,7 @@ In CI the whole work directory is uploaded as the `e2e-logs` artifact on failure
 | 210_driver_isolation | mysqlreader | mysqlwriter | the reader's `connection.driver` must not leak into the writer (deprecated Connector/J shim load count) |
 | 220_mysql_split_nullable_pk | mysqlreader | mysqlwriter | nullable `splitPk` with NULL rows: `IS NULL` slice, `where` containing OR, MIN/MAX stays aggregate-free |
 | 260_hdfsreader_roundtrip | streamreader + hdfsreader | hdfswriter | parquet and ORC round-trip on `file:///`: decimal, date, timestamp, boolean, array, map, type aliases, `column: ["*"]` |
+| 270_txtfile_reader | txtfilereader | txtfilewriter | `column.name` over a quoted header, four files on two channels, single path ending in `]`, gzip, regex-metachar delimiter |
 
 The fixture behind all of them is six rows carrying the values that readers and writers
 actually get wrong: CJK, an embedded delimiter and double quote, a backslash, leading

@@ -1,0 +1,2 @@
+Smith, John|10
+Doe, Jane|20
