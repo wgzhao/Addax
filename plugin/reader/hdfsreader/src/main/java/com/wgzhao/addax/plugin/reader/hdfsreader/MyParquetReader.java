@@ -21,6 +21,7 @@ package com.wgzhao.addax.plugin.reader.hdfsreader;
 
 import com.alibaba.fastjson2.JSONArray;
 import com.alibaba.fastjson2.JSONObject;
+import com.alibaba.fastjson2.JSONWriter;
 import com.google.common.primitives.Ints;
 import com.google.common.primitives.Longs;
 import com.wgzhao.addax.core.element.BoolColumn;
@@ -353,7 +354,9 @@ public class MyParquetReader
                 object.put(key, getPrimitiveColumn(keyValue, plan.valueType(), 1, 0).getRawData());
             }
         }
-        return new StringColumn(object.toString());
+        // WriteNulls keeps a null entry in the map; the default writer drops it, which would
+        // silently lose a key the file holds
+        return new StringColumn(object.toString(JSONWriter.Feature.WriteNulls));
     }
 
     private Column getPrimitiveColumn(Group group, JavaType type, int fieldIndex, int valueIndex)
