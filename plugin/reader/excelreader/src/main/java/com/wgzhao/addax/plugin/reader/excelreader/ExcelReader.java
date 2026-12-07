@@ -86,7 +86,7 @@ public class ExcelReader
             LOG.debug("Begin to split...");
             List<Configuration> readerSplitConfigs = new ArrayList<>();
 
-            int splitNumber = Math.min(this.sourceFiles.size(), Math.max(adviceNumber, 1));
+            int splitNumber = Math.min(this.sourceFiles.size(), adviceNumber);
 
             List<List<String>> splitSourceFiles = FileHelper.splitSourceFiles(this.sourceFiles, splitNumber);
             for (List<String> files : splitSourceFiles) {

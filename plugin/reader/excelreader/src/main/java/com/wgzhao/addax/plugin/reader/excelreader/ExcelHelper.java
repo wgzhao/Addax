@@ -27,7 +27,6 @@ import com.wgzhao.addax.core.element.DoubleColumn;
 import com.wgzhao.addax.core.element.LongColumn;
 import com.wgzhao.addax.core.element.Record;
 import com.wgzhao.addax.core.element.StringColumn;
-import com.wgzhao.addax.core.exception.AddaxException;
 import org.apache.poi.ss.usermodel.DateUtil;
 import org.apache.poi.util.LocaleUtil;
 import org.slf4j.Logger;
@@ -41,8 +40,6 @@ import java.nio.file.Path;
 import java.util.Optional;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
-
-import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
 
 /**
  * What both Excel readers share: which rows to drop, how wide a record is, and how a cell becomes
@@ -87,28 +84,17 @@ abstract class ExcelHelper
     }
 
     /**
-     * Open the file with the reader that matches its content: xlsx is a zip and is read with the
-     * event model, xls is an OLE2 container and is read with the user model, which is affordable
-     * there because the format stops at 65536 rows.
+     * Open the file with the reader that matches its magic bytes, or return empty when it is not
+     * an Excel workbook: xlsx is a zip and is read with the event model, xls is an OLE2 container
+     * and is read with the user model, which is affordable there because the format stops at 65536
+     * rows. A directory scan may pick up non-workbook files alongside workbooks, which must not
+     * fail the job.
      *
-     * @param file the file to read
+     * @param file the file to inspect and open
      * @param options the settings the record layout depends on
-     * @return the reader for that file
+     * @return the reader for that file, or empty when the file does not start with a workbook magic
      * @throws IOException when the file cannot be read
      */
-    static ExcelHelper open(Path file, Options options)
-            throws IOException
-    {
-        byte[] magic = magic(file);
-        if (isZip(magic)) {
-            return new XlsxStreamHelper(file, options);
-        }
-        if (isOle2(magic)) {
-            return new XlsDomHelper(file, options);
-        }
-        throw AddaxException.asAddaxException(CONFIG_ERROR, file + " is neither an xls nor an xlsx file");
-    }
-
     static Optional<ExcelHelper> openIfExcel(Path file, Options options)
             throws IOException
     {
@@ -120,21 +106,6 @@ abstract class ExcelHelper
             return Optional.of(new XlsDomHelper(file, options));
         }
         return Optional.empty();
-    }
-
-    /**
-     * Whether a file looks like an Excel workbook. A directory scan picks up whatever lies next to
-     * the workbooks, and a text file among them must not fail the job.
-     *
-     * @param file the file to inspect
-     * @return true when the file starts with a workbook magic
-     * @throws IOException when the file cannot be read
-     */
-    static boolean isExcel(Path file)
-            throws IOException
-    {
-        byte[] magic = magic(file);
-        return isZip(magic) || isOle2(magic);
     }
 
     /**
