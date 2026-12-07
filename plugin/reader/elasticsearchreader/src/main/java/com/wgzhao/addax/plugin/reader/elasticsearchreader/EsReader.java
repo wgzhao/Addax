@@ -27,6 +27,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import com.google.gson.reflect.TypeToken;
 import com.wgzhao.addax.core.element.BoolColumn;
 import com.wgzhao.addax.core.element.BytesColumn;
@@ -61,6 +62,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.EXECUTE_FAIL;
@@ -87,6 +89,8 @@ public class EsReader
         @Override
         public void prepare()
         {
+            String indexName = ESKey.getIndexName(conf);
+            log.info("index:[{}]", indexName);
             ESClient esClient = new ESClient();
             esClient.createClient(ESKey.getEndpoint(conf),
                     ESKey.getAccessID(conf),
@@ -95,16 +99,15 @@ public class EsReader
                     300000,
                     false,
                     false);
-
-            String indexName = ESKey.getIndexName(conf);
-            log.info("index:[{}]", indexName);
             try {
                 esClient.checkIndexExists(indexName);
             }
             catch (Exception ex) {
-                throw AddaxException.asAddaxException(CONFIG_ERROR, ex.toString());
+                throw AddaxException.asAddaxException(CONFIG_ERROR, ex.getMessage(), ex);
             }
-            esClient.closeJestClient();
+            finally {
+                esClient.closeJestClient();
+            }
         }
 
         @Override
@@ -161,6 +164,8 @@ public class EsReader
     {
         private static final Logger log = LoggerFactory.getLogger(Task.class);
         private static final Type SOURCE_TYPE = new TypeToken<Map<String, Object>>() {}.getType();
+        // Omit null members inside nested JsonObjects and disable HTML escaping to match fastjson2's JSON.toJSONString()
+        private static final Gson JSON_SERIALIZER = new GsonBuilder().disableHtmlEscaping().create();
         private final OgnlContext ognlContext = new OgnlContext(null, null, new DefaultMemberAccess(true));
         ESClient esClient = null;
         Gson gson = null;
@@ -292,47 +297,71 @@ public class EsReader
                 return;
             }
 
-            // A scroll is latency bound: every page costs a round trip plus the conversion of
-            // the page. Fetching the next page on a background thread while the current one is
-            // being converted overlaps the two, and only one request is ever in flight.
-            ExecutorService fetcher = Executors.newSingleThreadExecutor(r -> {
-                Thread thread = new Thread(r, "es-scroll-fetch");
-                thread.setDaemon(true);
-                return thread;
-            });
+            // Background scroll prefetch requires a thread-safe connection manager (multiThread=true);
+            // when multiThread=false Jest uses BasicHttpClientConnectionManager which rejects concurrent use.
+            boolean prefetch = ESKey.isMultiThread(conf);
+            ExecutorService fetcher = prefetch
+                    ? Executors.newSingleThreadExecutor(r -> {
+                        Thread thread = new Thread(r, "es-scroll-fetch");
+                        thread.setDaemon(true);
+                        return thread;
+                    })
+                    : null;
             long total = 0;
             long pages = 0;
+            Future<JestResult> inFlight = null;
             try {
-                Future<JestResult> inFlight = null;
                 while (true) {
                     // elasticsearch may hand out a new scroll id with every page; use the latest
                     String nextScrollId = scrollIdOf(page);
                     if (nextScrollId != null) {
                         scrollId = nextScrollId;
                     }
-                    // issue the next request before converting this page, so the wait for it
-                    // overlaps with the conversion
-                    if (hitCount(page) > 0) {
+                    boolean hasHits = hitCount(page) > 0;
+                    if (hasHits && fetcher != null) {
                         final String requestScrollId = scrollId;
                         inFlight = fetcher.submit(() -> esClient.scroll(requestScrollId, this.scroll));
                     }
 
                     total += transportPage(recordSender, allResultPerfRecord, page);
 
-                    if (inFlight == null) {
+                    if (!hasHits) {
                         // the page just converted was empty: the scroll is exhausted
                         break;
                     }
                     pages++;
                     queryPerfRecord.start();
-                    page = await(inFlight);
+                    if (fetcher != null) {
+                        page = await(inFlight);
+                        inFlight = null;
+                    }
+                    else {
+                        try {
+                            page = esClient.scroll(scrollId, this.scroll);
+                        }
+                        catch (Exception e) {
+                            throw AddaxException.asAddaxException(EXECUTE_FAIL, e);
+                        }
+                    }
                     queryPerfRecord.end();
-                    inFlight = null;
                     checkSucceeded(page, "scroll");
                 }
             }
             finally {
-                fetcher.shutdownNow();
+                if (inFlight != null) {
+                    inFlight.cancel(true);
+                }
+                if (fetcher != null) {
+                    fetcher.shutdownNow();
+                    try {
+                        if (!fetcher.awaitTermination(5, TimeUnit.SECONDS)) {
+                            log.warn("scroll prefetch thread did not terminate within 5s before clearing scroll[{}]", scrollId);
+                        }
+                    }
+                    catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
                 esClient.clearScroll(scrollId);
             }
             log.info("index[{}] read finished: {} records in {} scroll pages", index, total, pages);
@@ -416,12 +445,90 @@ public class EsReader
                     // the query excluded _source, there is nothing to convert
                     continue;
                 }
-                Map<String, Object> recordMap = gson.fromJson(source, SOURCE_TYPE);
-                if (recordMap != null && transportOneRecord(recordSender, recordMap)) {
-                    sent++;
+                if (filterExpression == null && source.isJsonObject()) {
+                    // Without an OGNL filter, read fields directly from JsonObject to skip LinkedTreeMap allocation
+                    if (transportJsonObject(recordSender, source.getAsJsonObject())) {
+                        sent++;
+                    }
+                }
+                else {
+                    Map<String, Object> recordMap = gson.fromJson(source, SOURCE_TYPE);
+                    if (recordMap != null && transportOneRecord(recordSender, recordMap)) {
+                        sent++;
+                    }
                 }
             }
             return sent;
+        }
+
+        private boolean transportJsonObject(RecordSender recordSender, JsonObject source)
+        {
+            if (allJsonValuesNull(source)) {
+                return false;
+            }
+            Record record = recordSender.createRecord();
+            StringBuilder reasons = null;
+            for (String col : column) {
+                try {
+                    record.addColumn(getColumnFromJson(source.get(col)));
+                }
+                catch (Exception e) {
+                    if (reasons == null) {
+                        reasons = new StringBuilder();
+                    }
+                    else {
+                        reasons.append("; ");
+                    }
+                    reasons.append("column[").append(col).append("]: ").append(e.getMessage());
+                }
+            }
+            if (reasons != null) {
+                getTaskPluginCollector().collectDirtyRecord(record, reasons.toString());
+                return false;
+            }
+            recordSender.sendToWriter(record);
+            return true;
+        }
+
+        private static boolean allJsonValuesNull(JsonObject source)
+        {
+            for (Map.Entry<String, JsonElement> entry : source.entrySet()) {
+                JsonElement val = entry.getValue();
+                if (val != null && !val.isJsonNull()) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static Column getColumnFromJson(JsonElement element)
+        {
+            if (element == null || element.isJsonNull()) {
+                return new StringColumn();
+            }
+            if (element.isJsonPrimitive()) {
+                JsonPrimitive primitive = element.getAsJsonPrimitive();
+                if (primitive.isString()) {
+                    return new StringColumn(primitive.getAsString());
+                }
+                if (primitive.isBoolean()) {
+                    return new BoolColumn(primitive.getAsBoolean());
+                }
+                if (primitive.isNumber()) {
+                    String numStr = primitive.getAsString();
+                    if (numStr.indexOf('.') >= 0 || numStr.indexOf('e') >= 0 || numStr.indexOf('E') >= 0) {
+                        double d = Double.parseDouble(numStr);
+                        return new DoubleColumn(Double.isFinite(d) ? BigDecimal.valueOf(d) : new BigDecimal(numStr));
+                    }
+                    try {
+                        return new LongColumn(Long.parseLong(numStr));
+                    }
+                    catch (NumberFormatException e) {
+                        return new DoubleColumn(new BigDecimal(numStr));
+                    }
+                }
+            }
+            return new StringColumn(JSON_SERIALIZER.toJson(element));
         }
 
         /**
@@ -435,19 +542,22 @@ public class EsReader
                 return false;
             }
             Record record = recordSender.createRecord();
-            StringBuilder reasons = new StringBuilder();
+            StringBuilder reasons = null;
             for (String col : column) {
                 try {
                     record.addColumn(getColumn(recordMap.get(col)));
                 }
                 catch (Exception e) {
-                    if (reasons.length() > 0) {
+                    if (reasons == null) {
+                        reasons = new StringBuilder();
+                    }
+                    else {
                         reasons.append("; ");
                     }
                     reasons.append("column[").append(col).append("]: ").append(e.getMessage());
                 }
             }
-            if (reasons.length() > 0) {
+            if (reasons != null) {
                 // a partially built record is not sent to the writer, matching the other readers
                 getTaskPluginCollector().collectDirtyRecord(record, reasons.toString());
                 return false;
@@ -567,7 +677,9 @@ public class EsReader
         public void destroy()
         {
             log.debug("============elasticsearch reader taskGroup[{}] taskId[{}] destroy=================", getTaskGroupId(), getTaskId());
-            esClient.closeJestClient();
+            if (esClient != null) {
+                esClient.closeJestClient();
+            }
         }
     }
 }

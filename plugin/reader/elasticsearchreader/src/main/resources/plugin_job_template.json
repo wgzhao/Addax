@@ -3,7 +3,7 @@
   "parameter": {
     "endpoint": "http://127.0.0.1:9200",
     "accessId": "",
-    "accesskey": "",
+    "accessKey": "",
     "index": "test-1",
     "searchType": "dfs_query_then_fetch",
     "headers": {},

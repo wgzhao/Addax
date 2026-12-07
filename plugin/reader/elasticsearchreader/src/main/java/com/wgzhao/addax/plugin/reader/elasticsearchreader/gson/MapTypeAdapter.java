@@ -114,7 +114,8 @@ public class MapTypeAdapter
     private static Object readNumber(String numberStr)
     {
         if (numberStr.indexOf('.') >= 0 || numberStr.indexOf('e') >= 0 || numberStr.indexOf('E') >= 0) {
-            return Double.parseDouble(numberStr);
+            double d = Double.parseDouble(numberStr);
+            return Double.isFinite(d) ? d : new BigDecimal(numberStr);
         }
         try {
             long value = Long.parseLong(numberStr);
