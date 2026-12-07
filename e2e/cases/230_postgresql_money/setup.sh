@@ -5,8 +5,10 @@
 #
 # Official postgres:16 images only generate en_US.UTF-8 by default; generate
 # de_DE.UTF-8 inside the container when missing so CI always exercises the
-# comma-decimal path. Against an external PostgreSQL without de_DE.utf8, skip
-# instead of failing the suite.
+# comma-decimal path. A managed container that cannot provide the locale is a
+# broken test environment, not a missing optional dependency, so it fails the
+# case instead of skipping it. Only a server the suite does not run (no selected
+# runtime) is allowed to skip.
 ensure_de_locale() {
     if db_exec postgres "SET lc_monetary = 'de_DE.utf8';" >/dev/null 2>&1; then
         return 0
@@ -14,16 +16,23 @@ ensure_de_locale() {
     if [ -n "${E2E_RUNTIME:-}" ] && rt_is_running "$POSTGRES_CONTAINER"; then
         rt exec "$POSTGRES_CONTAINER" sh -c \
             'grep -qx "de_DE.UTF-8 UTF-8" /etc/locale.gen || echo "de_DE.UTF-8 UTF-8" >> /etc/locale.gen; locale-gen' \
-            >/dev/null 2>&1 </dev/null || true
-        if db_exec postgres "SET lc_monetary = 'de_DE.utf8';" >/dev/null 2>&1; then
-            return 0
-        fi
+            >/dev/null 2>&1 </dev/null ||
+            die "failed to generate the de_DE.UTF-8 locale in $POSTGRES_CONTAINER"
+        # A running server keeps the locale archive it mapped at first use; restart
+        # so the freshly generated de_DE.utf8 becomes visible to setlocale.
+        rt stop "$POSTGRES_CONTAINER" >/dev/null 2>&1 &&
+            rt start "$POSTGRES_CONTAINER" >/dev/null 2>&1 &&
+            db_wait postgres ||
+            die "failed to restart $POSTGRES_CONTAINER after generating the de_DE.UTF-8 locale"
+        db_exec postgres "SET lc_monetary = 'de_DE.utf8';" >/dev/null 2>&1 ||
+            die "the generated de_DE.utf8 locale is still unusable in $POSTGRES_CONTAINER"
+        return 0
     fi
     return 1
 }
 
 if ! ensure_de_locale; then
-    log "de_DE.utf8 locale is not available in postgres, skipping"
+    log "de_DE.utf8 locale is not available on the postgres server, skipping"
     exit 77
 fi
 
@@ -72,6 +81,7 @@ BEGIN
     END IF;
 END
 \$\$;
-ALTER ROLE e2e_money_de WITH LOGIN PASSWORD '${POSTGRES_PASSWORD}' SET lc_monetary = 'de_DE.utf8';
+ALTER ROLE e2e_money_de WITH LOGIN PASSWORD '${POSTGRES_PASSWORD}';
+ALTER ROLE e2e_money_de SET lc_monetary = 'de_DE.utf8';
 GRANT USAGE ON SCHEMA public TO e2e_money_de;
 GRANT SELECT ON e2e_money_src TO e2e_money_de;"
