@@ -1,0 +1,62 @@
+{
+  "job": {
+    "setting": {
+      "speed": {
+        "channel": 2
+      },
+      "errorLimit": {
+        "record": 0
+      }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "postgresqlreader",
+          "parameter": {
+            "username": "e2e_money_de",
+            "password": "${postgres_password}",
+            "column": [
+              "id",
+              "label",
+              "amt1",
+              "amt2"
+            ],
+            "splitPk": "id",
+            "connection": {
+              "table": [
+                "e2e_money_src"
+              ],
+              "jdbcUrl": [
+                "${postgres_jdbc_url}"
+              ],
+              "fetchSize": 1024
+            }
+          }
+        },
+        "writer": {
+          "name": "postgresqlwriter",
+          "parameter": {
+            "username": "${postgres_user}",
+            "password": "${postgres_password}",
+            "writeMode": "insert",
+            "column": [
+              "id",
+              "label",
+              "amt1",
+              "amt2"
+            ],
+            "preSql": [
+              "delete from @table"
+            ],
+            "connection": {
+              "table": [
+                "e2e_money_dst_de"
+              ],
+              "jdbcUrl": "${postgres_jdbc_url}"
+            }
+          }
+        }
+      }
+    ]
+  }
+}
