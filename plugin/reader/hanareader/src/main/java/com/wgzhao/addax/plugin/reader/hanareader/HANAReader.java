@@ -21,13 +21,13 @@ package com.wgzhao.addax.plugin.reader.hanareader;
 
 import com.wgzhao.addax.core.base.Key;
 import com.wgzhao.addax.core.base.Constant;
+import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordSender;
+import com.wgzhao.addax.core.spi.ErrorCode;
 import com.wgzhao.addax.core.spi.Reader;
 import com.wgzhao.addax.core.util.Configuration;
 import com.wgzhao.addax.rdbms.reader.CommonRdbmsReader;
 import com.wgzhao.addax.rdbms.util.DataBaseType;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.util.List;
 
@@ -42,8 +42,6 @@ public class HANAReader
     public static class Job
             extends Reader.Job
     {
-        private static final Logger LOG = LoggerFactory.getLogger(Job.class);
-
         private Configuration originalConfig = null;
         private CommonRdbmsReader.Job commonRdbmsReaderJob;
 
@@ -52,8 +50,11 @@ public class HANAReader
         {
             this.originalConfig = getPluginJobConf();
 
-            Integer fetchSize = this.originalConfig.getInt(Key.FETCH_SIZE, Constant.DEFAULT_FETCH_SIZE);
-
+            int fetchSize = this.originalConfig.getInt(Key.FETCH_SIZE, Constant.DEFAULT_FETCH_SIZE);
+            if (fetchSize < 1) {
+                throw AddaxException.asAddaxException(ErrorCode.ILLEGAL_VALUE,
+                        "The value of fetchSize [" + fetchSize + "] in HANAReader can not be less than 1.");
+            }
             this.originalConfig.set(Key.FETCH_SIZE, fetchSize);
 
             this.commonRdbmsReaderJob = new CommonRdbmsReader.Job(DATABASE_TYPE);
