@@ -71,6 +71,12 @@ public class SqlServerReader
         }
 
         @Override
+        public void preCheck()
+        {
+            this.commonRdbmsReaderJob.preCheck(this.originalConfig, DATABASE_TYPE);
+        }
+
+        @Override
         public List<Configuration> split(int adviceNumber)
         {
             return this.commonRdbmsReaderJob.split(this.originalConfig, adviceNumber);
@@ -103,15 +109,30 @@ public class SqlServerReader
             this.readerSliceConfig = getPluginJobConf();
             this.commonRdbmsReaderTask = new CommonRdbmsReader.Task(DATABASE_TYPE, getTaskGroupId(), getTaskId())
             {
+                private ResultSetMetaData cachedMetaData;
+                private boolean[] cachedIsImage;
+
                 @Override
                 protected Column createColumn(ResultSet rs, ResultSetMetaData metaData, int i)
                         throws SQLException, UnsupportedEncodingException
                 {
-                    if (metaData.getColumnType(i) == -151) {
+                    if (cachedMetaData != metaData) {
+                        int columnCount = metaData.getColumnCount();
+                        boolean[] isImage = new boolean[columnCount + 1];
+                        for (int k = 1; k <= columnCount; k++) {
+                            if (columnType(metaData, k) == Types.OTHER && "image".equals(metaData.getColumnTypeName(k))) {
+                                isImage[k] = true;
+                            }
+                        }
+                        cachedIsImage = isImage;
+                        cachedMetaData = metaData;
+                    }
+
+                    if (columnType(metaData, i) == -151) {
                         // compatible with old version SQLServer datetime type
                         return new TimestampColumn(rs.getTimestamp(i));
                     }
-                    if (metaData.getColumnType(i) == Types.OTHER && "image".equals(metaData.getColumnTypeName(i))) {
+                    if (cachedIsImage[i]) {
                         return new BytesColumn(rs.getBytes(i));
                     }
                     return super.createColumn(rs, metaData, i);
