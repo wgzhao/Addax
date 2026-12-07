@@ -1,0 +1,6 @@
+"O""Brien, Pat"|3|30
+Doe, Jane|2|20
+Smith, John|1|10
+Vega, Ada|5|50
+plain two|6|60
+plain|4|40

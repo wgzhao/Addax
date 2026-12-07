@@ -1,0 +1,42 @@
+{
+  "job": {
+    "setting": {
+      "speed": { "channel": 2 },
+      "errorLimit": { "record": 0 }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "txtfilereader",
+          "parameter": {
+            "path": [
+              "${e2e_case_work}/in/part1.csv",
+              "${e2e_case_work}/in/part2.csv",
+              "${e2e_case_work}/in/part3.csv",
+              "${e2e_case_work}/in/part4.csv"
+            ],
+            "encoding": "UTF-8",
+            "fieldDelimiter": ",",
+            "skipHeader": true,
+            "column": [
+              { "name": "full name", "type": "string" },
+              { "name": "id", "type": "string" },
+              { "name": "amount", "type": "string" }
+            ]
+          }
+        },
+        "writer": {
+          "name": "txtfilewriter",
+          "parameter": {
+            "path": "${e2e_out_dir}",
+            "fileName": "named",
+            "fileFormat": "csv",
+            "writeMode": "truncate",
+            "fieldDelimiter": "|",
+            "encoding": "UTF-8"
+          }
+        }
+      }
+    ]
+  }
+}
