@@ -28,6 +28,7 @@ import com.wgzhao.addax.rdbms.util.DataBaseType;
 import com.wgzhao.addax.rdbms.writer.CommonRdbmsWriter;
 
 import java.util.List;
+import java.util.Locale;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.ILLEGAL_VALUE;
 
@@ -51,7 +52,7 @@ public class SqlServerWriter
 
             String writeMode = this.originalConfig.getString(Key.WRITE_MODE);
             if (null != writeMode) {
-                if (!"insert".equalsIgnoreCase(writeMode) && !writeMode.startsWith("update")) {
+                if (!"insert".equalsIgnoreCase(writeMode) && !writeMode.toLowerCase(Locale.ROOT).startsWith("update")) {
                     throw AddaxException.asAddaxException(ILLEGAL_VALUE,
                             String.format("The writeMode '%s' is illegal, Only insert, update are supported.", writeMode));
                 }
