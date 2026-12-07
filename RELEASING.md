@@ -34,7 +34,7 @@ A release is a "maintenance release": dependency/CVE updates and bug fixes, no n
    ```
    The last commit should be intentional — do not release with unrelated unmerged work on the branch.
 
-   Add `release-notes/<version>.md` (the English notes first, then a `---` line, then the Chinese version) and commit it **before** tagging. The release workflow publishes the English section as the GitHub Release body; without the file it falls back to a generic blurb plus the `git log` list since the previous tag.
+   Add `release-notes/<version>.md` (the English notes first, then a `---` line, then the Chinese version) and commit it **before** tagging. The release workflow publishes the whole file as the GitHub Release body, so the release page carries both languages; without the file it falls back to a generic blurb plus the `git log` list since the previous tag.
 
 2. **Prepare the release with maven-release-plugin** (batch mode, no auto-push — pushes are done manually in step 3):
    ```
@@ -71,7 +71,7 @@ A release is a "maintenance release": dependency/CVE updates and bug fixes, no n
 | `release:prepare` fails: tag already exists | A tag for this version already exists (e.g. a previous failed attempt). Delete the tag with `git tag -d <version>` and `git push origin :<version>` **only if you are sure it was never released**, then re-run. |
 | Workflow fails at Maven Central step | Sonatype staging issue or GPG signing problem. Re-run the failed job from the Actions page first; if it persists, verify `GPG_PRIVATE_KEY`/`GPG_PASS_PHRASE` and `OSSRH_*` secrets. Staging can also be dropped/confirmed manually at [s01.oss.sonatype.org](https://s01.oss.sonatype.org). |
 | Docker push fails | Registry credentials expired or rotated — update `DOCKER_USERNAME`/`DOCKER_PASSWORD` or `QUAY_USERNAME`/`QUAY_PASSWORD` secrets. |
-| Release body in GitHub looks wrong | The body is the English section of `release-notes/<version>.md` when that file is in the tagged tree, and a generic blurb plus a `git log` diff otherwise. A missing or stale file can be fixed on the GitHub Release page after the fact. |
+| Release body in GitHub looks wrong | The body is the whole `release-notes/<version>.md` (English, then Chinese) when that file is in the tagged tree, and a generic blurb plus a `git log` diff otherwise. A missing or stale file can be fixed on the GitHub Release page after the fact. |
 | `release:prepare` fails at the push step | The run may have already pushed the tag (and left remote pollution) before failing on master. Before retrying: delete the remote tag if it exists (`git ls-remote origin <version>`), `git reset --hard origin/master`, and **delete the leftover `release.properties`** — a stale one makes the next `prepare` run skip the release commit and tag the wrong tree. |
 | Tag tree has the wrong version | After `prepare`, verify before pushing: `git show <version>:pom.xml` must contain the release version (not `-SNAPSHOT`), and `git log <version>` must contain the `prepare release` commit. If not, clean up and re-run (see previous row). |
 | Maven Central step fails: `gpg: signing failed: No pinentry` | The generated `settings.xml` contains an active gpg profile that redirects the passphrase env name (`gpg.passphraseEnvName`). The deploy step env must export **both** `GPG_PASSPHRASE` and `MAVEN_GPG_PASSPHRASE` (see `maven-publish.yml`), and maven-gpg-plugin must be ≥ 3.2.0 for setup-java v6. |

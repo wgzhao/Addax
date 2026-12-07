@@ -26,7 +26,8 @@ jobs:
         run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
       # Step 3: build the release body
       # The repository convention is to commit release-notes/<version>.md before
-      # tagging; when that file exists its English section is the release body.
+      # tagging; when that file exists the whole file is the release body, so both
+      # the English and the Chinese sections are published.
       # Otherwise fall back to a generic blurb plus the git log since the last tag.
       - name: release body
         id: release_body
@@ -37,8 +38,9 @@ jobs:
 
           if [ -f "$notes_file" ]; then
             echo "Using the curated release notes in $notes_file"
-            # the files hold the English notes first, then a Chinese section after a horizontal rule
-            awk '/^---[[:space:]]*$/{exit} {print}' "$notes_file" > "$body_file"
+            # the files hold the English notes first, then a Chinese section after a horizontal rule;
+            # keep both so the release page is bilingual
+            cp "$notes_file" "$body_file"
           else
             echo "No $notes_file, falling back to the changelog since the last tag"
             response=$(curl --silent -H "Accept: application/vnd.github.v3+json" https://api.github.com/repos/wgzhao/Addax/releases/latest)
