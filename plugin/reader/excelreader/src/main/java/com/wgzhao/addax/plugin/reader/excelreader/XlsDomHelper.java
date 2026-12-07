@@ -45,7 +45,6 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
-import static com.wgzhao.addax.core.spi.ErrorCode.IO_ERROR;
 
 /**
  * Reads the xls format with the user model, where POI builds cells the reader can ask for.
@@ -104,7 +103,8 @@ final class XlsDomHelper
             throws IOException
     {
         try {
-            return WorkbookFactory.create(file.toFile());
+            // Open read-only so workbooks on read-only filesystems or 0444 permissions succeed
+            return WorkbookFactory.create(file.toFile(), null, true);
         }
         catch (EncryptedDocumentException e) {
             throw AddaxException.asAddaxException(CONFIG_ERROR,
