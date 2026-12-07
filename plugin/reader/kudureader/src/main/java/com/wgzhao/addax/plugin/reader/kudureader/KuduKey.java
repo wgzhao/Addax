@@ -19,7 +19,6 @@
 
 package com.wgzhao.addax.plugin.reader.kudureader;
 
-import com.google.common.collect.ImmutableMap;
 import com.wgzhao.addax.core.base.Key;
 import org.apache.kudu.client.KuduPredicate;
 
@@ -31,6 +30,9 @@ import java.util.Map;
 public final class KuduKey
         extends Key
 {
+    private KuduKey()
+    {
+    }
 
     /** Kudu master addresses. */
     public static final String KUDU_MASTER_ADDRESSES = "masterAddress";
@@ -54,7 +56,7 @@ public final class KuduKey
     public static final String SCAN_REQUEST_TIMEOUT = "scanTimeout";
 
     /** The "=" key. */
-    public static final Map<String, KuduPredicate.ComparisonOp> KUDU_OPERATORS = ImmutableMap.of(
+    public static final Map<String, KuduPredicate.ComparisonOp> KUDU_OPERATORS = Map.of(
             "=", KuduPredicate.ComparisonOp.EQUAL,
             ">", KuduPredicate.ComparisonOp.GREATER,
             ">=", KuduPredicate.ComparisonOp.GREATER_EQUAL,
