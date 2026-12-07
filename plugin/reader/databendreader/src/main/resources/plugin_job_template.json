@@ -1,5 +1,5 @@
 {
-  "name": "databend",
+  "name": "databendreader",
   "parameter": {
     "username": "root",
     "password": "root",
