@@ -419,12 +419,16 @@ public class JsonReader
                         }
                         record.addColumn(toColumn(plan, value));
                     }
-                    recordSender.sendToWriter(record);
-                    recordNum++;
                 }
                 catch (Exception e) {
                     getTaskPluginCollector().collectDirtyRecord(record, e);
+                    continue;
                 }
+                // Keep transport outside the conversion catch so fatal exchanger errors
+                // (e.g. SHUT_DOWN_TASK, OVER_LIMIT_ERROR) abort the task instead of being
+                // recorded as dirty rows.
+                recordSender.sendToWriter(record);
+                recordNum++;
             }
             return recordNum;
         }
@@ -517,12 +521,16 @@ public class JsonReader
                             record.addColumn(toColumn(plan, values == null ? null : values.get(i)));
                         }
                     }
-                    recordSender.sendToWriter(record);
-                    emitted++;
                 }
                 catch (Exception e) {
                     getTaskPluginCollector().collectDirtyRecord(record, e);
+                    continue;
                 }
+                // Keep transport outside the conversion catch so fatal exchanger errors
+                // (e.g. SHUT_DOWN_TASK, OVER_LIMIT_ERROR) abort the task instead of being
+                // recorded as dirty rows.
+                recordSender.sendToWriter(record);
+                emitted++;
             }
             return emitted;
         }
