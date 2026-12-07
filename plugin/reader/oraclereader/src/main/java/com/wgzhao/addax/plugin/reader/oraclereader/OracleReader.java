@@ -46,6 +46,7 @@ import static com.wgzhao.addax.core.base.Key.FETCH_SIZE;
 import static com.wgzhao.addax.core.base.Key.IS_TABLE_MODE;
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.ILLEGAL_VALUE;
+import static com.wgzhao.addax.core.spi.ErrorCode.RUNTIME_ERROR;
 
 /** Oracle Reader. */
 public class OracleReader
@@ -114,7 +115,7 @@ public class OracleReader
                 boolean isTableMode = originalConfig.getBool(IS_TABLE_MODE);
                 if (!isTableMode) {
                     throw AddaxException.asAddaxException(CONFIG_ERROR,
-                            "Only querySql mode can configure HINT, please set isTableMode to false.");
+                            "Only table mode can configure HINT, not querySql mode.");
                 }
                 HintUtil.initHintConf(DATABASE_TYPE, originalConfig);
             }
@@ -139,19 +140,24 @@ public class OracleReader
                 protected Column createColumn(ResultSet rs, ResultSetMetaData metaData, int i)
                         throws SQLException, UnsupportedEncodingException
                 {
-                    int dataType = metaData.getColumnType(i);
-                    if (dataType == Types.STRUCT) {
+                    if (columnType(metaData, i) == Types.STRUCT) {
+                        byte[] bytes = rs.getBytes(i);
+                        if (bytes == null) {
+                            return new StringColumn((String) null);
+                        }
                         try {
-                            JGeometry geom = JGeometry.load(rs.getBytes(i));
+                            JGeometry geom = JGeometry.load(bytes);
+                            if (geom == null) {
+                                return new StringColumn((String) null);
+                            }
                             return new StringColumn(convertGeometryToJson(geom));
                         }
                         catch (Exception e) {
-                            throw new RuntimeException(e);
+                            throw AddaxException.asAddaxException(RUNTIME_ERROR,
+                                    "Failed to parse Oracle SDO_GEOMETRY in column " + i + ": " + e.getMessage(), e);
                         }
                     }
-                    else {
-                        return super.createColumn(rs, metaData, i);
-                    }
+                    return super.createColumn(rs, metaData, i);
                 }
             };
             this.commonRdbmsReaderTask.init(this.readerSliceConfig);
@@ -179,24 +185,27 @@ public class OracleReader
 
         private String convertGeometryToJson(JGeometry geometry)
         {
-            // Get the type of the geometry object
             JSONArray result = new JSONArray();
             JGeometry[] geoElems = geometry.getElements();
+            if (geoElems == null) {
+                return result.toString();
+            }
             for (JGeometry geoElem : geoElems) {
                 JSONObject json = new JSONObject();
                 json.put("sdo_gtype", geoElem.getType() + 2000);
                 json.put("sdo_srid", geoElem.getSRID());
                 double[] points = geoElem.getLabelPointXYZ();
-                JSONObject pointJson = new JSONObject();
-                pointJson.put("x", points[0]);
-                pointJson.put("y", points[1]);
-                pointJson.put("z", points[2]);
-                json.put("sdo_point", pointJson);
+                if (points != null && points.length >= 3) {
+                    JSONObject pointJson = new JSONObject();
+                    pointJson.put("x", points[0]);
+                    pointJson.put("y", points[1]);
+                    pointJson.put("z", points[2]);
+                    json.put("sdo_point", pointJson);
+                }
                 json.put("sdo_elem_info", geoElem.getElemInfo());
                 json.put("sdo_ordinates", geoElem.getOrdinatesArray());
                 result.add(json);
             }
-            // Return the JSON string
             return result.toString();
         }
     }
