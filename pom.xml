@@ -1341,6 +1341,23 @@
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-dependency-plugin</artifactId>
                 <version>3.11.0</version>
+                <executions>
+                    <execution>
+                        <id>generate-deps-manifest</id>
+                        <phase>prepare-package</phase>
+                        <goals>
+                            <goal>list</goal>
+                        </goals>
+                        <configuration>
+                            <!-- Embed resolved runtime dependencies in each jar so install_plugins.sh
+                                 can fetch plugin artifacts over plain HTTP without Maven installed. -->
+                            <includeScope>runtime</includeScope>
+                            <excludeGroupIds>com.wgzhao.addax</excludeGroupIds>
+                            <sort>true</sort>
+                            <outputFile>${project.build.outputDirectory}/META-INF/addax-deps.txt</outputFile>
+                        </configuration>
+                    </execution>
+                </executions>
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
