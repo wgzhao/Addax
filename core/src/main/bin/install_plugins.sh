@@ -18,7 +18,9 @@
 #  under the License.
 #
 
-# install plugins from Maven repositories
+# Install or upgrade Addax plugins directly from Maven HTTP repositories
+# using the dependency manifest embedded in plugin jars (Addax >= 6.4.2),
+# without requiring Maven to be installed on the host.
 
 set -u
 set -o pipefail
@@ -29,18 +31,21 @@ SCRIPT_PATH="$({
 })"
 
 ADDAX_HOME="$(dirname "$SCRIPT_PATH")"
+MIN_SUPPORTED_VERSION="6.4.2"
+MANIFEST_ENTRY="META-INF/addax-deps.txt"
+
 VERSION=""
 OFFLINE=0
 FORCE=0
-MAVEN_CMD=""
+VERIFY=1
+JOBS=4
+USER_REPOS=()
+REPOS=()
+
 JAR_CMD=""
 UNZIP_CMD=""
-MAVEN_BOOTSTRAP_VERSION="3.9.9"
-MAVEN_QUIET=1
-MAVEN_STRICT=0
-if [ -t 2 ]; then
-    MAVEN_QUIET=0
-fi
+SHA1_TOOL=""
+SHA256_TOOL=""
 
 PLUGINS=()
 INSTALLED=0
@@ -50,11 +55,11 @@ FAILED_LIST=""
 
 STAGE_DIR=""
 TMP_DIR=""
-MAVEN_TMP_DIR=""
 LOCK_DIR=""
 LOCK_OWNED=0
 REPLACE_TARGET=""
 REPLACE_BACKUP=""
+ACTIVE_PIDS=()
 
 err() {
     printf '%s\n' "$*" >&2
@@ -66,15 +71,31 @@ warn() {
 
 usage() {
     cat <<EOF
-Usage: $0 [-o|--offline] [-f|--force] [-v version] <plugin1 plugin2 ...>
+Usage: $0 [options] <plugin1 plugin2 ...>
+
+Install or upgrade Addax plugins over HTTP without Maven.
+Supported versions: Addax >= ${MIN_SUPPORTED_VERSION} (requires embedded ${MANIFEST_ENTRY}).
+For Addax versions earlier than ${MIN_SUPPORTED_VERSION}, use the legacy Maven installer:
+  ${SCRIPT_PATH}/install_plugins_mvn.sh
+
 Options:
-  -o, --offline  Run in offline mode and disable Maven bootstrap download
-  -f, --force    Reinstall even when the same version is already installed
-  -v version     Plugin version (default: detected from the addax-core jar)
-  -h, --help     Show this help
+  -v, --version <ver>  Plugin version (default: detected from the addax-core jar)
+  -r, --repo <url>     Maven repository base URL (repeatable; overrides default repos)
+                       Can also be set via ADDAX_MAVEN_REPO (comma or space separated)
+  -o, --offline        Install from local caches only (~/.m2, .cache/repo, shared/)
+  -f, --force          Reinstall even when the same version is already installed
+  -j, --jobs <N>       Max parallel dependency downloads (default: ${JOBS})
+  --no-verify          Skip SHA-256/SHA-1 checksum verification
+  -h, --help           Show this help
+
+Environment:
+  ADDAX_MAVEN_REPO         Override repository URL(s)
+  ADDAX_DUCKDB_CLASSIFIER  Override DuckDB native classifier (e.g. linux_amd64_musl)
+
 Examples:
   $0 mysqlreader mysqlwriter
-  $0 -v 6.2.0 hdfswriter
+  $0 -v ${MIN_SUPPORTED_VERSION} hdfswriter
+  $0 -r https://maven.aliyun.com/repository/public mysqlreader
 EOF
 }
 
@@ -101,100 +122,251 @@ create_tmpdir() {
     return 1
 }
 
-run_maven() {
-    local -a args
-
-    args=()
-    if [ "$OFFLINE" -eq 1 ]; then
-        args+=(-o)
-    fi
-    # Strict checksums are safe for released artifacts but not for snapshots
-    # or private repositories that do not publish checksums.
-    if [ "$MAVEN_STRICT" -eq 1 ] && [ "$OFFLINE" -eq 0 ]; then
-        args+=(-C)
-    fi
-    if [ "$MAVEN_QUIET" -eq 1 ]; then
-        args+=(-q)
-    fi
-    args+=("$@")
-    "$MAVEN_CMD" "${args[@]}"
+trim_whitespace() {
+    local s="$1"
+    s="${s%$'\r'}"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
 }
 
-run_maven_logged() {
-    local log="$1"
+is_version_supported() {
+    local ver="$1"
+    local min_ver="$MIN_SUPPORTED_VERSION"
+    local base="${ver%%-*}"
+    local v1 v2 v3 m1 m2 m3
+
+    IFS='.' read -r v1 v2 v3 _ <<EOF
+$base
+EOF
+    IFS='.' read -r m1 m2 m3 _ <<EOF
+$min_ver
+EOF
+
+    case "${v1:-}:${v2:-}:${v3:-}" in
+        ''|*[!0-9:]*)
+            # Unrecognized version format; let manifest inspection decide.
+            return 0
+            ;;
+    esac
+    if [ -z "${v1:-}" ] || [ -z "${v2:-}" ] || [ -z "${v3:-}" ]; then
+        return 0
+    fi
+
+    if [ "$v1" -gt "$m1" ]; then
+        return 0
+    elif [ "$v1" -lt "$m1" ]; then
+        return 1
+    fi
+    if [ "$v2" -gt "$m2" ]; then
+        return 0
+    elif [ "$v2" -lt "$m2" ]; then
+        return 1
+    fi
+    if [ "$v3" -ge "$m3" ]; then
+        return 0
+    fi
+    return 1
+}
+
+print_legacy_hint() {
+    local ver="$1"
     shift
-
-    if [ "$MAVEN_QUIET" -eq 1 ]; then
-        run_maven "$@" >"$log" 2>&1
-    else
-        run_maven "$@" 2>&1 | tee "$log"
-    fi
+    err "Use the legacy Maven-based installer instead:"
+    err "  ${SCRIPT_PATH}/install_plugins_mvn.sh -v ${ver} $*"
 }
 
-download_file() {
-    local url="$1"
-    local dest="$2"
-    local max_time="${3:-600}"
+resolve_tools() {
+    if [ -z "$UNZIP_CMD" ] && command_exists unzip; then
+        UNZIP_CMD="unzip"
+    fi
+    if [ -z "$JAR_CMD" ]; then
+        if command_exists jar; then
+            JAR_CMD="jar"
+        elif [ -n "${JAVA_HOME:-}" ] && [ -x "${JAVA_HOME}/bin/jar" ]; then
+            JAR_CMD="${JAVA_HOME}/bin/jar"
+        fi
+    fi
+    if [ -z "$UNZIP_CMD" ] && [ -z "$JAR_CMD" ]; then
+        err "Neither 'unzip' nor 'jar' command found"
+        return 1
+    fi
 
-    if command_exists curl; then
-        if [ -t 2 ]; then
-            curl -fL --progress-bar --retry 3 --retry-delay 2 --connect-timeout 10 --max-time "$max_time" "$url" -o "$dest"
-        else
-            curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time "$max_time" "$url" -o "$dest"
-        fi
-    elif command_exists wget; then
-        if [ -t 2 ]; then
-            wget -O "$dest" --timeout=30 --tries=3 "$url"
-        else
-            wget -nv -O "$dest" --timeout=30 --tries=3 "$url"
-        fi
-    else
+    if ! command_exists mktemp; then
+        err "'mktemp' command not found"
+        return 1
+    fi
+
+    if [ "$OFFLINE" -eq 0 ] && ! command_exists curl && ! command_exists wget; then
         err "Neither 'curl' nor 'wget' command found"
         return 1
     fi
+
+    if command_exists sha256sum; then
+        SHA256_TOOL="sha256sum"
+    elif command_exists shasum; then
+        SHA256_TOOL="shasum"
+    fi
+
+    if command_exists sha1sum; then
+        SHA1_TOOL="sha1sum"
+    elif command_exists shasum; then
+        SHA1_TOOL="shasum"
+    fi
+
+    if [ "$VERIFY" -eq 1 ] && [ "$OFFLINE" -eq 0 ] && [ -z "$SHA1_TOOL" ] && [ -z "$SHA256_TOOL" ]; then
+        err "No checksum tool found (sha256sum, sha1sum, or shasum); install one or pass --no-verify"
+        return 1
+    fi
+    return 0
 }
 
-sha512_of() {
-    local file="$1"
+init_repos() {
+    local raw token repo
 
-    if command_exists sha512sum; then
-        sha512sum "$file" | cut -d' ' -f1
-    elif command_exists shasum; then
-        shasum -a 512 "$file" | cut -d' ' -f1
+    REPOS=()
+    if [ "${#USER_REPOS[@]}" -gt 0 ]; then
+        for repo in "${USER_REPOS[@]}"; do
+            repo="${repo%/}"
+            [ -n "$repo" ] && REPOS+=("$repo")
+        done
+    elif [ -n "${ADDAX_MAVEN_REPO:-}" ]; then
+        raw="${ADDAX_MAVEN_REPO//,/ }"
+        for token in $raw; do
+            token="${token%/}"
+            [ -n "$token" ] && REPOS+=("$token")
+        done
+    else
+        REPOS=(
+            "https://repo1.maven.org/maven2"
+            "https://maven.aliyun.com/repository/public"
+        )
+    fi
+
+    if [ "${#REPOS[@]}" -eq 0 ]; then
+        err "No valid Maven repository URL configured"
+        return 1
+    fi
+    return 0
+}
+
+download_url() {
+    local url="$1"
+    local dest="$2"
+    local max_time="${3:-300}"
+
+    rm -f "$dest"
+    if command_exists curl; then
+        # Some curl builds reset the exit status when -f and --retry hit HTTP 404,
+        # so verify a non-empty file was actually written.
+        curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time "$max_time" "$url" -o "$dest" 2>/dev/null \
+            && [ -s "$dest" ]
+    elif command_exists wget; then
+        wget -q -O "$dest" --timeout=30 --tries=3 "$url" 2>/dev/null \
+            && [ -s "$dest" ]
     else
         return 1
     fi
 }
 
-verify_sha512() {
-    local archive="$1"
-    local checksum_file="$2"
-    local expected actual
+compute_hash() {
+    local algo="$1"
+    local file="$2"
 
-    expected="$(cut -d' ' -f1 "$checksum_file" 2>/dev/null | tr -d '\r')"
-    case "$expected" in
-        ''|*[!0-9a-fA-F]*)
-            err "Invalid SHA-512 checksum file: $checksum_file"
+    case "$algo" in
+        sha256)
+            if [ "$SHA256_TOOL" = "sha256sum" ]; then
+                sha256sum "$file" | awk '{print tolower($1)}'
+            elif [ "$SHA256_TOOL" = "shasum" ]; then
+                shasum -a 256 "$file" | awk '{print tolower($1)}'
+            else
+                return 1
+            fi
+            ;;
+        sha1)
+            if [ "$SHA1_TOOL" = "sha1sum" ]; then
+                sha1sum "$file" | awk '{print tolower($1)}'
+            elif [ "$SHA1_TOOL" = "shasum" ]; then
+                shasum -a 1 "$file" | awk '{print tolower($1)}'
+            else
+                return 1
+            fi
+            ;;
+        *)
             return 1
             ;;
     esac
-    if [ "${#expected}" -ne 128 ]; then
-        err "Invalid SHA-512 checksum length in $checksum_file"
-        return 1
+}
+
+extract_expected_hash() {
+    local file="$1"
+    local hex_len="$2"
+    local content token
+
+    [ -s "$file" ] || return 1
+    content="$(tr -d '\r\n' < "$file" 2>/dev/null || true)"
+    # Maven checksum files may contain a bare hash, "<hash> <file>", or "SHA1(file)= <hash>".
+    for token in $content; do
+        case "$token" in
+            ''|*[!0-9a-fA-F]*)
+                continue
+                ;;
+        esac
+        if [ "${#token}" -eq "$hex_len" ]; then
+            printf '%s' "$token" | tr 'A-F' 'a-f'
+            return 0
+        fi
+    done
+    return 1
+}
+
+verify_downloaded_artifact() {
+    local url="$1"
+    local file="$2"
+    local sum_file="${file}.checksum"
+    local expected actual
+
+    if [ "$VERIFY" -eq 0 ]; then
+        return 0
     fi
 
-    actual="$(sha512_of "$archive")" || {
-        err "No SHA-512 checksum tool found"
-        return 1
-    }
-    actual="$(printf '%s' "$actual" | tr 'A-F' 'a-f')"
-    expected="$(printf '%s' "$expected" | tr 'A-F' 'a-f')"
-
-    if [ "$actual" != "$expected" ]; then
-        err "SHA-512 checksum mismatch for $archive"
-        return 1
+    if [ -n "$SHA256_TOOL" ]; then
+        rm -f "$sum_file"
+        if download_url "${url}.sha256" "$sum_file" 30; then
+            if expected="$(extract_expected_hash "$sum_file" 64)"; then
+                actual="$(compute_hash sha256 "$file" || true)"
+                rm -f "$sum_file"
+                if [ "$actual" = "$expected" ]; then
+                    return 0
+                fi
+                err "SHA-256 mismatch for $url"
+                return 1
+            fi
+        fi
+        rm -f "$sum_file"
     fi
-    return 0
+
+    if [ -n "$SHA1_TOOL" ]; then
+        rm -f "$sum_file"
+        if download_url "${url}.sha1" "$sum_file" 30; then
+            if expected="$(extract_expected_hash "$sum_file" 40)"; then
+                actual="$(compute_hash sha1 "$file" || true)"
+                rm -f "$sum_file"
+                if [ "$actual" = "$expected" ]; then
+                    return 0
+                fi
+                err "SHA-1 mismatch for $url"
+                return 1
+            fi
+            rm -f "$sum_file"
+            err "Invalid SHA-1 checksum file for $url"
+            return 1
+        fi
+        rm -f "$sum_file"
+    fi
+
+    err "Failed to download checksum (.sha256/.sha1) for $url (pass --no-verify to skip)"
+    return 1
 }
 
 acquire_lock() {
@@ -256,7 +428,22 @@ release_lock() {
     LOCK_OWNED=0
 }
 
+kill_active_workers() {
+    local pid
+    if [ "${#ACTIVE_PIDS[@]}" -gt 0 ]; then
+        for pid in "${ACTIVE_PIDS[@]}"; do
+            kill "$pid" 2>/dev/null || true
+        done
+        for pid in "${ACTIVE_PIDS[@]}"; do
+            wait "$pid" 2>/dev/null || true
+        done
+        ACTIVE_PIDS=()
+    fi
+}
+
 cleanup_plugin_work() {
+    kill_active_workers
+
     # Restore a plugin moved aside if the process is interrupted mid-swap.
     if [ -n "${REPLACE_BACKUP:-}" ] && [ -e "$REPLACE_BACKUP" ] \
         && [ -n "${REPLACE_TARGET:-}" ] && [ ! -e "$REPLACE_TARGET" ]; then
@@ -279,52 +466,7 @@ cleanup_plugin_work() {
 
 cleanup() {
     cleanup_plugin_work
-    if [ -n "${MAVEN_TMP_DIR:-}" ]; then
-        rm -rf "$MAVEN_TMP_DIR"
-        MAVEN_TMP_DIR=""
-    fi
     release_lock
-}
-
-maven_bootstrap_cleanup() {
-    if [ -n "${MAVEN_TMP_DIR:-}" ]; then
-        rm -rf "$MAVEN_TMP_DIR"
-        MAVEN_TMP_DIR=""
-    fi
-    release_lock
-}
-
-check_java() {
-    if command_exists java; then
-        return 0
-    fi
-    if [ -n "${JAVA_HOME:-}" ] && [ -x "${JAVA_HOME}/bin/java" ]; then
-        return 0
-    fi
-    err "Java not found; install a JDK or set JAVA_HOME"
-    return 1
-}
-
-resolve_archive_tool() {
-    if command_exists jar; then
-        JAR_CMD="jar"
-    elif [ -n "${JAVA_HOME:-}" ] && [ -x "${JAVA_HOME}/bin/jar" ]; then
-        JAR_CMD="${JAVA_HOME}/bin/jar"
-    else
-        JAR_CMD=""
-    fi
-
-    if command_exists unzip; then
-        UNZIP_CMD="unzip"
-    else
-        UNZIP_CMD=""
-    fi
-
-    if [ -z "$JAR_CMD" ] && [ -z "$UNZIP_CMD" ]; then
-        err "Neither 'jar' nor 'unzip' command found"
-        return 1
-    fi
-    return 0
 }
 
 get_version() {
@@ -426,6 +568,16 @@ validate_version() {
     esac
 }
 
+validate_rel_path() {
+    local rel="$1"
+    case "$rel" in
+        ''|/*|*..*|*[[:space:]]*)
+            return 1
+            ;;
+    esac
+    return 0
+}
+
 plugin_is_complete() {
     local dir="$1"
     local plugin="$2"
@@ -463,6 +615,7 @@ extract_zip_entry() {
     local jar="$1"
     local entry="$2"
     local dest="$3"
+    local work_dir="$4"
     local tmp="${dest}.tmp.$$"
 
     rm -f "$tmp"
@@ -473,242 +626,288 @@ extract_zip_entry() {
         return 0
     fi
     rm -f "$tmp"
+
+    if [ -n "$JAR_CMD" ]; then
+        local extract_dir="${work_dir}/extract.$$"
+        mkdir -p "$extract_dir"
+        if ( cd "$extract_dir" && "$JAR_CMD" xf "$jar" "$entry" >/dev/null 2>&1 ) \
+            && [ -s "${extract_dir}/${entry}" ]; then
+            mv "${extract_dir}/${entry}" "$dest"
+            rm -rf "$extract_dir"
+            return 0
+        fi
+        rm -rf "$extract_dir"
+    fi
     return 1
 }
 
-extract_plugin_metadata() {
-    local plugin="$1"
-    local dir="$2"
-    local jar=""
-    local candidate
-
-    for candidate in "${dir}/${plugin}"-*.jar; do
-        if [ -f "$candidate" ]; then
-            jar="$candidate"
-            break
-        fi
-    done
-    if [ -z "$jar" ]; then
-        err "Cannot find plugin jar file in $dir"
-        return 1
-    fi
-
-    # Extract to temporary files first so an unzip failure cannot leave
-    # a zero-byte metadata file behind.
-    extract_zip_entry "$jar" plugin.json "${dir}/plugin.json" || true
-    extract_zip_entry "$jar" plugin_job_template.json "${dir}/plugin_job_template.json" || true
-
-    if [ ! -s "${dir}/plugin.json" ] || [ ! -s "${dir}/plugin_job_template.json" ]; then
-        if [ -n "$JAR_CMD" ]; then
-            ( cd "$dir" && "$JAR_CMD" xf "$jar" plugin.json plugin_job_template.json >/dev/null 2>&1 ) || true
-        fi
-    fi
-
-    if [ ! -s "${dir}/plugin.json" ]; then
-        err "Missing or empty plugin.json in $jar"
-        return 1
-    fi
-    if [ ! -s "${dir}/plugin_job_template.json" ]; then
-        warn "plugin_job_template.json is missing or empty in $jar; template-based generation will not work for $plugin"
-        rm -f "${dir}/plugin_job_template.json"
-    fi
-    return 0
-}
-
-bootstrap_maven() {
-    local maven_version
-    local archive_name
-    local cache_root
-    local install_dir
-    local tmpdir=""
-    local extracted
-    local archive
-    local checksum_file
-    local old_dir=""
-    local verified=0
-    local url
-    local -a urls
-
-    maven_version="$MAVEN_BOOTSTRAP_VERSION"
-    archive_name="apache-maven-${maven_version}-bin.tar.gz"
-    cache_root="${ADDAX_HOME}/.cache"
-    install_dir="${cache_root}/apache-maven-${maven_version}"
-
-    if [ -x "${install_dir}/bin/mvn" ]; then
-        if "${install_dir}/bin/mvn" -v >/dev/null 2>&1; then
-            MAVEN_CMD="${install_dir}/bin/mvn"
-            return 0
-        fi
-        warn "Cached Maven at ${install_dir} is not runnable; reinstalling"
-    fi
-
-    mkdir -p "$cache_root" || {
-        err "Failed to create cache directory: $cache_root"
-        return 1
-    }
-    if ! acquire_lock "${cache_root}/.apache-maven-${maven_version}.lock"; then
-        return 1
-    fi
-
-    if [ -x "${install_dir}/bin/mvn" ] && "${install_dir}/bin/mvn" -v >/dev/null 2>&1; then
-        MAVEN_CMD="${install_dir}/bin/mvn"
-        release_lock
+detect_duckdb_classifier() {
+    if [ -n "${ADDAX_DUCKDB_CLASSIFIER:-}" ]; then
+        printf '%s\n' "$ADDAX_DUCKDB_CLASSIFIER"
         return 0
     fi
 
-    command_exists tar || {
-        err "'tar' command not found, cannot bootstrap Maven"
-        release_lock
-        return 1
-    }
-    if ! command_exists sha512sum && ! command_exists shasum; then
-        err "Neither 'sha512sum' nor 'shasum' found; cannot verify the Maven download"
-        release_lock
-        return 1
-    fi
+    local os arch libc=""
+    os="$(uname -s 2>/dev/null || true)"
+    arch="$(uname -m 2>/dev/null || true)"
 
-    tmpdir="$(mktemp -d "${cache_root}/.maven-download.XXXXXX")" || {
-        err "Failed to create temporary directory for Maven bootstrap"
-        release_lock
-        return 1
-    }
-    MAVEN_TMP_DIR="$tmpdir"
-    archive="${tmpdir}/${archive_name}"
-    checksum_file="${archive}.sha512"
+    case "$arch" in
+        x86_64|amd64) arch="amd64" ;;
+        aarch64|arm64) arch="arm64" ;;
+        *) return 1 ;;
+    esac
 
-    # Every mirror must publish the matching .sha512 next to the archive.
-    # ADDAX_MAVEN_DIST_URL overrides the list for restricted networks.
-    if [ -n "${ADDAX_MAVEN_DIST_URL:-}" ]; then
-        urls=("$ADDAX_MAVEN_DIST_URL")
-    else
-        urls=(
-            "https://archive.apache.org/dist/maven/maven-3/${maven_version}/binaries/${archive_name}"
-            "https://maven.aliyun.com/repository/public/org/apache/maven/apache-maven/${maven_version}/${archive_name}"
-            "https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/${maven_version}/${archive_name}"
-        )
-    fi
-
-    for url in "${urls[@]}"; do
-        rm -f "$archive" "$checksum_file"
-        echo "Downloading Maven ${maven_version} from ${url}"
-        if ! download_file "$url" "$archive" 600; then
-            warn "Failed to download Maven from $url"
-            continue
-        fi
-        if ! download_file "${url}.sha512" "$checksum_file" 30; then
-            warn "Failed to download checksum from ${url}.sha512"
-            continue
-        fi
-        if verify_sha512 "$archive" "$checksum_file"; then
-            verified=1
-            break
-        fi
-        warn "Checksum verification failed for $url"
-    done
-
-    if [ "$verified" -ne 1 ]; then
-        err "Failed to download a verified Maven distribution"
-        maven_bootstrap_cleanup
-        return 1
-    fi
-
-    tar -xzf "$archive" -C "$tmpdir" || {
-        err "Failed to extract Maven archive"
-        maven_bootstrap_cleanup
-        return 1
-    }
-    extracted="${tmpdir}/apache-maven-${maven_version}"
-    if [ ! -x "${extracted}/bin/mvn" ]; then
-        err "Maven archive has an unexpected layout"
-        maven_bootstrap_cleanup
-        return 1
-    fi
-    if ! "${extracted}/bin/mvn" -v >/dev/null 2>&1; then
-        err "Bootstrapped Maven is not runnable; check Java and JAVA_HOME"
-        maven_bootstrap_cleanup
-        return 1
-    fi
-
-    if [ -e "$install_dir" ]; then
-        old_dir="${install_dir}.old.$$"
-        rm -rf "$old_dir"
-        if ! mv "$install_dir" "$old_dir"; then
-            err "Failed to move existing Maven aside"
-            maven_bootstrap_cleanup
+    case "$os" in
+        Linux)
+            if command_exists ldd && ldd --version 2>&1 | grep -qi musl; then
+                libc="_musl"
+            elif [ -e /lib/ld-musl-x86_64.so.1 ] || [ -e /lib/ld-musl-aarch64.so.1 ]; then
+                libc="_musl"
+            fi
+            printf 'linux_%s%s\n' "$arch" "$libc"
+            ;;
+        Darwin)
+            printf 'macos_%s\n' "$arch"
+            ;;
+        MINGW*|MSYS*|CYGWIN*)
+            printf 'windows_%s\n' "$arch"
+            ;;
+        *)
             return 1
-        fi
-    fi
-    if ! mv "$extracted" "$install_dir"; then
-        err "Failed to install bootstrapped Maven"
-        if [ -n "$old_dir" ] && [ -e "$old_dir" ]; then
-            mv "$old_dir" "$install_dir" \
-                || err "Failed to restore previous Maven from $old_dir"
-        fi
-        maven_bootstrap_cleanup
-        return 1
-    fi
-    if [ -n "$old_dir" ]; then
-        rm -rf "$old_dir" || warn "Failed to remove old Maven directory $old_dir"
-    fi
-
-    MAVEN_CMD="${install_dir}/bin/mvn"
-    maven_bootstrap_cleanup
-    return 0
+            ;;
+    esac
 }
 
-resolve_maven_cmd() {
-    local cached_mvn
+map_extension() {
+    local packaging="$1"
+    case "$packaging" in
+        jar|bundle|test-jar|maven-plugin|eclipse-plugin)
+            printf 'jar\n'
+            ;;
+        *)
+            printf '%s\n' "$packaging"
+            ;;
+    esac
+}
 
-    if command_exists mvn; then
-        if mvn -v >/dev/null 2>&1; then
-            MAVEN_CMD="mvn"
-            return 0
-        fi
-        warn "'mvn' was found but is not runnable; looking for a wrapper or bootstrapped Maven"
-    fi
+# Fetch an artifact into dest_file, reusing local caches when available.
+# allow_shared=1 permits reusing ${ADDAX_HOME}/shared/<filename> for third-party deps.
+fetch_artifact() {
+    local rel_path="$1"
+    local dest_file="$2"
+    local allow_shared="${3:-1}"
+    local filename
+    local cache_root="${ADDAX_HOME}/.cache/repo"
+    local cache_file="${cache_root}/${rel_path}"
+    local m2_file="${HOME:-}/.m2/repository/${rel_path}"
+    local shared_file=""
+    local repo url tmp_file cache_tmp
 
-    if [ -x "${ADDAX_HOME}/mvnw" ]; then
-        MAVEN_CMD="${ADDAX_HOME}/mvnw"
-        return 0
-    fi
-    if [ -f "${ADDAX_HOME}/mvnw" ]; then
-        chmod +x "${ADDAX_HOME}/mvnw" >/dev/null 2>&1 || true
-        if [ -x "${ADDAX_HOME}/mvnw" ]; then
-            MAVEN_CMD="${ADDAX_HOME}/mvnw"
-            return 0
-        fi
-        warn "Found ${ADDAX_HOME}/mvnw but cannot make it executable"
-    fi
+    filename="$(basename "$rel_path")"
+    shared_file="${ADDAX_HOME}/shared/${filename}"
 
-    cached_mvn="${ADDAX_HOME}/.cache/apache-maven-${MAVEN_BOOTSTRAP_VERSION}/bin/mvn"
-    if [ -x "$cached_mvn" ] && "$cached_mvn" -v >/dev/null 2>&1; then
-        MAVEN_CMD="$cached_mvn"
-        return 0
+    if [ -s "$cache_file" ]; then
+        cp "$cache_file" "$dest_file"
+        return $?
+    fi
+    if [ -n "${HOME:-}" ] && [ -s "$m2_file" ]; then
+        cp "$m2_file" "$dest_file"
+        return $?
+    fi
+    if [ "$allow_shared" -eq 1 ] && [ -s "$shared_file" ]; then
+        cp "$shared_file" "$dest_file"
+        return $?
     fi
 
     if [ "$OFFLINE" -eq 1 ]; then
-        err "Offline mode enabled and no usable Maven found"
+        err "Offline mode enabled and artifact not found in local caches: ${rel_path}"
         return 1
     fi
 
-    bootstrap_maven
+    tmp_file="${dest_file}.part.$$.${RANDOM:-0}"
+    for repo in "${REPOS[@]}"; do
+        url="${repo}/${rel_path}"
+        rm -f "$tmp_file"
+        if ! download_url "$url" "$tmp_file" 300; then
+            continue
+        fi
+        if [ ! -s "$tmp_file" ]; then
+            rm -f "$tmp_file"
+            continue
+        fi
+        if ! verify_downloaded_artifact "$url" "$tmp_file"; then
+            rm -f "$tmp_file"
+            continue
+        fi
+
+        if mkdir -p "$(dirname "$cache_file")" 2>/dev/null; then
+            cache_tmp="${cache_file}.tmp.$$.${RANDOM:-0}"
+            if cp "$tmp_file" "$cache_tmp" 2>/dev/null; then
+                mv -f "$cache_tmp" "$cache_file" 2>/dev/null || rm -f "$cache_tmp"
+            else
+                rm -f "$cache_tmp"
+            fi
+        fi
+
+        mv "$tmp_file" "$dest_file"
+        return 0
+    done
+
+    rm -f "$tmp_file"
+    err "Failed to download ${rel_path} from configured Maven repositories"
+    return 1
 }
 
-ensure_build_tools() {
-    if [ -n "$MAVEN_CMD" ] && { [ -n "$JAR_CMD" ] || [ -n "$UNZIP_CMD" ]; }; then
+# Parse META-INF/addax-deps.txt into newline-separated Maven relative paths.
+parse_manifest_paths() {
+    local manifest="$1"
+    local out_file="$2"
+    local raw_line line coord
+    local group_id artifact_id pkg classifier version scope ext
+    local group_path filename rel_path host_classifier
+    local -a parts
+
+    : > "$out_file"
+    while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+        line="$(trim_whitespace "$raw_line")"
+        case "$line" in
+            ''|'#'*|'The following files have been resolved:'|none|None|NONE)
+                continue
+                ;;
+        esac
+
+        # Strip trailing JPMS module annotation (e.g. " -- module foo (auto)").
+        coord="${line%%[[:space:]]*}"
+        IFS=':' read -r -a parts <<EOF
+$coord
+EOF
+        if [ "${#parts[@]}" -eq 5 ]; then
+            group_id="${parts[0]}"
+            artifact_id="${parts[1]}"
+            pkg="${parts[2]}"
+            classifier=""
+            version="${parts[3]}"
+            scope="${parts[4]}"
+        elif [ "${#parts[@]}" -eq 6 ]; then
+            group_id="${parts[0]}"
+            artifact_id="${parts[1]}"
+            pkg="${parts[2]}"
+            classifier="${parts[3]}"
+            version="${parts[4]}"
+            scope="${parts[5]}"
+        else
+            err "Malformed coordinate in ${MANIFEST_ENTRY}: ${line}"
+            return 1
+        fi
+
+        case "$scope" in
+            compile|runtime) ;;
+            *) continue ;;
+        esac
+        if [ "$group_id" = "com.wgzhao.addax" ]; then
+            continue
+        fi
+        if [ "$pkg" = "pom" ]; then
+            continue
+        fi
+
+        # Release builds run on Linux x86_64, so remap DuckDB's native classifier
+        # to the target host architecture at install time.
+        if [ "$group_id" = "org.duckdb" ] && [ "$artifact_id" = "duckdb_jdbc" ]; then
+            case "$classifier" in
+                linux_*|macos_*|windows_*)
+                    if host_classifier="$(detect_duckdb_classifier)"; then
+                        classifier="$host_classifier"
+                    else
+                        warn "Could not detect host platform for duckdb_jdbc; keeping classifier '${classifier}'"
+                    fi
+                    ;;
+            esac
+        fi
+
+        ext="$(map_extension "$pkg")"
+        group_path="${group_id//.//}"
+        if [ -n "$classifier" ]; then
+            filename="${artifact_id}-${version}-${classifier}.${ext}"
+        else
+            filename="${artifact_id}-${version}.${ext}"
+        fi
+        rel_path="${group_path}/${artifact_id}/${version}/${filename}"
+
+        if ! validate_rel_path "$rel_path"; then
+            err "Unsafe artifact path derived from manifest: ${rel_path}"
+            return 1
+        fi
+        printf '%s\n' "$rel_path" >> "$out_file"
+    done < "$manifest"
+
+    return 0
+}
+
+download_dependencies() {
+    local paths_file="$1"
+    local libs_dir="$2"
+    local total=0
+    local idx=0
+    local batch_failed=0
+    local rel_path filename dest pid
+    local -a paths
+    local -a batch_pids
+    local -a batch_names
+
+    paths=()
+    while IFS= read -r rel_path || [ -n "$rel_path" ]; do
+        [ -n "$rel_path" ] && paths+=("$rel_path")
+    done < "$paths_file"
+
+    total="${#paths[@]}"
+    if [ "$total" -eq 0 ]; then
+        echo "No external runtime dependencies required"
         return 0
     fi
 
-    command_exists mktemp || {
-        err "'mktemp' command not found"
-        return 1
-    }
-    check_java || return 1
-    resolve_archive_tool || return 1
-    resolve_maven_cmd || {
-        err "No usable Maven found (tried: mvn, ${ADDAX_HOME}/mvnw, bootstrap download)"
-        return 1
-    }
+    echo "Fetching ${total} runtime dependencies (concurrency: ${JOBS})..."
+
+    while [ "$idx" -lt "$total" ]; do
+        batch_pids=()
+        batch_names=()
+        ACTIVE_PIDS=()
+
+        while [ "$idx" -lt "$total" ] && [ "${#batch_pids[@]}" -lt "$JOBS" ]; do
+            rel_path="${paths[$idx]}"
+            filename="$(basename "$rel_path")"
+            dest="${libs_dir}/${filename}"
+            idx=$((idx + 1))
+
+            if [ "$JOBS" -le 1 ]; then
+                if ! fetch_artifact "$rel_path" "$dest" 1; then
+                    return 1
+                fi
+            else
+                fetch_artifact "$rel_path" "$dest" 1 &
+                pid=$!
+                batch_pids+=("$pid")
+                batch_names+=("$filename")
+                ACTIVE_PIDS+=("$pid")
+            fi
+        done
+
+        if [ "${#batch_pids[@]}" -gt 0 ]; then
+            local i=0
+            while [ "$i" -lt "${#batch_pids[@]}" ]; do
+                if ! wait "${batch_pids[$i]}"; then
+                    err "Failed to fetch dependency: ${batch_names[$i]}"
+                    batch_failed=1
+                fi
+                i=$((i + 1))
+            done
+            ACTIVE_PIDS=()
+            if [ "$batch_failed" -ne 0 ]; then
+                return 1
+            fi
+        fi
+    done
+
     return 0
 }
 
@@ -719,13 +918,12 @@ download_plugin() {
     local plugin_dir
     local stage_dir
     local tmpdir
-    local pom_file
-    local maven_log
     local installed_version
     local backup_dir=""
-    local main_jar=""
-    local target_jar=""
-    local candidate
+    local main_rel
+    local main_jar
+    local manifest_file
+    local deps_list_file
 
     echo "Installing plugin ${plugin}:${VERSION}"
 
@@ -750,8 +948,6 @@ download_plugin() {
         return 1
     }
 
-    # Skip before resolving Maven so an already-installed plugin needs no
-    # network access or Java at all.
     if [ -d "$plugin_dir" ] && plugin_is_complete "$plugin_dir" "$plugin"; then
         installed_version="$(plugin_installed_version "$plugin_dir" "$plugin" || true)"
         if [ "$FORCE" -eq 0 ] && [ -n "$installed_version" ] && [ "$installed_version" = "$VERSION" ]; then
@@ -761,9 +957,7 @@ download_plugin() {
         fi
     fi
 
-    # Resolve Maven before taking the plugin lock; bootstrap can take minutes
-    # and must not be serialized behind (or deadlock with) plugin locks.
-    if ! ensure_build_tools; then
+    if ! resolve_tools; then
         return 1
     fi
 
@@ -802,72 +996,45 @@ download_plugin() {
         return 1
     }
     TMP_DIR="$tmpdir"
-    pom_file="${tmpdir}/pom.xml"
-    maven_log="${tmpdir}/maven.log"
 
-    cat >"$pom_file" <<EOF
-<project>
-  <modelVersion>4.0.0</modelVersion>
-  <groupId>com.wgzhao.addax.installer</groupId>
-  <artifactId>plugin-installer</artifactId>
-  <version>1.0-SNAPSHOT</version>
-  <dependencies>
-    <dependency>
-      <groupId>com.wgzhao.addax</groupId>
-      <artifactId>${plugin}</artifactId>
-      <version>${VERSION}</version>
-    </dependency>
-  </dependencies>
-</project>
-EOF
-    if [ ! -s "$pom_file" ]; then
-        err "Failed to write Maven POM for plugin $plugin"
+    main_rel="com/wgzhao/addax/${plugin}/${VERSION}/${plugin}-${VERSION}.jar"
+    main_jar="${stage_dir}/${plugin}-${VERSION}.jar"
+
+    echo "Downloading ${plugin}-${VERSION}.jar..."
+    if ! fetch_artifact "$main_rel" "$main_jar" 0; then
         cleanup_plugin_work
         return 1
     fi
 
-    echo "Resolving ${plugin}:${VERSION} and its dependencies..."
-    if ! ( cd "$tmpdir" && run_maven_logged "$maven_log" -B -f "$pom_file" \
-        dependency:copy dependency:copy-dependencies \
-        -Dartifact="com.wgzhao.addax:${plugin}:${VERSION}" \
-        -DexcludeGroupIds=com.wgzhao.addax \
-        -DincludeScope=runtime \
-        -DoutputDirectory="${stage_dir}/libs" ); then
-        err "Failed to download plugin ${plugin}:${VERSION} and its dependencies from Maven"
-        [ -s "$maven_log" ] && tail -n 20 "$maven_log" >&2
+    manifest_file="${tmpdir}/addax-deps.txt"
+    if ! extract_zip_entry "$main_jar" "$MANIFEST_ENTRY" "$manifest_file" "$tmpdir"; then
+        err "Plugin jar ${plugin}-${VERSION}.jar does not contain ${MANIFEST_ENTRY}."
+        print_legacy_hint "$VERSION" "$plugin"
         cleanup_plugin_work
         return 1
     fi
 
-    # Both goals write into libs/ so one Maven JVM resolves the graph. Move
-    # the main artifact back to the plugin root to keep the official layout.
-    for candidate in "${stage_dir}/libs/${plugin}"-*.jar; do
-        if [ -f "$candidate" ]; then
-            main_jar="$candidate"
-            break
-        fi
-    done
-    if [ -z "$main_jar" ]; then
-        err "Maven did not copy the main jar for plugin $plugin"
+    if ! extract_zip_entry "$main_jar" "plugin.json" "${stage_dir}/plugin.json" "$tmpdir"; then
+        err "Missing or empty plugin.json in ${main_jar}"
+        cleanup_plugin_work
+        return 1
+    fi
+    if ! extract_zip_entry "$main_jar" "plugin_job_template.json" "${stage_dir}/plugin_job_template.json" "$tmpdir"; then
+        warn "plugin_job_template.json is missing or empty in ${main_jar}; template-based generation will not work for ${plugin}"
+        rm -f "${stage_dir}/plugin_job_template.json"
+    fi
+
+    deps_list_file="${tmpdir}/deps-paths.txt"
+    if ! parse_manifest_paths "$manifest_file" "$deps_list_file"; then
         cleanup_plugin_work
         return 1
     fi
 
-    # Snapshot artifacts are copied under timestamped names; normalize the
-    # layout so version checks and addax.sh gen see a stable file name.
-    target_jar="${stage_dir}/${plugin}-${VERSION}.jar"
-    if [ "$main_jar" != "$target_jar" ]; then
-        if ! mv "$main_jar" "$target_jar"; then
-            err "Failed to normalize the main jar name for plugin $plugin"
-            cleanup_plugin_work
-            return 1
-        fi
-    fi
-
-    if ! extract_plugin_metadata "$plugin" "$stage_dir"; then
+    if ! download_dependencies "$deps_list_file" "${stage_dir}/libs"; then
         cleanup_plugin_work
         return 1
     fi
+
     if ! plugin_is_complete "$stage_dir" "$plugin"; then
         err "Plugin $plugin is incomplete after download"
         cleanup_plugin_work
@@ -920,16 +1087,40 @@ trap 'exit 143' TERM
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        -v)
+        -v|--version)
             if [ $# -lt 2 ]; then
-                usage_error "Option -v requires an argument"
+                usage_error "Option $1 requires an argument"
             fi
             case "$2" in
                 ''|-*)
-                    usage_error "Option -v requires a version, got '$2'"
+                    usage_error "Option $1 requires a version, got '$2'"
                     ;;
             esac
             VERSION="$2"
+            shift 2
+            ;;
+        -r|--repo)
+            if [ $# -lt 2 ]; then
+                usage_error "Option $1 requires an argument"
+            fi
+            case "$2" in
+                ''|-*)
+                    usage_error "Option $1 requires a repository URL, got '$2'"
+                    ;;
+            esac
+            USER_REPOS+=("$2")
+            shift 2
+            ;;
+        -j|--jobs)
+            if [ $# -lt 2 ]; then
+                usage_error "Option $1 requires an argument"
+            fi
+            case "$2" in
+                ''|*[!0-9]*|0)
+                    usage_error "Option $1 requires a positive integer, got '$2'"
+                    ;;
+            esac
+            JOBS="$2"
             shift 2
             ;;
         -o|--offline)
@@ -938,6 +1129,10 @@ while [ $# -gt 0 ]; do
             ;;
         -f|--force)
             FORCE=1
+            shift
+            ;;
+        --no-verify)
+            VERIFY=0
             shift
             ;;
         -h|--help)
@@ -984,17 +1179,22 @@ else
 fi
 validate_version "$VERSION" || exit 1
 
+if ! is_version_supported "$VERSION"; then
+    err "Error: install_plugins.sh only supports Addax >= ${MIN_SUPPORTED_VERSION} (requested: ${VERSION})."
+    err "Versions earlier than ${MIN_SUPPORTED_VERSION} do not embed ${MANIFEST_ENTRY}."
+    print_legacy_hint "$VERSION" "${PLUGINS[*]}"
+    exit 1
+fi
+
 case "$VERSION" in
     *-SNAPSHOT*)
-        MAVEN_STRICT=0
         if [ "$OFFLINE" -eq 0 ]; then
-            warn "Version ${VERSION} is a snapshot; Maven Central hosts releases only. Use a release version or configure a snapshot repository."
+            warn "Version ${VERSION} is a snapshot; Maven Central hosts releases only. Use --offline with ~/.m2 or configure a snapshot repository with -r."
         fi
         ;;
-    *)
-        MAVEN_STRICT=1
-        ;;
 esac
+
+init_repos || exit 1
 
 if [ "$OFFLINE" -eq 1 ]; then
     echo "Offline mode enabled"
