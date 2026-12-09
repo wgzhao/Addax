@@ -37,7 +37,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -91,11 +90,13 @@ public class AddaxServer
                 : new InetSocketAddress(settings.bind(), settings.port());
         HttpServer server = HttpServer.create(address, Math.max(128, settings.parallel() * 4));
 
-        int maxThreads = Math.max(16, Math.min(settings.parallel() * 2, 256));
-        int coreThreads = Math.min(Math.max(4, Runtime.getRuntime().availableProcessors() * 2), maxThreads);
+        int httpThreads = Math.max(16, Math.min(settings.parallel() * 2, 256));
         AtomicInteger seq = new AtomicInteger();
-        ExecutorService httpExecutor = new ThreadPoolExecutor(coreThreads, maxThreads, 60L, TimeUnit.SECONDS,
+        // Set core == max with core timeout so concurrency scales immediately to httpThreads without risking
+        // RejectedExecutionException from a bounded queue, while idle threads are reclaimed after 60s.
+        ThreadPoolExecutor httpExecutor = new ThreadPoolExecutor(httpThreads, httpThreads, 60L, TimeUnit.SECONDS,
                 new LinkedBlockingQueue<>(), r -> new Thread(r, "addax-http-" + seq.incrementAndGet()));
+        httpExecutor.allowCoreThreadTimeOut(true);
 
         server.setExecutor(httpExecutor);
         server.createContext("/api/submit", endpoint("POST", ex -> handleSubmit(ex, taskService)));
