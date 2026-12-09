@@ -19,103 +19,58 @@ package com.wgzhao.addax.server.manager;
 
 import com.wgzhao.addax.server.model.TaskInfo;
 
-import java.util.Comparator;
-import java.util.List;
-import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Semaphore;
 
 /**
- * Manages the lifecycle, status, and results of tasks.
- * Controls the maximum number of concurrent running tasks and bounds the number of
- * finished tasks kept for later status queries.
+ * Manages task snapshots, concurrency slots, and O(1) bounded retention of finished tasks.
  */
-public class TaskManager {
-    private static final Map<String, TaskInfo> tasks = new ConcurrentHashMap<>();
-    private static Semaphore semaphore = new Semaphore(30); // Default max concurrent tasks
-
-    // finished tasks are kept so that their status stays queryable after the run; without a
-    // bound a long living server accumulates them until it runs out of memory
+public class TaskManager
+{
+    private static final ConcurrentHashMap<String, TaskInfo> tasks = new ConcurrentHashMap<>();
+    // Finished tasks arrive in completion order so eviction is O(1) without scanning the map.
+    private static final ConcurrentLinkedQueue<String> finishedOrder = new ConcurrentLinkedQueue<>();
+    private static volatile Semaphore semaphore = new Semaphore(30);
     private static volatile int maxRetainedTasks = 10000;
 
-    /**
-     * Set the maximum number of concurrent running tasks.
-     * @param maxTasks maximum concurrent tasks
-     */
-    public static void setMaxConcurrentTasks(int maxTasks) {
-        semaphore = new Semaphore(maxTasks);
-    }
+    public static void setMaxConcurrentTasks(int maxTasks) { semaphore = new Semaphore(maxTasks); }
 
-    /**
-     * Set how many tasks are kept after they finish. Running tasks are never dropped.
-     * @param maxTasks maximum number of retained tasks
-     */
-    public static void setMaxRetainedTasks(int maxTasks) {
-        maxRetainedTasks = maxTasks;
-    }
+    public static void setMaxRetainedTasks(int maxTasks) { maxRetainedTasks = maxTasks; }
 
-    /**
-     * Try to acquire a slot for a new running task.
-     * @return true if acquired, false if limit reached
-     */
-    public static boolean tryAcquireSlot() {
-        return semaphore.tryAcquire();
-    }
+    public static boolean tryAcquireSlot() { return semaphore.tryAcquire(); }
 
-    /**
-     * Release a slot when a task finishes.
-     */
-    public static void releaseSlot() {
-        semaphore.release();
-    }
+    public static void releaseSlot() { semaphore.release(); }
 
-    /**
-     * Add a new task to the manager.
-     * @param taskInfo task information
-     */
-    public static void addTask(TaskInfo taskInfo) {
-        tasks.put(taskInfo.taskId(), taskInfo);
-        dropOldestFinishedTasks();
-    }
+    public static TaskInfo getTask(String taskId) { return tasks.get(taskId); }
 
-    /**
-     * Get task information by task ID.
-     * @param taskId task ID
-     * @return TaskInfo or null if not found
-     */
-    public static TaskInfo getTask(String taskId) {
-        return tasks.get(taskId);
-    }
-
-    /**
-     * Publish a new snapshot of a task.
-     *
-     * <p>The snapshot is replaced as a whole, so a concurrent status query cannot observe a
-     * partly updated task, such as SUCCESS without a result.
-     *
-     * @param taskId task ID
-     * @param status task status
-     * @param result result string
-     * @param error error message
-     */
-    public static void updateTask(String taskId, TaskInfo.Status status, String result, String error) {
-        tasks.computeIfPresent(taskId, (id, previous) -> new TaskInfo(id, status, result, error, System.currentTimeMillis()));
-    }
-
-    /**
-     * Drop the oldest finished tasks while the map is over its bound. A status query of a
-     * dropped task answers "task not found" from then on.
-     */
-    private static void dropOldestFinishedTasks() {
-        int excess = tasks.size() - maxRetainedTasks;
-        if (excess <= 0) {
-            return;
+    public static void addTask(TaskInfo taskInfo)
+    {
+        TaskInfo previous = tasks.put(taskInfo.taskId(), taskInfo);
+        if (taskInfo.status() != TaskInfo.Status.RUNNING
+                && (previous == null || previous.status() == TaskInfo.Status.RUNNING)) {
+            finishedOrder.offer(taskInfo.taskId());
         }
-        List<TaskInfo> oldest = tasks.values().stream()
-                .filter(task -> task.status() != TaskInfo.Status.RUNNING)
-                .sorted(Comparator.comparingLong(TaskInfo::updatedAt))
-                .limit(excess)
-                .toList();
-        oldest.forEach(task -> tasks.remove(task.taskId(), task));
+        int limit = maxRetainedTasks;
+        while (tasks.size() > limit) {
+            String oldestId = finishedOrder.poll();
+            if (oldestId == null) {
+                return;
+            }
+            // Never drop a still-running task.
+            tasks.computeIfPresent(oldestId, (id, info) -> info.status() == TaskInfo.Status.RUNNING ? info : null);
+        }
+    }
+
+    public static void updateTask(String taskId, TaskInfo.Status status, String result, String error)
+    {
+        boolean[] newlyFinished = new boolean[1];
+        tasks.computeIfPresent(taskId, (id, prev) -> {
+            newlyFinished[0] = prev.status() == TaskInfo.Status.RUNNING && status != TaskInfo.Status.RUNNING;
+            return new TaskInfo(id, status, result, error, System.currentTimeMillis());
+        });
+        if (newlyFinished[0]) {
+            finishedOrder.offer(taskId);
+        }
     }
 }

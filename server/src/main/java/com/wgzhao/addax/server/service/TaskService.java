@@ -23,9 +23,10 @@ import com.wgzhao.addax.server.model.TaskInfo;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.management.ManagementFactory;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
@@ -33,407 +34,329 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
- * Service for submitting, watching and cancelling tasks.
- *
- * <p>Every task runs in a JVM of its own, started the way the command line tool starts one. The
- * engine keeps per job settings process wide (system properties, the column formats), so running
- * jobs in a separate process is what keeps them from interfering with each other and with the
- * server; it also makes a job cancellable (destroy the process) and a crash harmless.
+ * Service for submitting, watching and cancelling isolated per-process Addax jobs.
  */
 public class TaskService
 {
     private static final Logger LOG = Logger.getLogger(TaskService.class.getName());
-
-    private static final String CONFIG_PARSER_CLASS = "com.wgzhao.addax.core.util.ConfigParser";
-
     private static final String ENGINE_CLASS = "com.wgzhao.addax.core.Engine";
+    private static final String TOO_MANY_TASKS_MESSAGE = "ERROR: Maximum number of concurrent tasks reached.";
+    private static final String CANCELLED_ON_REQUEST = "cancelled on request";
 
-    /**
-     * Properties of the server JVM a job has to inherit to run at all. They are set on the
-     * command line of the job last, so that no request parameter can override them.
-     */
+    // Appended last on child JVM command line so request params cannot override server paths.
     private static final List<String> INHERITED_PROPERTIES = List.of(
             "addax.home", "addax.log", "logback.configurationFile", "console.enabled", "file.encoding");
+    private static final Set<String> INHERITED_PROPERTY_SET = Set.copyOf(INHERITED_PROPERTIES);
 
-    /** Response body documented for a submission that runs into the concurrency limit. */
-    private static final String TOO_MANY_TASKS_MESSAGE = "ERROR: Maximum number of concurrent tasks reached.";
-
-    /** How much of the end of a job log is read to report why the job failed. */
     private static final int ERROR_SCAN_BYTES = 64 * 1024;
-
-    /** How long a job gets to react to a cancellation before it is killed. */
     private static final int CANCEL_GRACE_SECONDS = 10;
-
     private static final int MAX_ERROR_LENGTH = 500;
 
-    private final ExecutorService executor;
+    private static final ProcessBuilder.Redirect NULL_REDIRECT = ProcessBuilder.Redirect.from(
+            new File(File.separatorChar == '\\' ? "NUL" : "/dev/null"));
+    private static final List<String> BASE_COMMAND = buildBaseCommand();
 
-    /** Seconds a job may run, 0 for no limit. */
     private final int taskTimeoutSeconds;
-
     private final Map<String, RunningTask> running = new ConcurrentHashMap<>();
+    private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "addax-task-timer");
+        t.setDaemon(true);
+        return t;
+    });
 
-    /**
-     * Construct TaskService with an ExecutorService used to watch tasks.
-     *
-     * @param executor ExecutorService used to wait for the job processes
-     * @param taskTimeoutSeconds seconds a job may run, 0 for no limit
-     */
-    public TaskService(ExecutorService executor, int taskTimeoutSeconds)
+    public TaskService(int taskTimeoutSeconds)
     {
-        this.executor = executor;
         this.taskTimeoutSeconds = taskTimeoutSeconds;
     }
 
-    /**
-     * Submit a task for asynchronous execution.
-     *
-     * <p>The job is staged in a temporary file named after {@code suffix}, because that suffix is
-     * what core uses to tell JSON and YAML apart. It is checked there before it is accepted, so a
-     * job that cannot even be parsed is rejected right away instead of failing while nobody is
-     * looking. Query parameters become {@code -D} properties of the job JVM, the way they are
-     * passed to the command line tool.
-     *
-     * @param jobJson job JSON or YAML content from the request body
-     * @param suffix file name suffix of the job, {@code .json} or {@code .yaml}
-     * @param params parameters of the request, set as system properties of the job
-     * @return the accepted task id or the reason the job was not accepted
-     */
+    /** Kept for compatibility; exits are observed via {@link Process#onExit()} without dedicated wait threads. */
+    public TaskService(ExecutorService executor, int taskTimeoutSeconds)
+    {
+        this(taskTimeoutSeconds);
+    }
+
     public SubmitResult submitTask(String jobJson, String suffix, Map<String, String> params)
     {
-        Path jobFile;
+        String content = jobJson == null ? "" : jobJson;
+        return submitTask(content.getBytes(StandardCharsets.UTF_8), content, suffix, params);
+    }
+
+    public SubmitResult submitTask(byte[] jobBytes, String suffix, Map<String, String> params)
+    {
+        return submitTask(jobBytes == null ? new byte[0] : jobBytes, null, suffix, params);
+    }
+
+    private SubmitResult submitTask(byte[] jobBytes, String jobText, String suffix, Map<String, String> params)
+    {
+        // Reject saturated submissions before parsing or staging files.
+        if (!TaskManager.tryAcquireSlot()) {
+            return new SubmitResult.Rejected(SubmitResult.Rejected.Reason.TOO_MANY_TASKS, TOO_MANY_TASKS_MESSAGE);
+        }
+
+        Map<String, String> safeParams = params == null ? Map.of() : params;
+        if (JobValidator.isAvailable()) {
+            String problem = JobValidator.validate(
+                    jobText != null ? jobText : new String(jobBytes, StandardCharsets.UTF_8), suffix, safeParams);
+            if (problem != null) {
+                TaskManager.releaseSlot();
+                return new SubmitResult.Rejected(SubmitResult.Rejected.Reason.INVALID_JOB, problem);
+            }
+        }
+
+        Path jobFile = null;
         try {
             jobFile = Files.createTempFile("addax-job-", suffix);
-            Files.writeString(jobFile, jobJson == null ? "" : jobJson, StandardCharsets.UTF_8);
+            Files.write(jobFile, jobBytes);
         }
         catch (IOException e) {
+            TaskManager.releaseSlot();
+            deleteQuietly(jobFile);
             LOG.log(Level.SEVERE, "Cannot stage the submitted job", e);
             return new SubmitResult.Rejected(SubmitResult.Rejected.Reason.INVALID_JOB, describeFailure(e));
-        }
-
-        String problem = validate(jobFile);
-        if (problem != null) {
-            deleteQuietly(jobFile);
-            return new SubmitResult.Rejected(SubmitResult.Rejected.Reason.INVALID_JOB, problem);
-        }
-
-        if (!TaskManager.tryAcquireSlot()) {
-            deleteQuietly(jobFile);
-            return new SubmitResult.Rejected(SubmitResult.Rejected.Reason.TOO_MANY_TASKS, TOO_MANY_TASKS_MESSAGE);
         }
 
         String taskId = UUID.randomUUID().toString();
         Process process;
         try {
-            process = launch(jobFile, taskId, params);
+            process = launch(jobFile, taskId, safeParams);
         }
         catch (IOException e) {
-            LOG.log(Level.SEVERE, "Cannot start the job process", e);
             TaskManager.releaseSlot();
             deleteQuietly(jobFile);
+            LOG.log(Level.SEVERE, "Cannot start the job process", e);
             throw new IllegalStateException("cannot start the job process: " + describeFailure(e), e);
         }
 
-        TaskManager.addTask(TaskInfo.running(taskId));
-        RunningTask task = new RunningTask(process, new AtomicBoolean());
+        RunningTask task = new RunningTask(taskId, process, jobFile);
         running.put(taskId, task);
-        try {
-            executor.submit(() -> await(taskId, jobFile, task));
+        TaskManager.addTask(TaskInfo.running(taskId));
+        if (taskTimeoutSeconds > 0) {
+            task.timeoutFuture = scheduler.schedule(() -> onTimeout(task), taskTimeoutSeconds, TimeUnit.SECONDS);
         }
-        catch (RuntimeException e) {
-            // nothing will ever watch this process, so it and everything it holds has to go
-            running.remove(taskId);
-            process.destroyForcibly();
-            TaskManager.updateTask(taskId, TaskInfo.Status.FAILED, null, describeFailure(e));
-            TaskManager.releaseSlot();
-            deleteQuietly(jobFile);
-            throw e;
-        }
+        process.onExit().whenComplete((exited, ignored) -> onProcessExit(task, exited));
         return new SubmitResult.Accepted(taskId);
     }
 
-    /**
-     * Get task information.
-     *
-     * @param taskId task id
-     * @return TaskInfo or null
-     */
-    public TaskInfo getTaskInfo(String taskId)
-    {
-        return TaskManager.getTask(taskId);
-    }
+    public TaskInfo getTaskInfo(String taskId) { return TaskManager.getTask(taskId); }
 
-    /**
-     * Cancel a running task by destroying its process.
-     *
-     * @param taskId id of the task
-     * @return whether the task was found, was still running and was cancelled
-     */
     public CancelOutcome cancel(String taskId)
     {
         RunningTask task = running.get(taskId);
         if (task == null) {
             return TaskManager.getTask(taskId) == null ? CancelOutcome.NOT_FOUND : CancelOutcome.NOT_RUNNING;
         }
+        if (task.finalized.get() || !task.process.isAlive()
+                || !task.cancelReason.compareAndSet(null, CANCELLED_ON_REQUEST)) {
+            return CancelOutcome.NOT_RUNNING;
+        }
         try {
-            cancel(task);
+            task.process.destroy();
+            if (!task.process.waitFor(CANCEL_GRACE_SECONDS, TimeUnit.SECONDS)) {
+                task.process.destroyForcibly();
+                task.process.waitFor();
+            }
         }
         catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            task.process().destroyForcibly();
+            task.process.destroyForcibly();
         }
-        return CancelOutcome.CANCELLED;
+        finalizeTask(task, TaskInfo.Status.CANCELLED, null, CANCELLED_ON_REQUEST);
+        task.awaitDone();
+        return task.finalStatus == TaskInfo.Status.CANCELLED ? CancelOutcome.CANCELLED : CancelOutcome.NOT_RUNNING;
     }
 
-    /**
-     * Kill the process of every running task. Registered as shutdown hook so that stopping the
-     * server does not leave jobs behind that keep writing into their targets.
-     */
     public void destroyRunningTasks()
     {
-        running.values().forEach(task -> task.process().destroyForcibly());
+        scheduler.shutdownNow();
+        running.values().forEach(task -> {
+            task.process.destroyForcibly();
+            deleteQuietly(task.jobFile);
+        });
     }
 
-    /** What happened to a cancellation request. */
-    public enum CancelOutcome
-    {
-        /** No task with that id is known. */
-        NOT_FOUND,
-        /** The task exists but is not running any more. */
-        NOT_RUNNING,
-        /** The task was running and its process has been destroyed. */
-        CANCELLED
-    }
+    public enum CancelOutcome { NOT_FOUND, NOT_RUNNING, CANCELLED }
 
-    private void await(String taskId, Path jobFile, RunningTask task)
+    private void onTimeout(RunningTask task)
     {
-        Process process = task.process();
-        try {
-            boolean finished;
-            if (taskTimeoutSeconds <= 0) {
-                process.waitFor();
-                finished = true;
-            }
-            else {
-                finished = process.waitFor(taskTimeoutSeconds, TimeUnit.SECONDS);
-            }
-
-            TaskInfo.Status status;
-            String error = null;
-            if (!finished) {
-                cancel(task);
-                status = TaskInfo.Status.CANCELLED;
-                error = "cancelled after the task timeout of " + taskTimeoutSeconds + "s";
-                LOG.log(Level.WARNING, "Task {0} cancelled: {1}", new Object[] {taskId, error});
-            }
-            else if (process.exitValue() == 0) {
-                status = TaskInfo.Status.SUCCESS;
-            }
-            else if (task.cancelled().get()) {
-                status = TaskInfo.Status.CANCELLED;
-                error = "cancelled on request";
-                LOG.log(Level.INFO, "Task {0} cancelled on request", taskId);
-            }
-            else {
-                status = TaskInfo.Status.FAILED;
-                error = describeExit(taskId, process.exitValue());
-                LOG.log(Level.WARNING, "Task {0} failed: {1}", new Object[] {taskId, error});
-            }
-            TaskManager.updateTask(taskId, status, status == TaskInfo.Status.SUCCESS ? "Job executed." : null, error);
+        String reason = "cancelled after the task timeout of " + taskTimeoutSeconds + "s";
+        if (task.finalized.get() || !task.cancelReason.compareAndSet(null, reason)) {
+            return;
         }
-        catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            process.destroyForcibly();
-            LOG.log(Level.WARNING, "Interrupted while waiting for task " + taskId, e);
-            TaskManager.updateTask(taskId, TaskInfo.Status.CANCELLED, null, "the server shut this task down");
+        // Escalate asynchronously so the single timer thread never blocks waiting on SIGTERM.
+        task.process.destroy();
+        task.forceKillFuture = scheduler.schedule(() -> {
+            if (task.process.isAlive()) {
+                task.process.destroyForcibly();
+            }
+        }, CANCEL_GRACE_SECONDS, TimeUnit.SECONDS);
+    }
+
+    private void onProcessExit(RunningTask task, Process exited)
+    {
+        String reason = task.cancelReason.get();
+        if (reason != null) {
+            finalizeTask(task, TaskInfo.Status.CANCELLED, null, reason);
+            return;
+        }
+        int exitCode = exited.exitValue();
+        if (exitCode == 0) {
+            finalizeTask(task, TaskInfo.Status.SUCCESS, "Job executed.", null);
+        }
+        else {
+            finalizeTask(task, TaskInfo.Status.FAILED, null, describeExit(task.taskId, exitCode));
+        }
+    }
+
+    private void finalizeTask(RunningTask task, TaskInfo.Status status, String result, String error)
+    {
+        if (!task.finalized.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            if (task.timeoutFuture != null) {
+                task.timeoutFuture.cancel(false);
+            }
+            if (task.forceKillFuture != null) {
+                task.forceKillFuture.cancel(false);
+            }
+            task.finalStatus = status;
+            running.remove(task.taskId, task);
+            TaskManager.updateTask(task.taskId, status, result, error);
+            deleteQuietly(task.jobFile);
+            TaskManager.releaseSlot();
+            if (status == TaskInfo.Status.FAILED) {
+                LOG.log(Level.WARNING, "Task {0} failed: {1}", new Object[] {task.taskId, error});
+            }
+            else if (status == TaskInfo.Status.CANCELLED) {
+                LOG.log(CANCELLED_ON_REQUEST.equals(error) ? Level.INFO : Level.WARNING,
+                        "Task {0} cancelled: {1}", new Object[] {task.taskId, error});
+            }
         }
         finally {
-            running.remove(taskId);
-            deleteQuietly(jobFile);
-            TaskManager.releaseSlot();
+            task.done.countDown();
         }
     }
 
-    /**
-     * Ask the job to stop and make sure it does.
-     *
-     * @param task job to cancel
-     * @throws InterruptedException when the wait for the process is interrupted
-     */
-    private static void cancel(RunningTask task)
-            throws InterruptedException
+    private static List<String> buildBaseCommand()
     {
-        task.cancelled().set(true);
-        Process process = task.process();
-        process.destroy();
-        if (!process.waitFor(CANCEL_GRACE_SECONDS, TimeUnit.SECONDS)) {
-            process.destroyForcibly();
-            process.waitFor();
+        List<String> base = new ArrayList<>();
+        base.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
+        for (String arg : ManagementFactory.getRuntimeMXBean().getInputArguments()) {
+            if (arg.startsWith("-agentlib:jdwp") || arg.startsWith("-Xrunjdwp") || arg.startsWith("-Dlog.file.name=")) {
+                continue;
+            }
+            if (arg.startsWith("-D")) {
+                int eq = arg.indexOf('=');
+                if (INHERITED_PROPERTY_SET.contains(eq > 2 ? arg.substring(2, eq) : arg.substring(2))) {
+                    continue;
+                }
+            }
+            base.add(arg);
         }
+        return List.copyOf(base);
     }
 
-    /**
-     * Start the job in a JVM of its own, the same way the command line tool starts one.
-     *
-     * @param jobFile staged job configuration
-     * @param taskId id of the task, used to name the log of the job
-     * @param params parameters of the request, each one becomes a property of the job
-     * @return the running process
-     * @throws IOException when the process cannot be started
-     */
     private static Process launch(Path jobFile, String taskId, Map<String, String> params)
             throws IOException
     {
-        List<String> command = new ArrayList<>();
-        command.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
-        // run the job with the same JVM options the server got, so it behaves like a command
-        // line run (heap, GC, agents)
-        command.addAll(ManagementFactory.getRuntimeMXBean().getInputArguments());
-        // request parameters act like the -D parameters of the command line tool
-        params.forEach((name, value) -> command.add("-D" + name + "=" + value));
+        List<String> cmd = new ArrayList<>(BASE_COMMAND.size() + params.size() + INHERITED_PROPERTIES.size() + 6);
+        cmd.addAll(BASE_COMMAND);
+        params.forEach((k, v) -> cmd.add("-D" + k + "=" + v));
         for (String name : INHERITED_PROPERTIES) {
             String value = System.getProperty(name);
             if (value != null) {
-                command.add("-D" + name + "=" + value);
+                cmd.add("-D" + name + "=" + value);
             }
         }
-        command.add("-Dlog.file.name=" + logFileName(taskId));
-        command.add("-cp");
-        command.add(System.getProperty("java.class.path"));
-        command.add(ENGINE_CLASS);
-        command.add("-job");
-        command.add(jobFile.toString());
+        cmd.add("-Dlog.file.name=addax-" + taskId + ".log");
+        cmd.add("-cp");
+        cmd.add(System.getProperty("java.class.path"));
+        cmd.add(ENGINE_CLASS);
+        cmd.add("-job");
+        cmd.add(jobFile.toString());
 
-        // the job writes its console output where the server writes it, the log file of the job
-        // is the place to look for details of a failure. Its input comes from /dev/null so that a
-        // job cannot take over the terminal of the server.
-        return new ProcessBuilder(command)
-                .redirectInput(ProcessBuilder.Redirect.from(new File("/dev/null")))
+        return new ProcessBuilder(cmd)
+                .redirectInput(NULL_REDIRECT)
                 .redirectOutput(ProcessBuilder.Redirect.INHERIT)
                 .redirectError(ProcessBuilder.Redirect.INHERIT)
                 .start();
     }
 
-    /**
-     * Check the staged job with the parser the job is going to use, so that an unacceptable job
-     * is rejected at submission time rather than failing while nobody is looking.
-     *
-     * <p>Core is on the class path at runtime only, so the parser is looked up by reflection.
-     * When it cannot be found the job is accepted unvalidated and the task reports the problem.
-     *
-     * @param jobFile staged job configuration
-     * @return why the job is not acceptable, or null when it is
-     */
-    private static String validate(Path jobFile)
-    {
-        Method parse;
-        try {
-            parse = Class.forName(CONFIG_PARSER_CLASS).getMethod("parse", String.class);
-        }
-        catch (ClassNotFoundException | NoSuchMethodException e) {
-            return null;
-        }
-        try {
-            parse.invoke(null, jobFile.toString());
-            return null;
-        }
-        catch (InvocationTargetException e) {
-            return describeFailure(e.getTargetException());
-        }
-        catch (ReflectiveOperationException e) {
-            return null;
-        }
-    }
-
-    /**
-     * Describe why a job process failed: the last error it logged, plus the exit code.
-     *
-     * @param taskId id of the task, its log file is looked up with it
-     * @param exitCode exit code of the job process
-     * @return error message for the status of the task
-     */
     private static String describeExit(String taskId, int exitCode)
     {
         String logged = lastErrorLine(taskId);
-        if (logged == null) {
-            return "the job process exited with code " + exitCode;
-        }
-        return logged + " (exit code " + exitCode + ", see " + logFileName(taskId) + ")";
+        return logged == null
+                ? "the job process exited with code " + exitCode
+                : logged + " (exit code " + exitCode + ", see addax-" + taskId + ".log)";
     }
 
-    /**
-     * Read the last line a job logged as an error, or its last line of output when it logged no
-     * error at all. The job logs into {@code $addax.log} with logback, so only the tail of the
-     * file is read.
-     *
-     * @param taskId id of the task
-     * @return the line to report, or null when the log cannot be read
-     */
     private static String lastErrorLine(String taskId)
     {
         String logDir = System.getProperty("addax.log");
         if (logDir == null || logDir.isBlank()) {
             return null;
         }
-        Path log = Path.of(logDir, logFileName(taskId));
-        String[] lines;
-        try {
-            long size = Files.size(log);
-            long from = Math.max(0, size - ERROR_SCAN_BYTES);
-            ByteBuffer buffer = ByteBuffer.allocate((int) (size - from));
-            try (SeekableByteChannel channel = Files.newByteChannel(log)) {
-                channel.position(from);
-                while (buffer.hasRemaining() && channel.read(buffer) >= 0) {
-                    // read the tail of the log
-                }
+        String tail;
+        try (SeekableByteChannel ch = Files.newByteChannel(Path.of(logDir, "addax-" + taskId + ".log"))) {
+            long size = ch.size();
+            if (size <= 0) {
+                return null;
             }
-            lines = new String(buffer.array(), 0, buffer.position(), StandardCharsets.UTF_8).split("\n");
+            long from = Math.max(0, size - ERROR_SCAN_BYTES);
+            ByteBuffer buf = ByteBuffer.allocate((int) (size - from));
+            ch.position(from);
+            while (buf.hasRemaining() && ch.read(buf) >= 0) {
+                // read tail
+            }
+            tail = new String(buf.array(), 0, buf.position(), StandardCharsets.UTF_8);
         }
         catch (IOException e) {
             return null;
         }
 
-        for (int i = lines.length - 1; i >= 0; i--) {
-            String line = lines[i].trim();
-            if (line.contains(" ERROR ") || line.startsWith("ERROR ")) {
-                return abbreviate(line);
+        // Scan backwards without allocating a split array.
+        String fallback = null;
+        String matched = null;
+        for (int end = tail.length(); end > 0; ) {
+            int nl = tail.lastIndexOf('\n', end - 1);
+            int s = nl + 1, e = end;
+            while (s < e && tail.charAt(s) <= ' ') s++;
+            while (e > s && tail.charAt(e - 1) <= ' ') e--;
+            if (s < e) {
+                String line = tail.substring(s, e);
+                if (line.contains(" ERROR ") || line.startsWith("ERROR ")) {
+                    matched = line;
+                    break;
+                }
+                if (fallback == null) {
+                    fallback = line;
+                }
             }
+            end = nl;
         }
-        for (int i = lines.length - 1; i >= 0; i--) {
-            if (!lines[i].isBlank()) {
-                return abbreviate(lines[i].trim());
-            }
-        }
-        return null;
+        String result = matched != null ? matched : fallback;
+        return result == null ? null
+                : (result.length() <= MAX_ERROR_LENGTH ? result : result.substring(0, MAX_ERROR_LENGTH) + "...");
     }
 
-    private static String abbreviate(String line)
-    {
-        return line.length() <= MAX_ERROR_LENGTH ? line : line.substring(0, MAX_ERROR_LENGTH) + "...";
-    }
-
-    private static String logFileName(String taskId)
-    {
-        return "addax-" + taskId + ".log";
-    }
-
-    /**
-     * Describe a failure with the innermost cause, which is what callers need to act on.
-     *
-     * @param e failure thrown while handling the task
-     * @return the failure and, when it differs, its root cause
-     */
     static String describeFailure(Throwable e)
     {
         String description = e.toString();
@@ -441,25 +364,236 @@ public class TaskService
         while (root.getCause() != null && root.getCause() != root) {
             root = root.getCause();
         }
-        if (root != e && !Objects.equals(root.toString(), description)) {
-            description = description + " (caused by: " + root + ")";
-        }
-        return description;
+        return (root != e && !Objects.equals(root.toString(), description))
+                ? description + " (caused by: " + root + ")" : description;
     }
 
     private static void deleteQuietly(Path file)
     {
-        if (file == null) {
-            return;
-        }
-        try {
-            Files.deleteIfExists(file);
-        }
-        catch (IOException ignored) {
-            // the file lives in the temp directory, a leftover is not worth failing a task for
+        if (file != null) {
+            try { Files.deleteIfExists(file); } catch (IOException ignored) { }
         }
     }
 
-    /** A job process together with the flag that tells a cancellation from a failure. */
-    private record RunningTask(Process process, AtomicBoolean cancelled) {}
+    private static final class RunningTask
+    {
+        final String taskId;
+        final Process process;
+        final Path jobFile;
+        final AtomicReference<String> cancelReason = new AtomicReference<>();
+        final AtomicBoolean finalized = new AtomicBoolean();
+        final CountDownLatch done = new CountDownLatch(1);
+        volatile TaskInfo.Status finalStatus;
+        volatile ScheduledFuture<?> timeoutFuture;
+        volatile ScheduledFuture<?> forceKillFuture;
+
+        RunningTask(String taskId, Process process, Path jobFile)
+        {
+            this.taskId = taskId;
+            this.process = process;
+            this.jobFile = jobFile;
+        }
+
+        void awaitDone()
+        {
+            try { done.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        }
+    }
+
+    /**
+     * In-memory validator using cached MethodHandles to fastjson2 / SnakeYAML (runtime deps from addax-core).
+     * Resolves per-request {@code ${param}} placeholders and caches verified plugin paths without disk staging
+     * or {@code ConfigParser}'s {@code System.setProperty} side effect.
+     */
+    static final class JobValidator
+    {
+        private static final MethodHandle JSON_PARSE;
+        private static final MethodHandle YAML_LOAD;
+        private static final ThreadLocal<Object> YAML_INSTANCE;
+        private static final Set<String> KNOWN_PLUGINS = ConcurrentHashMap.newKeySet();
+
+        static {
+            MethodHandles.Lookup lookup = MethodHandles.publicLookup();
+            MethodHandle jsonParse = null;
+            try {
+                jsonParse = lookup.findStatic(Class.forName("com.alibaba.fastjson2.JSON"),
+                        "parse", MethodType.methodType(Object.class, String.class));
+            }
+            catch (Throwable ignored) { }
+            JSON_PARSE = jsonParse;
+
+            MethodHandle yamlLoad = null;
+            ThreadLocal<Object> yamlLocal = null;
+            try {
+                Class<?> yamlCls = Class.forName("org.yaml.snakeyaml.Yaml");
+                Class<?> baseCtor = Class.forName("org.yaml.snakeyaml.constructor.BaseConstructor");
+                Class<?> safeCtor = Class.forName("org.yaml.snakeyaml.constructor.SafeConstructor");
+                Class<?> optsCls = Class.forName("org.yaml.snakeyaml.LoaderOptions");
+                MethodHandle newOpts = lookup.findConstructor(optsCls, MethodType.methodType(void.class));
+                MethodHandle newSafe = lookup.findConstructor(safeCtor, MethodType.methodType(void.class, optsCls));
+                MethodHandle newYaml = lookup.findConstructor(yamlCls, MethodType.methodType(void.class, baseCtor));
+                yamlLoad = lookup.findVirtual(yamlCls, "load", MethodType.methodType(Object.class, String.class));
+                yamlLocal = ThreadLocal.withInitial(() -> {
+                    try { return newYaml.invoke(newSafe.invoke(newOpts.invoke())); }
+                    catch (Throwable e) { throw new IllegalStateException(e); }
+                });
+            }
+            catch (Throwable ignored) { }
+            YAML_LOAD = yamlLoad;
+            YAML_INSTANCE = yamlLocal;
+        }
+
+        static boolean isAvailable() { return JSON_PARSE != null || YAML_LOAD != null; }
+
+        static String validate(String content, String suffix, Map<String, String> params)
+        {
+            if (content == null || content.isBlank()) {
+                return "The configure file is empty.";
+            }
+            String resolved = resolveVariables(content, params);
+            String lower = suffix == null ? "" : suffix.toLowerCase(Locale.ROOT);
+            boolean isYaml = lower.endsWith(".yaml") || lower.endsWith(".yml");
+            Object parsed;
+            try {
+                if (isYaml) {
+                    if (YAML_LOAD == null) {
+                        return null;
+                    }
+                    parsed = YAML_LOAD.invoke(YAML_INSTANCE.get(), resolved);
+                    if (parsed == null) {
+                        return "The configure file is empty.";
+                    }
+                    if (!(parsed instanceof Map<?, ?>) && !(parsed instanceof List<?>)) {
+                        return "The configuration is incorrect. The configuration you provided is not in valid YAML format: top-level node must be a map or list.";
+                    }
+                }
+                else {
+                    if (JSON_PARSE == null) {
+                        return null;
+                    }
+                    parsed = JSON_PARSE.invoke(resolved);
+                }
+            }
+            catch (Throwable e) {
+                return describeFailure(e);
+            }
+            return validateStructureAndPlugins(parsed);
+        }
+
+        private static String validateStructureAndPlugins(Object root)
+        {
+            if (!(root instanceof Map<?, ?> rootMap) || !(rootMap.get("job") instanceof Map<?, ?> job)) {
+                return "The configuration item 'job.content' is required";
+            }
+            Object rawContent = job.get("content");
+            if (rawContent instanceof List<?> list) {
+                if (list.isEmpty()) {
+                    return "The configuration item 'job.content' cannot be an empty list.";
+                }
+                rawContent = list.get(0);
+            }
+            if (!(rawContent instanceof Map<?, ?> content) || content.isEmpty()) {
+                return "The configuration item 'job.content' is required";
+            }
+
+            String err = checkEndpoint(content, "reader");
+            if (err != null) {
+                return err;
+            }
+            err = checkEndpoint(content, "writer");
+            if (err != null) {
+                return err;
+            }
+
+            String addaxHome = System.getProperty("addax.home");
+            if (addaxHome == null || addaxHome.isBlank()) {
+                return null;
+            }
+            String readerName = (String) ((Map<?, ?>) content.get("reader")).get("name");
+            String writerName = (String) ((Map<?, ?>) content.get("writer")).get("name");
+            if ((err = checkPlugin(addaxHome, readerName)) != null) return err;
+            if ((err = checkPlugin(addaxHome, writerName)) != null) return err;
+            if ((err = checkHandlerPlugin(addaxHome, job.get("preHandler"))) != null) return err;
+            return checkHandlerPlugin(addaxHome, job.get("postHandler"));
+        }
+
+        private static String checkEndpoint(Map<?, ?> content, String role)
+        {
+            if (!(content.get(role) instanceof Map<?, ?> ep)) {
+                return "The configuration item 'job.content." + role + "' is required";
+            }
+            if (!(ep.get("name") instanceof String name) || name.isBlank()) {
+                return "The configuration item 'job.content." + role + ".name' is required";
+            }
+            Object param = ep.get("parameter");
+            if (param == null) {
+                return "The configuration item 'job.content." + role + ".parameter' is required";
+            }
+            if (param instanceof Map<?, ?> p && p.get("connection") instanceof List<?> cl && cl.isEmpty()) {
+                return "The configuration item 'job.content." + role + ".parameter.connection' cannot be an empty list.";
+            }
+            return null;
+        }
+
+        private static String checkHandlerPlugin(String addaxHome, Object handler)
+        {
+            return (handler instanceof Map<?, ?> m && m.get("pluginName") instanceof String n && !n.isEmpty())
+                    ? checkPlugin(addaxHome, n) : null;
+        }
+
+        private static String checkPlugin(String addaxHome, String plugin)
+        {
+            if (plugin.indexOf('/') >= 0 || plugin.indexOf('\\') >= 0 || plugin.contains("..")) {
+                return "The plugin '" + plugin + "' has not installed yet";
+            }
+            String key = addaxHome + '\0' + plugin;
+            if (KNOWN_PLUGINS.contains(key)) {
+                return null;
+            }
+            Path pluginJson = Path.of(addaxHome, "plugin", plugin.endsWith("reader") ? "reader" : "writer", plugin, "plugin.json");
+            if (!Files.isRegularFile(pluginJson)) {
+                return "The plugin '" + plugin + "' has not installed yet";
+            }
+            KNOWN_PLUGINS.add(key);
+            return null;
+        }
+
+        static String resolveVariables(String text, Map<String, String> params)
+        {
+            int pos = text.indexOf('$');
+            if (pos < 0) {
+                return text;
+            }
+            int len = text.length(), copied = 0;
+            StringBuilder out = null;
+            while (pos >= 0 && pos + 1 < len) {
+                int start = pos + 1;
+                boolean braced = text.charAt(start) == '{';
+                if (braced) start++;
+                int end = start;
+                while (end < len && isWordChar(text.charAt(end))) end++;
+                int tokenEnd = (braced && end < len && text.charAt(end) == '}') ? end + 1 : end;
+                if (end > start) {
+                    String name = text.substring(start, end);
+                    String val = INHERITED_PROPERTY_SET.contains(name)
+                            ? System.getProperty(name) : params.getOrDefault(name, System.getProperty(name));
+                    if (val != null && !val.isBlank()) {
+                        if (out == null) out = new StringBuilder(len + 32);
+                        out.append(text, copied, pos).append(val);
+                        copied = tokenEnd;
+                    }
+                    pos = text.indexOf('$', tokenEnd);
+                }
+                else {
+                    pos = text.indexOf('$', pos + 1);
+                }
+            }
+            return out == null ? text : out.append(text, copied, len).toString();
+        }
+
+        private static boolean isWordChar(char c)
+        {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+        }
+    }
 }
