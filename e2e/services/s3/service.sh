@@ -1,7 +1,7 @@
 # shellcheck shell=bash
-# S3 (MinIO) service definition for on-demand Tier 1 E2E cases.
+# S3 (RustFS) service definition for on-demand Tier 1 E2E cases.
 
-S3_IMAGE="${S3_IMAGE:-minio/minio:RELEASE.2025-09-07T16-13-09Z}"
+S3_IMAGE="${S3_IMAGE:-rustfs/rustfs:1.0.7}"
 S3_CONTAINER="${S3_CONTAINER:-addax-e2e-s3}"
 S3_HOST="${S3_HOST:-127.0.0.1}"
 S3_PORT="${S3_PORT:-19000}"
@@ -40,15 +40,17 @@ svc_start() {
         log "s3: creating container ${S3_CONTAINER} from ${S3_IMAGE}"
         # shellcheck disable=SC2046
         rt run -d --name "$S3_CONTAINER" \
-            -e MINIO_ROOT_USER="$S3_ACCESS_ID" \
-            -e MINIO_ROOT_PASSWORD="$S3_ACCESS_KEY" \
+            -e RUSTFS_ACCESS_KEY="$S3_ACCESS_ID" \
+            -e RUSTFS_SECRET_KEY="$S3_ACCESS_KEY" \
+            -e RUSTFS_ADDRESS="0.0.0.0:9000" \
+            -e RUSTFS_CONSOLE_ENABLE="false" \
             $(rt_publish_port "$S3_HOST" "$S3_PORT" 9000) \
-            "$S3_IMAGE" server /data >/dev/null
+            "$S3_IMAGE" >/dev/null
     fi
 }
 
 svc_ready() {
-    curl -fsS --noproxy '*' "http://${S3_HOST}:${S3_PORT}/minio/health/live" >/dev/null 2>&1
+    curl -fsS --noproxy '*' "http://${S3_HOST}:${S3_PORT}/health/ready" >/dev/null 2>&1
 }
 
 svc_stop() {

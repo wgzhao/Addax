@@ -311,7 +311,7 @@ Each Tier 1 case runs in an isolated CI matrix leg with its own modular service 
 | 410_mongodb_roundtrip | mongodb | txtfilereader + mongodbreader | mongodbwriter + txtfilewriter | `preSql` drop, `insert`, `update(id)`, arrays, nested JSON, date, constant column |
 | 420_elasticsearch_roundtrip | elasticsearch | txtfilereader + elasticsearchreader | elasticsearchwriter + txtfilewriter | `_id` + typed mappings, array/object, `batchSize` scroll pagination, filtered search |
 | 430_sftp_roundtrip | sftp | txtfilereader + ftpreader | ftpwriter + txtfilewriter | SFTP plain CSV (`header`/`skipHeader`) and `gzip` compressed round-trip (`column: ["*"]`) |
-| 440_s3_roundtrip | s3 | txtfilereader + s3reader | s3writer + txtfilewriter | path-style S3 API (MinIO), multi-channel write (`part_<uuid>.csv`), wildcard read (`part_*.csv`) |
+| 440_s3_roundtrip | s3 | txtfilereader + s3reader | s3writer + txtfilewriter | path-style S3 API (RustFS), multi-channel write (`part_<uuid>.csv`), wildcard read (`part_*.csv`) |
 
 The fixture behind all of them is six rows carrying the values that readers and writers
 actually get wrong: CJK, an embedded delimiter and double quote, a backslash, leading
