@@ -1,0 +1,39 @@
+{
+  "job": {
+    "setting": {
+      "speed": { "channel": 2 },
+      "errorLimit": { "record": 0 }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "clickhousereader",
+          "parameter": {
+            "username": "${clickhouse_user}",
+            "password": "${clickhouse_password}",
+            "column": ["id", "name", "qty", "price", "active", "d", "dt"],
+            "splitPk": "id",
+            "where": "id > 0",
+            "connection": {
+              "table": ["e2e_src"],
+              "jdbcUrl": "${clickhouse_jdbc_url}"
+            }
+          }
+        },
+        "writer": {
+          "name": "txtfilewriter",
+          "parameter": {
+            "path": "${e2e_out_dir}",
+            "fileName": "out",
+            "fileFormat": "csv",
+            "writeMode": "truncate",
+            "fieldDelimiter": ",",
+            "nullFormat": "<null>",
+            "dateFormat": "yyyy-MM-dd HH:mm:ss",
+            "encoding": "UTF-8"
+          }
+        }
+      }
+    ]
+  }
+}

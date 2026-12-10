@@ -25,19 +25,24 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 . "${SCRIPT_DIR}/lib/addax.sh"
 # shellcheck source=lib/runtime.sh
 . "${SCRIPT_DIR}/lib/runtime.sh"
+# shellcheck source=lib/service.sh
+. "${SCRIPT_DIR}/lib/service.sh"
 
 usage() {
     cat <<'EOF'
 Usage: run.sh [options] [case-glob ...]
 
 Options:
-  -d, --dbs <list>     databases available this run (comma or space separated).
-                       A case runs only if every database it needs is listed.
-                       Default: no filtering -- every case runs.
-  -t, --tier <tier>    filter cases by tier: core, plugin, or all (default: all)
-  -l, --list           list the cases that would run, then exit
-      --update-expect  rewrite expect*.txt from actual output (review the diff!)
-  -h, --help           this message
+  -d, --dbs <list>      databases available this run (comma or space separated).
+                        A case runs only if every database it needs is listed.
+                        Default: no filtering -- every case runs.
+  -s, --services <list> modular services available this run (comma or space separated).
+                        A case runs only if every service it needs is listed.
+                        Default: no filtering -- every case runs.
+  -t, --tier <tier>     filter cases by tier: core, plugin, or all (default: all)
+  -l, --list            list the cases that would run, then exit
+      --update-expect   rewrite expect*.txt from actual output (review the diff!)
+  -h, --help            this message
 
 Environment:
   ADDAX_HOME           distribution to test (default: newest ../target/addax-*)
@@ -48,6 +53,7 @@ EOF
 }
 
 DB_FILTER=""
+SERVICE_FILTER=""
 TIER_FILTER="all"
 LIST_ONLY=0
 CASE_GLOBS=()
@@ -55,6 +61,7 @@ CASE_GLOBS=()
 while [ $# -gt 0 ]; do
     case "$1" in
         -d|--dbs) DB_FILTER="$(printf '%s' "$2" | tr ',' ' ')"; shift 2 ;;
+        -s|--services) SERVICE_FILTER="$(printf '%s' "$2" | tr ',' ' ')"; shift 2 ;;
         -t|--tier) TIER_FILTER="$2"; shift 2 ;;
         -l|--list) LIST_ONLY=1; shift ;;
         --update-expect) E2E_UPDATE_EXPECT=1; shift ;;
@@ -93,6 +100,18 @@ case_dbs_available() { # case_dbs
     return 0
 }
 
+case_services_available() { # case_services
+    [ -n "$SERVICE_FILTER" ] || return 0
+    local svc
+    for svc in $1; do
+        case " ${SERVICE_FILTER} " in
+            *" ${svc} "*) ;;
+            *) return 1 ;;
+        esac
+    done
+    return 0
+}
+
 case_matches_tier() { # case_dir
     [ "$TIER_FILTER" = "all" ] && return 0
     local tier
@@ -102,7 +121,7 @@ case_matches_tier() { # case_dir
 }
 
 select_cases() { # prints one case directory per line
-    local dir name dbs
+    local dir name dbs svcs
     for dir in "${E2E_CASES_DIR}"/*/; do
         [ -d "$dir" ] || continue
         dir="${dir%/}"
@@ -111,19 +130,45 @@ select_cases() { # prints one case directory per line
         case_matches_tier "$dir" || continue
         dbs="$(read_case_env "$dir" DBS)"
         case_dbs_available "$dbs" || continue
+        svcs="$(read_case_env "$dir" SERVICES)"
+        case_services_available "$svcs" || continue
         printf '%s\n' "$dir"
     done
 }
 
-# Whether any case of the selection asks for a database, which is what decides if a
-# container runtime is needed at all. Reads the file select_cases wrote, so it sees the
-# selection rather than the globs.
+# Whether any case of the selection asks for a database or service, which decides if a
+# container runtime is needed at all.
 selected_cases_need_db() { # case_list_file
     local dir
     while IFS= read -r dir; do
         [ -n "$(read_case_env "$dir" DBS)" ] && return 0
     done <"$1"
     return 1
+}
+
+selected_cases_need_services() { # case_list_file
+    local dir
+    while IFS= read -r dir; do
+        [ -n "$(read_case_env "$dir" SERVICES)" ] && return 0
+    done <"$1"
+    return 1
+}
+
+collect_selected_services() { # case_list_file -> space-separated unique service list
+    local dir svcs s seen=" " out=""
+    while IFS= read -r dir; do
+        svcs="$(read_case_env "$dir" SERVICES)"
+        for s in $svcs; do
+            case "$seen" in
+                *" ${s} "*) ;;
+                *)
+                    seen="${seen}${s} "
+                    out="${out}${out:+ }${s}"
+                    ;;
+            esac
+        done
+    done <"$1"
+    printf '%s' "$out"
 }
 
 # --- running one case --------------------------------------------------------
@@ -194,13 +239,20 @@ DBS=...); a directory without it is not a case."
     : "${DBS?case.env must define DBS}"
     SRC_DB="${SRC_DB:-}"
     DST_DB="${DST_DB:-}"
-    export DBS SRC_DB DST_DB
+    SERVICES="${SERVICES:-}"
+    export DBS SRC_DB DST_DB SERVICES
 
-    log_step "${name}   [DBS=${DBS}]"
+    log_step "${name}   [DBS=${DBS}${SERVICES:+ SERVICES=${SERVICES}}]"
 
     for db in $DBS; do
         db_container "$db" >/dev/null || die "case.env lists an unknown database: $db"
         db_reset "$db"
+    done
+
+    local svc
+    for svc in $SERVICES; do
+        service_load "$svc"
+        svc_apply_endpoint
     done
 
     if [ -f "$case_dir/setup.sh" ]; then
@@ -243,8 +295,10 @@ if [ "$LIST_ONLY" = 1 ]; then
         tier="$(read_case_env "$dir" TIER)"
         [ -n "$tier" ] || tier="core"
         plugins="$(read_case_env "$dir" PLUGINS)"
-        printf '%-34s TIER=%-6s DBS=%-14s %s%s\n' "$(basename "$dir")" \
+        svcs="$(read_case_env "$dir" SERVICES)"
+        printf '%-34s TIER=%-6s DBS=%-14s %s%s%s\n' "$(basename "$dir")" \
             "$tier" "$(read_case_env "$dir" DBS)" "$(describe_verify "$dir")" \
+            "${svcs:+  SERVICES=${svcs}}" \
             "${plugins:+  PLUGINS=${plugins}}"
     done
     exit 0
@@ -272,23 +326,38 @@ if [ ! -s "$CASE_LIST_FILE" ]; then
     die "no cases selected (globs: ${CASE_GLOBS[*]:-<none>}, dbs: ${DB_FILTER:-<any>})"
 fi
 
-# The container runtime is only needed for the cases that ask for a database: the file and
-# object store cases run against nothing but the distribution, and a machine without Docker
-# can run those. A run that selects database cases takes the path it always took.
-if selected_cases_need_db "$CASE_LIST_FILE"; then
-    # After db.env (which supplies the container names) and before any JDBC URL is
-    # built: the container runtime reaches its databases at the container's own
-    # address rather than through a published port.
-    rt_detect
-    rt_apply_endpoints
+# The container runtime is only needed for the cases that ask for a database or service:
+# the Tier 0 file and embedded cases run against nothing but the distribution.
+need_db=0
+need_svc=0
+selected_cases_need_db "$CASE_LIST_FILE" && need_db=1
+selected_cases_need_services "$CASE_LIST_FILE" && need_svc=1
 
-    for db in $DB_FILTER; do
-        db_container "$db" >/dev/null || die "--dbs lists an unknown database: $db"
-        db_ready "$db" || die "$db is not reachable. Start the databases first:
+if [ "$need_db" -eq 1 ] || [ "$need_svc" -eq 1 ]; then
+    rt_detect
+    if [ "$need_db" -eq 1 ]; then
+        # After db.env (which supplies the container names) and before any JDBC URL is
+        # built: the container runtime reaches its databases at the container's own
+        # address rather than through a published port.
+        rt_apply_endpoints
+
+        for db in $DB_FILTER; do
+            db_container "$db" >/dev/null || die "--dbs lists an unknown database: $db"
+            db_ready "$db" || die "$db is not reachable. Start the databases first:
   ./e2e/start-db.sh --dbs ${DB_FILTER// /,}"
-    done
+        done
+    fi
+    if [ "$need_svc" -eq 1 ]; then
+        check_services="${SERVICE_FILTER:-$(collect_selected_services "$CASE_LIST_FILE")}"
+        for svc in $check_services; do
+            service_load "$svc"
+            svc_apply_endpoint
+            svc_ready || die "$svc is not reachable. Start the service first:
+  ./e2e/start-service.sh $svc"
+        done
+    fi
 else
-    log "no selected case needs a database, the container runtime stays unused"
+    log "no selected case needs a database or service, the container runtime stays unused"
 fi
 
 log "ADDAX_HOME: $ADDAX_HOME"

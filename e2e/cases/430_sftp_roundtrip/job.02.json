@@ -1,0 +1,47 @@
+{
+  "job": {
+    "setting": {
+      "speed": { "channel": 1 },
+      "errorLimit": { "record": 0 }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "ftpreader",
+          "parameter": {
+            "protocol": "sftp",
+            "host": "${sftp_host}",
+            "port": "${sftp_port}",
+            "username": "${sftp_user}",
+            "password": "${sftp_password}",
+            "path": ["/upload/e2e/plain*"],
+            "encoding": "UTF-8",
+            "fieldDelimiter": ",",
+            "skipHeader": true,
+            "nullFormat": "<null>",
+            "column": [
+              { "index": 0, "type": "long" },
+              { "index": 1, "type": "string" },
+              { "index": 2, "type": "double" },
+              { "index": 3, "type": "boolean" },
+              { "index": 4, "type": "date", "format": "yyyy-MM-dd" }
+            ]
+          }
+        },
+        "writer": {
+          "name": "txtfilewriter",
+          "parameter": {
+            "path": "${e2e_out_dir}",
+            "fileName": "plain_out",
+            "fileFormat": "csv",
+            "writeMode": "truncate",
+            "fieldDelimiter": ",",
+            "nullFormat": "<null>",
+            "dateFormat": "yyyy-MM-dd",
+            "encoding": "UTF-8"
+          }
+        }
+      }
+    ]
+  }
+}

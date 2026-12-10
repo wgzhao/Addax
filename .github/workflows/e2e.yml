@@ -57,6 +57,7 @@ jobs:
       run_core: ${{ steps.select.outputs.run_core }}
       core_cases: ${{ steps.select.outputs.core_cases }}
       local_plugin_cases: ${{ steps.select.outputs.local_plugin_cases }}
+      service_plugin_matrix: ${{ steps.select.outputs.service_plugin_matrix }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -197,8 +198,61 @@ jobs:
           retention-days: 5
           if-no-files-found: ignore
 
+  service-plugin-e2e:
+    needs: plan
+    if: needs.plan.outputs.service_plugin_matrix != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      E2E_WORK_DIR: /tmp/addax-e2e
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.service_plugin_matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Maven
+        uses: stCarolas/setup-maven@v5
+        with:
+          maven-version: 3.8.8
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6.3.0
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: maven
+
+      - name: Build minimal distribution
+        run: e2e/assemble.sh --cases "${{ matrix.cases }}" --out target/addax-e2e-min
+
+      - name: Start service (${{ matrix.service }})
+        run: e2e/start-service.sh "${{ matrix.service }}"
+
+      - name: Run service plugin E2E cases
+        run: ADDAX_HOME="$(pwd)/target/addax-e2e-min" e2e/run.sh --tier plugin --services "${{ matrix.service }}" ${{ matrix.cases }}
+
+      - name: Case logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-service-${{ matrix.service }}-logs
+          path: ${{ env.E2E_WORK_DIR }}
+          retention-days: 5
+          if-no-files-found: ignore
+
+      - name: Service container logs
+        if: failure()
+        run: |
+          docker logs --tail 200 "addax-e2e-${{ matrix.service }}" 2>&1 || true
+
+      - name: Stop service (${{ matrix.service }})
+        if: always()
+        run: e2e/stop-service.sh "${{ matrix.service }}"
+
   e2e-gate:
-    needs: [plan, core-e2e, plugin-e2e]
+    needs: [plan, core-e2e, plugin-e2e, service-plugin-e2e]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -208,7 +262,8 @@ jobs:
           echo "plan=${{ needs.plan.result }}"
           echo "core-e2e=${{ needs.core-e2e.result }}"
           echo "plugin-e2e=${{ needs.plugin-e2e.result }}"
-          for res in "${{ needs.plan.result }}" "${{ needs.core-e2e.result }}" "${{ needs.plugin-e2e.result }}"; do
+          echo "service-plugin-e2e=${{ needs.service-plugin-e2e.result }}"
+          for res in "${{ needs.plan.result }}" "${{ needs.core-e2e.result }}" "${{ needs.plugin-e2e.result }}" "${{ needs.service-plugin-e2e.result }}"; do
             if [ "$res" = "failure" ] || [ "$res" = "cancelled" ]; then
               exit 1
             fi

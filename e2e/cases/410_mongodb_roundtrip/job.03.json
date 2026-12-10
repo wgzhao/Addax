@@ -1,0 +1,40 @@
+{
+  "job": {
+    "setting": {
+      "speed": { "channel": 1 },
+      "errorLimit": { "record": 0 }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "mongodbreader",
+          "parameter": {
+            "username": "${mongo_user}",
+            "password": "${mongo_password}",
+            "query": "{\"id\":{\"$gte\":1}}",
+            "column": ["id", "name", "score", "price", "active", "tags", "meta.origin", "d", "'const'"],
+            "connection": {
+              "address": ["${mongo_address}"],
+              "database": "${mongo_db}",
+              "authDb": "${mongo_auth_db}",
+              "collection": "e2e_src"
+            }
+          }
+        },
+        "writer": {
+          "name": "txtfilewriter",
+          "parameter": {
+            "path": "${e2e_out_dir}",
+            "fileName": "out",
+            "fileFormat": "csv",
+            "writeMode": "truncate",
+            "fieldDelimiter": ",",
+            "nullFormat": "<null>",
+            "dateFormat": "yyyy-MM-dd",
+            "encoding": "UTF-8"
+          }
+        }
+      }
+    ]
+  }
+}
