@@ -40,6 +40,25 @@ public class ClickHouseWriter
 {
     private static final DataBaseType DATABASE_TYPE = DataBaseType.ClickHouse;
 
+    private static String unwrapTypeName(String typeName)
+    {
+        if (typeName == null) {
+            return null;
+        }
+        String unwrapped = typeName.trim();
+        while (true) {
+            if (unwrapped.startsWith("Nullable(") && unwrapped.endsWith(")")) {
+                unwrapped = unwrapped.substring("Nullable(".length(), unwrapped.length() - 1).trim();
+            }
+            else if (unwrapped.startsWith("LowCardinality(") && unwrapped.endsWith(")")) {
+                unwrapped = unwrapped.substring("LowCardinality(".length(), unwrapped.length() - 1).trim();
+            }
+            else {
+                return unwrapped;
+            }
+        }
+    }
+
     /** Job. */
     public static class Job
             extends Writer.Job
@@ -106,15 +125,13 @@ public class ClickHouseWriter
                     }
 
                     if (columnSqlType == Types.TIMESTAMP) {
-                        String columnTypeName = (String) this.resultSetMetaData.get(columnIndex).get("typeName");
-                        if (columnTypeName.startsWith("DateTime64(") && columnTypeName.contains(",")) {
+                        String columnTypeName = unwrapTypeName((String) this.resultSetMetaData.get(columnIndex).get("typeName"));
+                        if (columnTypeName != null
+                                && (columnTypeName.startsWith("DateTime64(") || columnTypeName.startsWith("DateTime("))) {
                             preparedStatement.setObject(columnIndex, column.asTimestamp()); //setTimestamp is slow and not recommended
                         }
-                        else if (columnTypeName.startsWith("DateTime(")) {
-                            preparedStatement.setObject(columnIndex, column.asTimestamp());
-                        }
-                        else if (columnTypeName.equals("DateTime")) {
-                            // no precision specified, use default
+                        else if ("DateTime".equals(columnTypeName)) {
+                            // bare DateTime has no timezone suffix; format in JVM timezone rather than ColumnCast's default GMT+8
                             SimpleDateFormat sdf = new SimpleDateFormat(DEFAULT_DATE_FORMAT);
                             preparedStatement.setString(columnIndex, sdf.format(column.asDate()));
                         }
