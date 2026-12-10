@@ -34,6 +34,7 @@ Options:
   -d, --dbs <list>     databases available this run (comma or space separated).
                        A case runs only if every database it needs is listed.
                        Default: no filtering -- every case runs.
+  -t, --tier <tier>    filter cases by tier: core, plugin, or all (default: all)
   -l, --list           list the cases that would run, then exit
       --update-expect  rewrite expect*.txt from actual output (review the diff!)
   -h, --help           this message
@@ -47,12 +48,14 @@ EOF
 }
 
 DB_FILTER=""
+TIER_FILTER="all"
 LIST_ONLY=0
 CASE_GLOBS=()
 
 while [ $# -gt 0 ]; do
     case "$1" in
         -d|--dbs) DB_FILTER="$(printf '%s' "$2" | tr ',' ' ')"; shift 2 ;;
+        -t|--tier) TIER_FILTER="$2"; shift 2 ;;
         -l|--list) LIST_ONLY=1; shift ;;
         --update-expect) E2E_UPDATE_EXPECT=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -60,6 +63,10 @@ while [ $# -gt 0 ]; do
         *) CASE_GLOBS[${#CASE_GLOBS[@]}]="$1"; shift ;;
     esac
 done
+case "$TIER_FILTER" in
+    core|plugin|all) ;;
+    *) die "unknown --tier value: $TIER_FILTER (expected core, plugin, or all)" ;;
+esac
 export E2E_UPDATE_EXPECT="${E2E_UPDATE_EXPECT:-0}"
 
 # --- case selection ----------------------------------------------------------
@@ -86,6 +93,14 @@ case_dbs_available() { # case_dbs
     return 0
 }
 
+case_matches_tier() { # case_dir
+    [ "$TIER_FILTER" = "all" ] && return 0
+    local tier
+    tier="$(read_case_env "$1" TIER)"
+    [ -n "$tier" ] || tier="core"
+    [ "$tier" = "$TIER_FILTER" ]
+}
+
 select_cases() { # prints one case directory per line
     local dir name dbs
     for dir in "${E2E_CASES_DIR}"/*/; do
@@ -93,6 +108,7 @@ select_cases() { # prints one case directory per line
         dir="${dir%/}"
         name="$(basename "$dir")"
         case_matches_glob "$name" || continue
+        case_matches_tier "$dir" || continue
         dbs="$(read_case_env "$dir" DBS)"
         case_dbs_available "$dbs" || continue
         printf '%s\n' "$dir"
@@ -150,6 +166,13 @@ run_case() { # case_dir -- runs in a subshell, so a failure cannot take the suit
     local case_dir="$1" name db job
     name="$(basename "$case_dir")"
 
+    cleanup_case() {
+        if [ -f "$case_dir/teardown.sh" ]; then
+            ( . "$case_dir/teardown.sh" ) || warn "teardown.sh failed for $name"
+        fi
+    }
+    trap cleanup_case EXIT
+
     E2E_CASE_WORK="${E2E_WORK_DIR}/${name}"
     rm -rf "$E2E_CASE_WORK"
     mkdir -p "$E2E_CASE_WORK/logs" "$E2E_CASE_WORK/out" "$E2E_CASE_WORK/actual"
@@ -190,6 +213,12 @@ DBS=...); a directory without it is not a case."
         [ "$setup_rc" -eq 0 ] || die "setup.sh failed"
     fi
 
+    # Allow setup.sh to export per-case overrides (e.g. a staged ADDAX_HOME or CASE_JVM_ARGS)
+    if [ -f "$E2E_CASE_WORK/setup.env" ]; then
+        # shellcheck source=/dev/null
+        . "$E2E_CASE_WORK/setup.env"
+    fi
+
     build_addax_params
     # Written here rather than at evidence-collection time: ADDAX_PARAMS only exists
     # inside this subshell, and the resolved values are the first thing you need when
@@ -211,8 +240,12 @@ DBS=...); a directory without it is not a case."
 # works before anything has been started or built.
 if [ "$LIST_ONLY" = 1 ]; then
     select_cases | while IFS= read -r dir; do
-        printf '%-34s DBS=%s  %s\n' "$(basename "$dir")" \
-            "$(read_case_env "$dir" DBS)" "$(describe_verify "$dir")"
+        tier="$(read_case_env "$dir" TIER)"
+        [ -n "$tier" ] || tier="core"
+        plugins="$(read_case_env "$dir" PLUGINS)"
+        printf '%-34s TIER=%-6s DBS=%-14s %s%s\n' "$(basename "$dir")" \
+            "$tier" "$(read_case_env "$dir" DBS)" "$(describe_verify "$dir")" \
+            "${plugins:+  PLUGINS=${plugins}}"
     done
     exit 0
 fi

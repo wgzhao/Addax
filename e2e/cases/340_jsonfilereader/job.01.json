@@ -1,0 +1,45 @@
+{
+  "job": {
+    "setting": {
+      "speed": { "channel": 2 },
+      "errorLimit": { "record": 0 }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "jsonfilereader",
+          "parameter": {
+            "path": [
+              "${e2e_case_work}/in/part1.jsonl",
+              "${e2e_case_work}/in/part2.jsonl"
+            ],
+            "singleLine": true,
+            "encoding": "UTF-8",
+            "column": [
+              { "index": "$.id", "type": "long" },
+              { "index": "$.user.name", "type": "string" },
+              { "index": "$.tags", "type": "string" },
+              { "index": "$.active", "type": "boolean" },
+              { "index": "$.score", "type": "double" },
+              { "index": "$.d", "type": "date", "format": "yyyy-MM-dd" },
+              { "value": "const", "type": "string" }
+            ]
+          }
+        },
+        "writer": {
+          "name": "txtfilewriter",
+          "parameter": {
+            "path": "${e2e_out_dir}",
+            "fileName": "jsonl",
+            "fileFormat": "csv",
+            "writeMode": "truncate",
+            "fieldDelimiter": ",",
+            "nullFormat": "<null>",
+            "dateFormat": "yyyy-MM-dd",
+            "encoding": "UTF-8"
+          }
+        }
+      }
+    ]
+  }
+}

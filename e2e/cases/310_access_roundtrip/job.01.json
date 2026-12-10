@@ -1,0 +1,41 @@
+{
+  "job": {
+    "setting": {
+      "speed": { "channel": 1 },
+      "errorLimit": { "record": 0 }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "txtfilereader",
+          "parameter": {
+            "path": ["${e2e_out_dir}/in.csv"],
+            "encoding": "UTF-8",
+            "fieldDelimiter": ",",
+            "nullFormat": "<null>",
+            "column": [
+              { "index": 0, "type": "long" },
+              { "index": 1, "type": "string" },
+              { "index": 2, "type": "double" },
+              { "index": 3, "type": "boolean" },
+              { "index": 4, "type": "date", "format": "yyyy-MM-dd HH:mm:ss" }
+            ]
+          }
+        },
+        "writer": {
+          "name": "accesswriter",
+          "parameter": {
+            "username": "addax",
+            "password": "",
+            "writeMode": "insert",
+            "column": ["id", "name", "amount", "active", "created_at"],
+            "connection": {
+              "table": ["e2e_src"],
+              "jdbcUrl": "jdbc:ucanaccess://${e2e_out_dir}/e2e.accdb"
+            }
+          }
+        }
+      }
+    ]
+  }
+}

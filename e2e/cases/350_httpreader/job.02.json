@@ -1,0 +1,40 @@
+{
+  "job": {
+    "setting": {
+      "speed": { "channel": 1 },
+      "errorLimit": { "record": 0 }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "httpreader",
+          "parameter": {
+            "method": "POST",
+            "connection": {
+              "url": "http://127.0.0.1:${http_port}/protected"
+            },
+            "authConfig": {
+              "url": "http://127.0.0.1:${http_port}/auth",
+              "method": "POST",
+              "resultKey": "auth.token"
+            },
+            "resultKey": "rows",
+            "column": ["*"]
+          }
+        },
+        "writer": {
+          "name": "txtfilewriter",
+          "parameter": {
+            "path": "${e2e_out_dir}",
+            "fileName": "auth_out",
+            "fileFormat": "csv",
+            "writeMode": "truncate",
+            "fieldDelimiter": ",",
+            "nullFormat": "<null>",
+            "encoding": "UTF-8"
+          }
+        }
+      }
+    ]
+  }
+}

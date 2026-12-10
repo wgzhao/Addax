@@ -1,0 +1,40 @@
+{
+  "job": {
+    "setting": {
+      "speed": { "channel": 1 },
+      "errorLimit": { "record": 0 }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "dbfreader",
+          "parameter": {
+            "path": ["${e2e_out_dir}/roundtrip.dbf"],
+            "encoding": "UTF-8",
+            "nullFormat": "<null>",
+            "column": [
+              { "index": 0, "type": "long" },
+              { "index": 2, "type": "decimal" },
+              { "index": 1, "type": "string" },
+              { "value": "const_tag", "type": "string" },
+              { "index": 4, "type": "date" }
+            ]
+          }
+        },
+        "writer": {
+          "name": "txtfilewriter",
+          "parameter": {
+            "path": "${e2e_out_dir}",
+            "fileName": "explicit_out",
+            "fileFormat": "csv",
+            "writeMode": "truncate",
+            "fieldDelimiter": ",",
+            "nullFormat": "<null>",
+            "dateFormat": "yyyy-MM-dd",
+            "encoding": "UTF-8"
+          }
+        }
+      }
+    ]
+  }
+}

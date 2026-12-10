@@ -1,0 +1,36 @@
+{
+  "job": {
+    "setting": {
+      "speed": { "channel": 1 },
+      "errorLimit": { "record": 0 }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "rdbmsreader",
+          "parameter": {
+            "username": "addax",
+            "password": "",
+            "connection": {
+              "driver": "org.sqlite.JDBC",
+              "jdbcUrl": "jdbc:sqlite:${e2e_case_work}/dst.db",
+              "querySql": ["SELECT id, name, amount, active FROM dst ORDER BY id"]
+            }
+          }
+        },
+        "writer": {
+          "name": "txtfilewriter",
+          "parameter": {
+            "path": "${e2e_out_dir}",
+            "fileName": "rdbms_out",
+            "fileFormat": "csv",
+            "writeMode": "truncate",
+            "fieldDelimiter": ",",
+            "nullFormat": "<null>",
+            "encoding": "UTF-8"
+          }
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "job": {
+    "setting": {
+      "speed": { "channel": 1 },
+      "errorLimit": { "record": 0 }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "excelreader",
+          "parameter": {
+            "path": ["${e2e_out_dir}/roundtrip.xlsx"],
+            "header": true,
+            "trim": false
+          }
+        },
+        "writer": {
+          "name": "txtfilewriter",
+          "parameter": {
+            "path": "${e2e_out_dir}",
+            "fileName": "raw_out",
+            "fileFormat": "csv",
+            "writeMode": "truncate",
+            "fieldDelimiter": ",",
+            "nullFormat": "<null>",
+            "dateFormat": "yyyy-MM-dd HH:mm:ss",
+            "encoding": "UTF-8"
+          }
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,46 @@
+{
+  "job": {
+    "setting": {
+      "speed": { "channel": 1 },
+      "errorLimit": { "record": 0 }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "httpreader",
+          "parameter": {
+            "method": "GET",
+            "connection": {
+              "url": "http://127.0.0.1:${http_port}/items"
+            },
+            "headers": {
+              "X-Test-Client": "addax-e2e"
+            },
+            "reqParams": {
+              "env": "test"
+            },
+            "isPage": true,
+            "pageParams": {
+              "pageSize": { "key": "pageSize", "value": 2 },
+              "pageIndex": { "key": "pageIndex", "value": 1 }
+            },
+            "resultKey": "data.items",
+            "column": ["$.id", "$.info.name", "$.note"]
+          }
+        },
+        "writer": {
+          "name": "txtfilewriter",
+          "parameter": {
+            "path": "${e2e_out_dir}",
+            "fileName": "paged_out",
+            "fileFormat": "csv",
+            "writeMode": "truncate",
+            "fieldDelimiter": ",",
+            "nullFormat": "<null>",
+            "encoding": "UTF-8"
+          }
+        }
+      }
+    ]
+  }
+}
