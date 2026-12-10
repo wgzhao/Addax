@@ -1,19 +1,12 @@
 name: E2E
 
-# Runs the real distribution against throwaway databases: build, start MySQL and
-# PostgreSQL, run every job under e2e/cases/, assert the results. See e2e/README.md.
+# Runs the real distribution against throwaway databases and zero-container plugin
+# targets. See e2e/README.md for the two-tier suite design (core vs on-demand plugin).
 #
-# Only pull requests that can change the outcome trigger this job. The filter below
-# is the Java sources plus the non-Java inputs the job actually consumes: the build
-# descriptors that decide what lands in the distribution, the plugin metadata the
-# loader reads, the assets copied from core, and the suite itself. A documentation
-# only pull request no longer spends six minutes building a distribution that
-# cannot fail. workflow_dispatch ignores the filter and always runs the suite.
-#
-# Not a required status check yet -- the summary on the run page is the visibility
-# mechanism until the suite has a track record. Promote it deliberately, and note
-# that a path-filtered job never reports a status at all, so making it required
-# would block every pull request the filter skips.
+# Pull requests trigger path-filtered execution, and e2e/select-cases.py narrows
+# which tier(s) and cases run (including root pom.xml dependency version changes).
+# Weekly schedule runs everything to guard against bit-rot; workflow_dispatch lets a
+# maintainer run auto, core, plugins, or all.
 
 on:
   pull_request:
@@ -30,10 +23,22 @@ on:
       # Without this the job cannot validate its own changes: a pull request that
       # only edits this file would trigger nothing.
       - '.github/workflows/e2e.yml'
+  schedule:
+    - cron: '0 2 * * 0'
   workflow_dispatch:
     inputs:
+      suite:
+        description: 'suite selection (auto, core, plugins, all)'
+        type: choice
+        options:
+          - all
+          - auto
+          - core
+          - plugins
+        required: false
+        default: 'all'
       cases:
-        description: 'case globs to run (space separated, empty = all)'
+        description: 'case globs to run (space/comma separated, empty = suite default)'
         required: false
         default: ''
 
@@ -45,7 +50,47 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  e2e:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      run_core: ${{ steps.select.outputs.run_core }}
+      core_cases: ${{ steps.select.outputs.core_cases }}
+      local_plugin_cases: ${{ steps.select.outputs.local_plugin_cases }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Select E2E cases
+        id: select
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            plan_json=$(python3 e2e/select-cases.py \
+              --mode auto \
+              --base "${{ github.event.pull_request.base.sha }}" \
+              --head "${{ github.event.pull_request.head.sha }}" \
+              --github-output "$GITHUB_OUTPUT")
+          elif [ "${{ github.event_name }}" = "schedule" ]; then
+            plan_json=$(python3 e2e/select-cases.py \
+              --mode all \
+              --github-output "$GITHUB_OUTPUT")
+          else
+            plan_json=$(python3 e2e/select-cases.py \
+              --mode "${{ github.event.inputs.suite || 'all' }}" \
+              --cases "${{ github.event.inputs.cases || '' }}" \
+              --github-output "$GITHUB_OUTPUT")
+          fi
+          {
+            echo "## E2E Routing Plan"
+            echo '```json'
+            echo "$plan_json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  core-e2e:
+    needs: plan
+    if: needs.plan.outputs.run_core == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # A literal, not ${{ runner.temp }}: the `runner` context is not available in a
@@ -93,8 +138,8 @@ jobs:
       - name: Start databases
         run: e2e/start-db.sh --dbs mysql,postgres
 
-      - name: Run E2E cases
-        run: e2e/run.sh --dbs mysql,postgres ${{ github.event.inputs.cases || '' }}
+      - name: Run core E2E cases
+        run: e2e/run.sh --tier core --dbs mysql,postgres ${{ needs.plan.outputs.core_cases }}
 
       # The suite writes a summary table to $GITHUB_STEP_SUMMARY as well; this is the
       # part that explains why a case failed.
@@ -113,4 +158,58 @@ jobs:
           for c in addax-e2e-mysql addax-e2e-postgres; do
             echo "===== $c ====="
             docker logs --tail 200 "$c" 2>&1 || true
+          done
+
+  plugin-e2e:
+    needs: plan
+    if: needs.plan.outputs.local_plugin_cases != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      E2E_WORK_DIR: /tmp/addax-e2e
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Maven
+        uses: stCarolas/setup-maven@v5
+        with:
+          maven-version: 3.8.8
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6.3.0
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: maven
+
+      - name: Build minimal distribution
+        run: e2e/assemble.sh --cases "${{ needs.plan.outputs.local_plugin_cases }}" --out target/addax-e2e-min
+
+      - name: Run plugin E2E cases
+        run: ADDAX_HOME="$(pwd)/target/addax-e2e-min" e2e/run.sh --tier plugin ${{ needs.plan.outputs.local_plugin_cases }}
+
+      - name: Case logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-plugin-logs
+          path: ${{ env.E2E_WORK_DIR }}
+          retention-days: 5
+          if-no-files-found: ignore
+
+  e2e-gate:
+    needs: [plan, core-e2e, plugin-e2e]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check suite results
+        run: |
+          echo "plan=${{ needs.plan.result }}"
+          echo "core-e2e=${{ needs.core-e2e.result }}"
+          echo "plugin-e2e=${{ needs.plugin-e2e.result }}"
+          for res in "${{ needs.plan.result }}" "${{ needs.core-e2e.result }}" "${{ needs.plugin-e2e.result }}"; do
+            if [ "$res" = "failure" ] || [ "$res" = "cancelled" ]; then
+              exit 1
+            fi
           done

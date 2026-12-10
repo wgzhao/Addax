@@ -78,6 +78,45 @@ build_addax_params() {
     # Where a case keeps its own files: a fixture a setup script wrote, for the cases whose
     # source is neither a database nor a test double.
     append_param e2e_case_work "$E2E_CASE_WORK"
+
+    if [ -f "${E2E_CASE_WORK}/extra.params" ]; then
+        local k v
+        while IFS='=' read -r k v || [ -n "${k:-}" ]; do
+            case "$k" in
+                ""|\#*) continue ;;
+            esac
+            append_param "$k" "$v"
+        done <"${E2E_CASE_WORK}/extra.params"
+    fi
+}
+
+# Run one SQL statement against a JDBC database using a driver from the distribution.
+# Used by embedded-database cases (DuckDB, Access, SQLite via rdbms) so setup never
+# depends on external database CLIs being installed.
+addax_jdbc_sql() { # classpath, jdbc_url, sql
+    local cp="$1"
+    local url="$2"
+    local sql="$3"
+    local src="${E2E_CASE_WORK:-${TMPDIR:-/tmp}}/JdbcSql.java"
+    if [ ! -f "$src" ]; then
+        cat >"$src" <<'JAVA'
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.Statement;
+
+public class JdbcSql
+{
+    public static void main(String[] args) throws Exception
+    {
+        try (Connection conn = DriverManager.getConnection(args[0]);
+                Statement stmt = conn.createStatement()) {
+            stmt.execute(args[1]);
+        }
+    }
+}
+JAVA
+    fi
+    java --class-path "$cp" "$src" "$url" "$sql" || die "failed to run SQL against $url: $sql"
 }
 
 # Run one job file. The job path is a positional argument: `-job x.json` is NOT
@@ -99,15 +138,21 @@ run_addax_job() { # job_file, log_dir
     # A case can override it with CASE_TZ in case.env -- the timezone *aware* cases do
     # exactly that, because their whole point is that the instant survives a zone
     # change while the rendered wall clock does not.
+    # CASE_JVM_ARGS is passed as one -j argument and expanded by addax.sh inside `sh -c`.
+    # Only pass -j when requested because -j replaces the launcher's default JVM options.
+    # The ${a[@]+...} form keeps an empty array from tripping `set -u` in bash 3.2.
+    local jvm_args=()
+    [ -n "${CASE_JVM_ARGS:-}" ] && jvm_args=(-j "$CASE_JVM_ARGS")
+
     local tz="${CASE_TZ:-UTC}"
 
-    log "  addax.sh ${base}  (TZ=${tz})"
+    log "  addax.sh ${base}  (TZ=${tz}${CASE_JVM_ARGS:+  JVM=${CASE_JVM_ARGS}})"
     if command -v timeout >/dev/null 2>&1; then
         TZ="$tz" timeout "${E2E_JOB_TIMEOUT:-600}" "$ADDAX_HOME/bin/addax.sh" \
-            -p"$ADDAX_PARAMS" -l "$logdir" -L info "$job" >"$out" 2>&1 || rc=$?
+            ${jvm_args[@]+"${jvm_args[@]}"} -p"$ADDAX_PARAMS" -l "$logdir" -L info "$job" >"$out" 2>&1 || rc=$?
     else
         TZ="$tz" "$ADDAX_HOME/bin/addax.sh" \
-            -p"$ADDAX_PARAMS" -l "$logdir" -L info "$job" >"$out" 2>&1 || rc=$?
+            ${jvm_args[@]+"${jvm_args[@]}"} -p"$ADDAX_PARAMS" -l "$logdir" -L info "$job" >"$out" 2>&1 || rc=$?
     fi
 
     if [ "$rc" -ne 0 ]; then
@@ -134,8 +179,9 @@ collect_evidence() { # case_name, case_dir
     # The case definition (job configs, fixture hooks, goldens) is copied alongside
     # the logs: a job failure is only reproducible if you know exactly what ran.
     cp "$case_dir"/case.env "$case_dir"/job*.json "$dest/" 2>/dev/null || true
-    cp "$case_dir"/setup.sh "$case_dir"/verify.sh "$case_dir"/verify.*.sql \
-        "$case_dir"/expect*.txt "$dest/" 2>/dev/null || true
+    cp "$case_dir"/setup.sh "$case_dir"/teardown.sh "$case_dir"/verify.sh \
+        "$case_dir"/verify.*.sql "$case_dir"/expect*.txt "$dest/" 2>/dev/null || true
+    [ -f "$work/extra.params" ] && cp "$work/extra.params" "$dest/" 2>/dev/null || true
     cp -R "$work/logs" "$dest/" 2>/dev/null || true
     cp -R "$work/actual" "$dest/" 2>/dev/null || true
 

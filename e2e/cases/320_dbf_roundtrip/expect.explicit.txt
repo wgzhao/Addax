@@ -1,0 +1,5 @@
+1,1.25,alpha-中文,const_tag,2024-02-29
+2,-3.25,plain,const_tag,1970-01-01
+3,0.00,,const_tag,2026-06-15
+4,<null>,,const_tag,<null>
+5,100.50,trailing,const_tag,2038-01-19

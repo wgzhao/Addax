@@ -1,0 +1,39 @@
+{
+  "job": {
+    "setting": {
+      "speed": { "channel": 2 },
+      "errorLimit": { "record": 0 }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "rdbmsreader",
+          "parameter": {
+            "username": "addax",
+            "password": "",
+            "column": ["id", "name", "amount", "active"],
+            "splitPk": "id",
+            "where": "id > 0",
+            "connection": {
+              "table": ["src"],
+              "jdbcUrl": "jdbc:sqlite:${e2e_case_work}/src.db"
+            }
+          }
+        },
+        "writer": {
+          "name": "rdbmswriter",
+          "parameter": {
+            "username": "addax",
+            "password": "",
+            "column": ["id", "name", "amount", "active"],
+            "connection": {
+              "driver": "org.sqlite.JDBC",
+              "table": ["dst"],
+              "jdbcUrl": "jdbc:sqlite:${e2e_case_work}/dst.db"
+            }
+          }
+        }
+      }
+    ]
+  }
+}

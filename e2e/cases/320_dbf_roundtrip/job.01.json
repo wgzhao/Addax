@@ -1,0 +1,44 @@
+{
+  "job": {
+    "setting": {
+      "speed": { "channel": 1 },
+      "errorLimit": { "record": 0 }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "txtfilereader",
+          "parameter": {
+            "path": ["${e2e_out_dir}/in.csv"],
+            "encoding": "UTF-8",
+            "fieldDelimiter": ",",
+            "nullFormat": "<null>",
+            "column": [
+              { "index": 0, "type": "long" },
+              { "index": 1, "type": "string" },
+              { "index": 2, "type": "double" },
+              { "index": 3, "type": "boolean" },
+              { "index": 4, "type": "date", "format": "yyyy-MM-dd" }
+            ]
+          }
+        },
+        "writer": {
+          "name": "dbfwriter",
+          "parameter": {
+            "path": "${e2e_out_dir}",
+            "fileName": "roundtrip",
+            "writeMode": "truncate",
+            "encoding": "UTF-8",
+            "column": [
+              { "name": "id", "type": "numeric", "length": 10, "scale": 0 },
+              { "name": "name", "type": "char", "length": 30 },
+              { "name": "amount", "type": "numeric", "length": 10, "scale": 2 },
+              { "name": "active", "type": "logical" },
+              { "name": "d", "type": "date" }
+            ]
+          }
+        }
+      }
+    ]
+  }
+}

@@ -67,6 +67,8 @@ database on those, and the suite must not care.
 e2e/
 ├── db.env                   connection parameters, container names, image tags
 ├── start-db.sh / stop-db.sh docker run + readiness polling
+├── assemble.sh              minimal distribution builder for targeted plugin runs
+├── select-cases.py          change-driven CI router (tier + pom.xml dep mapping)
 ├── run.sh                   the runner
 ├── lib/
 │   ├── common.sh            logging, case discovery, summary
@@ -78,6 +80,20 @@ e2e/
 └── cases/<NNN_name>/        one directory per case
 ```
 
+## Two-tier suite & on-demand assembly
+
+Cases are split into two tiers via `TIER` in `case.env`:
+
+- `TIER="core"` (default when omitted): the core regression suite (`010_`–`270_`). Runs whenever `core/`, `lib/`, a core plugin, shared fixtures/harness, or a core dependency version in `pom.xml` changes.
+- `TIER="plugin"`: on-demand plugin suites (`300_`+). Run when the corresponding plugin (or its dependency in root `pom.xml`) changes, on the weekly schedule, or via `workflow_dispatch`.
+
+To build and run only specific plugin cases without building all 68 plugins:
+
+```bash
+./e2e/assemble.sh --cases 300_duckdb_roundtrip,340_jsonfilereader --out target/addax-e2e-min
+ADDAX_HOME="$(pwd)/target/addax-e2e-min" ./e2e/run.sh --tier plugin 300_duckdb_roundtrip 340_jsonfilereader
+```
+
 ## Adding a case
 
 Adding a case means adding a directory under `cases/`. Nothing else needs editing --
@@ -85,9 +101,10 @@ Adding a case means adding a directory under `cases/`. Nothing else needs editin
 
 | File | Required | Meaning |
 |---|---|---|
-| `case.env` | yes | `DBS="mysql postgres"` (which databases are needed), `SRC_DB`, `DST_DB` |
+| `case.env` | yes | `DBS="mysql postgres"`, `SRC_DB`, `DST_DB`; optional `TIER="core\|plugin"`, `PLUGINS="..."`, `EXTRA_PLUGINS="..."`, `CASE_JVM_ARGS="..."` |
 | `job.json` or `job.NN.json` | yes | one job, or several executed in `sort -V` order (round-trip cases need two) |
-| `setup.sh` | no | runs after the fixture reset, before the first job. Sourced, so it sees `$E2E_CASE_OUT`, `$CASE_DIR`. Exiting 77 asks the runner to skip the case (an optional dependency is missing) instead of failing it |
+| `setup.sh` | no | runs after the fixture reset, before the first job. Sourced, so it sees `$E2E_CASE_OUT`, `$CASE_DIR`. May write `$E2E_CASE_WORK/extra.params` (`key=value` injected as `-D`) or `$E2E_CASE_WORK/setup.env` (sourced before `build_addax_params`, e.g. to override `ADDAX_HOME`). Exiting 77 skips the case |
+| `teardown.sh` | no | runs on case exit (pass or fail) to clean up local test servers or background processes |
 | `verify.sh` | no* | sourced on top of `lib/*.sh`; non-zero means the case failed |
 | `verify.<db>.sql` | no* | declarative: run against `<db>`, compared with a golden file |
 | `expect.txt` / `expect.<db>.txt` | no | the golden file |
@@ -268,10 +285,31 @@ In CI the whole work directory is uploaded as the `e2e-logs` artifact on failure
 | 260_hdfsreader_roundtrip | streamreader + hdfsreader | hdfswriter | parquet and ORC round-trip on `file:///`: decimal, date, timestamp, boolean, array, map, type aliases, `column: ["*"]` |
 | 270_txtfile_reader | txtfilereader | txtfilewriter | `column.name` over a quoted header, four files on two channels, single path ending in `]`, gzip, regex-metachar delimiter |
 
+### On-demand plugin coverage (Tier 0, zero-container)
+
+| Case | Reader | Writer | Also covers |
+|---|---|---|---|
+| 300_duckdb_roundtrip | txtfilereader + duckdbreader | duckdbwriter + txtfilewriter | DuckDB appender path, `DECIMAL(10,2)`, `DATE`/`TIMESTAMP`, `splitPk`, CJK/quotes/nulls |
+| 310_access_roundtrip | txtfilereader + accessreader | accesswriter + txtfilewriter | UCanAccess `.accdb` round-trip, `YESNO`/`TIMESTAMP`, `fetchSize`, `splitPk` |
+| 320_dbf_roundtrip | txtfilereader + dbfreader | dbfwriter + txtfilewriter | DBF auto-schema inference, explicit reordered columns + constant column, `logical`/`date` |
+| 330_excel_roundtrip | txtfilereader + excelreader | excelwriter + txtfilewriter | `.xlsx` streaming write/read, `header`, `skipRows`, `trim`, XML-special characters |
+| 340_jsonfilereader | jsonfilereader | txtfilewriter | JSON Lines, nested JsonPath, arrays as JSON text, gzip, `singleLine: false`, 0-byte empty file |
+| 350_httpreader | httpreader | txtfilewriter | GET pagination (`pageParams`), custom headers, POST `authConfig` token flow, `column: ["*"]` |
+| 360_rdbms_roundtrip | rdbmsreader | rdbmswriter + txtfilewriter | generic JDBC driver auto-guess (`jdbc:sqlite:`), explicit `connection.driver`, `splitPk`, `querySql` |
+| 370_stream_writer_reader | txtfilereader + streamreader | streamwriter + txtfilewriter | `streamwriter` file output + `nullFormat`, `streamreader` multi-slice `incr` (long & date) |
+
 The fixture behind all of them is six rows carrying the values that readers and writers
 actually get wrong: CJK, an embedded delimiter and double quote, a backslash, leading
 and trailing spaces, an empty string, a single quote, a 64-character maximum-width
 value, and negative and zero decimals.
+
+## Excluded plugins policy
+
+The following plugins are intentionally excluded from automated CI E2E coverage for now
+(tested manually off-machine or deferred until an issue/demand warrants dedicated CI fixtures):
+
+- **Heavy / commercial / manually verified**: `oracle`, `sqlserver`, `doris`, `hive`, `hana`, `sybase`
+- **Cluster / low-frequency**: `starrocks`, `greenplum`, `hbase20x`, `hbase20xsql`, `influxdb2`, `paimonwriter`, `icebergwriter`, `tdengine`, `kafka`, `redis`, `kudu`, `cassandra`, `iotdb`, `databend`
 
 ## Not covered yet
 
