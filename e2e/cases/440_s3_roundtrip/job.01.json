@@ -1,0 +1,49 @@
+{
+  "job": {
+    "setting": {
+      "speed": { "channel": 2 },
+      "errorLimit": { "record": 0 }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "txtfilereader",
+          "parameter": {
+            "path": [
+              "${e2e_out_dir}/in_part1.csv",
+              "${e2e_out_dir}/in_part2.csv"
+            ],
+            "encoding": "UTF-8",
+            "fieldDelimiter": ",",
+            "nullFormat": "<null>",
+            "column": [
+              { "index": 0, "type": "long" },
+              { "index": 1, "type": "string" },
+              { "index": 2, "type": "double" },
+              { "index": 3, "type": "boolean" },
+              { "index": 4, "type": "date", "format": "yyyy-MM-dd" }
+            ]
+          }
+        },
+        "writer": {
+          "name": "s3writer",
+          "parameter": {
+            "endpoint": "${s3_endpoint}",
+            "region": "${s3_region}",
+            "accessId": "${s3_access_id}",
+            "accessKey": "${s3_access_key}",
+            "pathStyleAccessEnabled": true,
+            "bucket": "${s3_bucket}",
+            "object": "data/part.csv",
+            "fileFormat": "csv",
+            "writeMode": "truncate",
+            "fieldDelimiter": ",",
+            "nullFormat": "<null>",
+            "dateFormat": "yyyy-MM-dd",
+            "encoding": "UTF-8"
+          }
+        }
+      }
+    ]
+  }
+}

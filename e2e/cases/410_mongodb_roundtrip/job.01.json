@@ -1,0 +1,56 @@
+{
+  "job": {
+    "setting": {
+      "speed": { "channel": 1 },
+      "errorLimit": { "record": 0 }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "txtfilereader",
+          "parameter": {
+            "path": ["${e2e_out_dir}/in_insert.csv"],
+            "encoding": "UTF-8",
+            "fieldDelimiter": ",",
+            "nullFormat": "<null>",
+            "column": [
+              { "index": 0, "type": "long" },
+              { "index": 1, "type": "string" },
+              { "index": 2, "type": "long" },
+              { "index": 3, "type": "double" },
+              { "index": 4, "type": "boolean" },
+              { "index": 5, "type": "string" },
+              { "index": 6, "type": "string" },
+              { "index": 7, "type": "date", "format": "yyyy-MM-dd" }
+            ]
+          }
+        },
+        "writer": {
+          "name": "mongodbwriter",
+          "parameter": {
+            "username": "${mongo_user}",
+            "password": "${mongo_password}",
+            "writeMode": "insert",
+            "preSql": { "type": "drop" },
+            "column": [
+              { "name": "id", "type": "int" },
+              { "name": "name", "type": "string" },
+              { "name": "score", "type": "int" },
+              { "name": "price", "type": "double" },
+              { "name": "active", "type": "bool" },
+              { "name": "tags", "type": "array", "splitter": "|" },
+              { "name": "meta", "type": "json" },
+              { "name": "d", "type": "date" }
+            ],
+            "connection": {
+              "address": ["${mongo_address}"],
+              "database": "${mongo_db}",
+              "authDb": "${mongo_auth_db}",
+              "collection": "e2e_src"
+            }
+          }
+        }
+      }
+    ]
+  }
+}

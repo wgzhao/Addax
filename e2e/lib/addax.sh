@@ -79,6 +79,13 @@ build_addax_params() {
     # source is neither a database nor a test double.
     append_param e2e_case_work "$E2E_CASE_WORK"
 
+    if [ -n "${SERVICES:-}" ]; then
+        local svc
+        for svc in $SERVICES; do
+            service_append_params "$svc"
+        done
+    fi
+
     if [ -f "${E2E_CASE_WORK}/extra.params" ]; then
         local k v
         while IFS='=' read -r k v || [ -n "${k:-}" ]; do

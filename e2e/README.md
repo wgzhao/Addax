@@ -66,16 +66,19 @@ database on those, and the suite must not care.
 ```
 e2e/
 ├── db.env                   connection parameters, container names, image tags
-├── start-db.sh / stop-db.sh docker run + readiness polling
+├── start-db.sh / stop-db.sh docker run + readiness polling for core DBs
+├── start-service.sh / stop-service.sh modular container lifecycle for Tier 1 services
 ├── assemble.sh              minimal distribution builder for targeted plugin runs
 ├── select-cases.py          change-driven CI router (tier + pom.xml dep mapping)
 ├── run.sh                   the runner
 ├── lib/
 │   ├── common.sh            logging, case discovery, summary
 │   ├── runtime.sh           docker <-> Apple container abstraction
+│   ├── service.sh           modular service loader & readiness polling
 │   ├── db.sh                db_reset / db_query / db_load
 │   ├── assert.sh            assertions available to verify scripts
 │   └── addax.sh             ADDAX_HOME resolution, -p building, job execution
+├── services/<svc>/          per-service container definitions (clickhouse, mongodb, elasticsearch, sftp, s3)
 ├── fixtures/<db>/           schema.sql + seed.sql, shared by every case
 └── cases/<NNN_name>/        one directory per case
 ```
@@ -101,7 +104,7 @@ Adding a case means adding a directory under `cases/`. Nothing else needs editin
 
 | File | Required | Meaning |
 |---|---|---|
-| `case.env` | yes | `DBS="mysql postgres"`, `SRC_DB`, `DST_DB`; optional `TIER="core\|plugin"`, `PLUGINS="..."`, `EXTRA_PLUGINS="..."`, `CASE_JVM_ARGS="..."` |
+| `case.env` | yes | `DBS="mysql postgres"`, `SRC_DB`, `DST_DB`; optional `TIER="core\|plugin"`, `SERVICES="..."`, `PLUGINS="..."`, `EXTRA_PLUGINS="..."`, `CASE_JVM_ARGS="..."` |
 | `job.json` or `job.NN.json` | yes | one job, or several executed in `sort -V` order (round-trip cases need two) |
 | `setup.sh` | no | runs after the fixture reset, before the first job. Sourced, so it sees `$E2E_CASE_OUT`, `$CASE_DIR`. May write `$E2E_CASE_WORK/extra.params` (`key=value` injected as `-D`) or `$E2E_CASE_WORK/setup.env` (sourced before `build_addax_params`, e.g. to override `ADDAX_HOME`). Exiting 77 skips the case |
 | `teardown.sh` | no | runs on case exit (pass or fail) to clean up local test servers or background processes |
@@ -297,6 +300,18 @@ In CI the whole work directory is uploaded as the `e2e-logs` artifact on failure
 | 350_httpreader | httpreader | txtfilewriter | GET pagination (`pageParams`), custom headers, POST `authConfig` token flow, `column: ["*"]` |
 | 360_rdbms_roundtrip | rdbmsreader | rdbmswriter + txtfilewriter | generic JDBC driver auto-guess (`jdbc:sqlite:`), explicit `connection.driver`, `splitPk`, `querySql` |
 | 370_stream_writer_reader | txtfilereader + streamreader | streamwriter + txtfilewriter | `streamwriter` file output + `nullFormat`, `streamreader` multi-slice `incr` (long & date) |
+
+### On-demand plugin coverage (Tier 1, lightweight container)
+
+Each Tier 1 case runs in an isolated CI matrix leg with its own modular service container (`./e2e/start-service.sh <svc>` / `--services <svc>`):
+
+| Case | Service | Reader | Writer | Also covers |
+|---|---|---|---|---|
+| 400_clickhouse_roundtrip | clickhouse | txtfilereader + clickhousereader | clickhousewriter + txtfilewriter | `Int64` (>32-bit), `Decimal(10,2)`, `Date`/`DateTime`, `splitPk`, `where` |
+| 410_mongodb_roundtrip | mongodb | txtfilereader + mongodbreader | mongodbwriter + txtfilewriter | `preSql` drop, `insert`, `update(id)`, arrays, nested JSON, date, constant column |
+| 420_elasticsearch_roundtrip | elasticsearch | txtfilereader + elasticsearchreader | elasticsearchwriter + txtfilewriter | `_id` + typed mappings, array/object, `batchSize` scroll pagination, filtered search |
+| 430_sftp_roundtrip | sftp | txtfilereader + ftpreader | ftpwriter + txtfilewriter | SFTP plain CSV (`header`/`skipHeader`) and `gzip` compressed round-trip (`column: ["*"]`) |
+| 440_s3_roundtrip | s3 | txtfilereader + s3reader | s3writer + txtfilewriter | path-style S3 API (RustFS), multi-channel write (`part_<uuid>.csv`), wildcard read (`part_*.csv`) |
 
 The fixture behind all of them is six rows carrying the values that readers and writers
 actually get wrong: CJK, an embedded delimiter and double quote, a backslash, leading

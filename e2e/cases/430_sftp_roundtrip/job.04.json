@@ -1,0 +1,40 @@
+{
+  "job": {
+    "setting": {
+      "speed": { "channel": 1 },
+      "errorLimit": { "record": 0 }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "ftpreader",
+          "parameter": {
+            "protocol": "sftp",
+            "host": "${sftp_host}",
+            "port": "${sftp_port}",
+            "username": "${sftp_user}",
+            "password": "${sftp_password}",
+            "path": ["/upload/e2e/gzdata*"],
+            "compress": "gzip",
+            "encoding": "UTF-8",
+            "fieldDelimiter": ",",
+            "nullFormat": "<null>",
+            "column": ["*"]
+          }
+        },
+        "writer": {
+          "name": "txtfilewriter",
+          "parameter": {
+            "path": "${e2e_out_dir}",
+            "fileName": "gz_out",
+            "fileFormat": "csv",
+            "writeMode": "truncate",
+            "fieldDelimiter": ",",
+            "nullFormat": "<null>",
+            "encoding": "UTF-8"
+          }
+        }
+      }
+    ]
+  }
+}

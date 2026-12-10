@@ -156,6 +156,13 @@ rt_publish_flag() { # container port
     esac
 }
 
+# Generic port publisher for modular E2E services (docker only; Apple's container
+# runtime routes directly to the container address on vmnet).
+rt_publish_port() { # host, host_port, container_port
+    [ "$E2E_RUNTIME" = docker ] || return 0
+    printf -- '-p %s:%s:%s' "$1" "$2" "$3"
+}
+
 rt_is_running() { # container
     rt_running_names | grep -qx -- "$1"
 }

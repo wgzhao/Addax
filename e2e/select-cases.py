@@ -5,9 +5,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
-import glob
 import json
-import os
 import re
 import subprocess
 import sys
@@ -29,13 +27,15 @@ CORE_TRIGGER_FILES = {
     "e2e/run.sh",
     "e2e/start-db.sh",
     "e2e/stop-db.sh",
+    "e2e/start-service.sh",
+    "e2e/stop-service.sh",
     "e2e/db.env",
     "e2e/assemble.sh",
     "e2e/select-cases.py",
     ".github/workflows/e2e.yml",
 }
 
-HARNESS_PLUGIN_TRIGGERS = (
+HARNESS_LOCAL_PLUGIN_TRIGGERS = (
     "e2e/lib/",
     "e2e/run.sh",
     "e2e/assemble.sh",
@@ -43,8 +43,14 @@ HARNESS_PLUGIN_TRIGGERS = (
     ".github/workflows/e2e.yml",
 )
 
+HARNESS_SERVICE_PLUGIN_TRIGGERS = HARNESS_LOCAL_PLUGIN_TRIGGERS + (
+    "e2e/start-service.sh",
+    "e2e/stop-service.sh",
+)
+
 PLUGIN_PATH_RE = re.compile(r"^plugin/(?:reader|writer)/([^/]+)/")
 CASE_PATH_RE = re.compile(r"^e2e/cases/([^/]+)/")
+SERVICE_PATH_RE = re.compile(r"^e2e/services/([^/]+)/")
 PROP_REF_RE = re.compile(r"\$\{([^}]+)\}")
 
 
@@ -83,6 +89,7 @@ def discover_cases(root: Path) -> dict[str, dict]:
         env = read_case_env(entry)
         tier = env.get("TIER", "") or "core"
         dbs = split_tokens(env.get("DBS", ""))
+        services = split_tokens(env.get("SERVICES", ""))
         plugins = split_tokens(env.get("PLUGINS", ""))
         job_plugins: list[str] = []
         for job_file in sorted(entry.glob("job*.json")):
@@ -98,27 +105,31 @@ def discover_cases(root: Path) -> dict[str, dict]:
         cases[entry.name] = {
             "tier": tier,
             "dbs": dbs,
+            "services": services,
             "plugins": plugins if plugins else job_plugins,
             "job_plugins": job_plugins,
         }
     return cases
 
 
-def build_maven_maps(root: Path) -> tuple[set[str], dict[str, set[str]], dict[str, set[str]], dict[str, set[str]]]:
-    """Build dependency mappings from root pom.xml and module poms.
-
-    Returns:
-      root_props: property names defined in root <properties>
-      prop_to_artifacts: property name -> artifactIds in root <dependencyManagement>
-      artifact_to_modules: artifactId -> module paths (e.g. 'core', 'lib/addax-rdbms', 'plugin/reader/duckdbreader')
-      prop_to_modules: property name -> module paths referencing ${prop} directly
-    """
+def build_maven_maps(
+    root: Path,
+) -> tuple[
+    set[str],
+    dict[str, set[str]],
+    dict[str, set[str]],
+    dict[str, set[str]],
+    dict[str, set[str]],
+    dict[str, set[str]],
+]:
+    """Build dependency mappings from root pom.xml and module poms."""
     root_pom = root / "pom.xml"
     tree = ET.parse(root_pom)
     project = tree.getroot()
 
     root_props: set[str] = set()
     prop_to_artifacts: dict[str, set[str]] = {}
+    prop_to_bom_groups: dict[str, set[str]] = {}
 
     for child in project:
         tag = strip_ns(child.tag)
@@ -132,17 +143,29 @@ def build_maven_maps(root: Path) -> tuple[set[str], dict[str, set[str]], dict[st
                 for dep in deps:
                     if strip_ns(dep.tag) != "dependency":
                         continue
+                    grp_id = ""
                     art_id = ""
                     ver_text = ""
+                    dep_type = ""
+                    dep_scope = ""
                     for elem in dep:
                         etag = strip_ns(elem.tag)
-                        if etag == "artifactId" and elem.text:
+                        if etag == "groupId" and elem.text:
+                            grp_id = elem.text.strip()
+                        elif etag == "artifactId" and elem.text:
                             art_id = elem.text.strip()
                         elif etag == "version" and elem.text:
                             ver_text = elem.text.strip()
+                        elif etag == "type" and elem.text:
+                            dep_type = elem.text.strip()
+                        elif etag == "scope" and elem.text:
+                            dep_scope = elem.text.strip()
                     if art_id and ver_text:
                         for prop in PROP_REF_RE.findall(ver_text):
-                            prop_to_artifacts.setdefault(prop, set()).add(art_id)
+                            if dep_type == "pom" and dep_scope == "import" and grp_id:
+                                prop_to_bom_groups.setdefault(prop, set()).add(grp_id)
+                            else:
+                                prop_to_artifacts.setdefault(prop, set()).add(art_id)
 
     module_poms: list[tuple[str, Path]] = []
     for mod in ("core", "server"):
@@ -160,27 +183,33 @@ def build_maven_maps(root: Path) -> tuple[set[str], dict[str, set[str]], dict[st
                 module_poms.append((f"plugin/{kind}/{plug_dir.name}", p))
 
     artifact_to_modules: dict[str, set[str]] = {}
+    group_to_modules: dict[str, set[str]] = {}
     prop_to_modules: dict[str, set[str]] = {}
     for mod_path, pom_path in module_poms:
         mod_tree = ET.parse(pom_path)
         for dep in mod_tree.getroot().iter():
             if strip_ns(dep.tag) != "dependency":
                 continue
+            grp_id = ""
             art_id = ""
             ver_text = ""
             for elem in dep:
                 etag = strip_ns(elem.tag)
-                if etag == "artifactId" and elem.text:
+                if etag == "groupId" and elem.text:
+                    grp_id = elem.text.strip()
+                elif etag == "artifactId" and elem.text:
                     art_id = elem.text.strip()
                 elif etag == "version" and elem.text:
                     ver_text = elem.text.strip()
+            if grp_id:
+                group_to_modules.setdefault(grp_id, set()).add(mod_path)
             if art_id:
                 artifact_to_modules.setdefault(art_id, set()).add(mod_path)
             if ver_text:
                 for prop in PROP_REF_RE.findall(ver_text):
                     prop_to_modules.setdefault(prop, set()).add(mod_path)
 
-    return root_props, prop_to_artifacts, artifact_to_modules, prop_to_modules
+    return root_props, prop_to_artifacts, prop_to_bom_groups, artifact_to_modules, group_to_modules, prop_to_modules
 
 
 def index_root_pom_lines(root: Path) -> dict[int, tuple[str, str]]:
@@ -239,7 +268,9 @@ def analyze_root_pom_diff(
     diff_text: str,
     root_props: set[str],
     prop_to_artifacts: dict[str, set[str]],
+    prop_to_bom_groups: dict[str, set[str]],
     artifact_to_modules: dict[str, set[str]],
+    group_to_modules: dict[str, set[str]],
     prop_to_modules: dict[str, set[str]],
 ) -> tuple[bool, set[str], list[str]]:
     """Return (triggers_core, affected_plugin_names, reasons) from root pom.xml diff."""
@@ -274,7 +305,6 @@ def analyze_root_pom_diff(
             elif info and info[0] == "dep_version":
                 touched_artifacts.add(info[1])
             else:
-                # Fallback for synthetic diffs passed via --pom-diff-file
                 pm = prop_tag_re.match(content)
                 if pm and pm.group(1) in root_props:
                     touched_props.add(pm.group(1))
@@ -293,7 +323,6 @@ def analyze_root_pom_diff(
             elif not content:
                 pass
             else:
-                # Deletion inside <dependencyManagement> <version> is paired with '+'
                 structural_change = True
 
     if structural_change:
@@ -305,6 +334,8 @@ def analyze_root_pom_diff(
         mods = set(prop_to_modules.get(prop, set()))
         for art in prop_to_artifacts.get(prop, set()):
             mods.update(artifact_to_modules.get(art, set()))
+        for grp in prop_to_bom_groups.get(prop, set()):
+            mods.update(group_to_modules.get(grp, set()))
         if not mods:
             unmapped_props.add(prop)
         affected_modules.update(mods)
@@ -352,6 +383,14 @@ def git_pom_diff(root: Path, base: str, head: str) -> str:
     )
 
 
+def build_service_matrix(case_names: list[str], cases: dict[str, dict]) -> list[dict[str, str]]:
+    grouped: dict[str, list[str]] = {}
+    for cname in case_names:
+        svc_key = " ".join(cases[cname]["services"])
+        grouped.setdefault(svc_key, []).append(cname)
+    return [{"service": svc_key, "cases": " ".join(cnames)} for svc_key, cnames in grouped.items()]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Select E2E suites and cases.")
     parser.add_argument("--base", default=None, help="Git base ref for diff")
@@ -368,7 +407,14 @@ def main() -> int:
 
     core_case_names = [name for name, meta in cases.items() if meta["tier"] == "core"]
     local_plugin_case_names = [
-        name for name, meta in cases.items() if meta["tier"] == "plugin" and not meta["dbs"]
+        name
+        for name, meta in cases.items()
+        if meta["tier"] == "plugin" and not meta["dbs"] and not meta["services"]
+    ]
+    service_plugin_case_names = [
+        name
+        for name, meta in cases.items()
+        if meta["tier"] == "plugin" and not meta["dbs"] and meta["services"]
     ]
 
     core_plugins: set[str] = set()
@@ -378,6 +424,7 @@ def main() -> int:
     run_core = False
     selected_core_cases: list[str] = []
     selected_local_plugins: list[str] = []
+    selected_service_plugins: list[str] = []
     reasons: list[str] = []
 
     manual_globs = split_tokens(args.cases)
@@ -399,18 +446,26 @@ def main() -> int:
                 selected_local_plugins = [
                     c for c in local_plugin_case_names if any(fnmatch.fnmatchcase(c, g) for g in manual_globs)
                 ]
+                selected_service_plugins = [
+                    c for c in service_plugin_case_names if any(fnmatch.fnmatchcase(c, g) for g in manual_globs)
+                ]
             else:
                 selected_local_plugins = list(local_plugin_case_names)
+                selected_service_plugins = list(service_plugin_case_names)
             if selected_local_plugins:
-                reasons.append(f"mode={args.mode} selected plugin cases {selected_local_plugins}")
+                reasons.append(f"mode={args.mode} selected local plugin cases {selected_local_plugins}")
+            if selected_service_plugins:
+                reasons.append(f"mode={args.mode} selected service plugin cases {selected_service_plugins}")
     else:
         if manual_globs:
             matched_core = [c for c in core_case_names if any(fnmatch.fnmatchcase(c, g) for g in manual_globs)]
-            matched_plug = [c for c in local_plugin_case_names if any(fnmatch.fnmatchcase(c, g) for g in manual_globs)]
+            matched_local = [c for c in local_plugin_case_names if any(fnmatch.fnmatchcase(c, g) for g in manual_globs)]
+            matched_svc = [c for c in service_plugin_case_names if any(fnmatch.fnmatchcase(c, g) for g in manual_globs)]
             if matched_core:
                 run_core = True
                 selected_core_cases = matched_core
-            selected_local_plugins = matched_plug
+            selected_local_plugins = matched_local
+            selected_service_plugins = matched_svc
             reasons.append(f"manual case globs={manual_globs}")
         else:
             if args.files is not None:
@@ -422,15 +477,26 @@ def main() -> int:
 
             touched_plugins: set[str] = set()
             touched_local_cases: set[str] = set()
-            harness_for_plugins = False
+            touched_service_cases: set[str] = set()
+            touched_services: set[str] = set()
+            harness_for_local_plugins = False
+            harness_for_service_plugins = False
 
             for f in changed:
                 if f in CORE_TRIGGER_FILES or any(f.startswith(p) for p in CORE_TRIGGER_PREFIXES):
                     run_core = True
                     reasons.append(f"core/harness change: {f}")
 
-                if any(f == p or f.startswith(p) for p in HARNESS_PLUGIN_TRIGGERS):
-                    harness_for_plugins = True
+                if any(f == p or f.startswith(p) for p in HARNESS_LOCAL_PLUGIN_TRIGGERS):
+                    harness_for_local_plugins = True
+                if any(f == p or f.startswith(p) for p in HARNESS_SERVICE_PLUGIN_TRIGGERS):
+                    harness_for_service_plugins = True
+
+                sm = SERVICE_PATH_RE.match(f)
+                if sm:
+                    svc = sm.group(1)
+                    touched_services.add(svc)
+                    reasons.append(f"service definition changed: {svc}")
 
                 cm = CASE_PATH_RE.match(f)
                 if cm:
@@ -440,8 +506,12 @@ def main() -> int:
                             run_core = True
                             reasons.append(f"core case changed: {cname}")
                         elif not cases[cname]["dbs"]:
-                            touched_local_cases.add(cname)
-                            reasons.append(f"plugin case changed: {cname}")
+                            if cases[cname]["services"]:
+                                touched_service_cases.add(cname)
+                                reasons.append(f"service plugin case changed: {cname}")
+                            else:
+                                touched_local_cases.add(cname)
+                                reasons.append(f"plugin case changed: {cname}")
 
                 pm = PLUGIN_PATH_RE.match(f)
                 if pm:
@@ -460,9 +530,23 @@ def main() -> int:
                         diff_text = "" if args.files is not None else git_pom_diff(root, "HEAD~1", "HEAD")
 
                     if diff_text.strip():
-                        root_props, prop_to_art, art_to_mod, prop_to_mod = build_maven_maps(root)
+                        (
+                            root_props,
+                            prop_to_art,
+                            prop_to_bom,
+                            art_to_mod,
+                            grp_to_mod,
+                            prop_to_mod,
+                        ) = build_maven_maps(root)
                         pom_core, pom_plugins, pom_reasons = analyze_root_pom_diff(
-                            root, diff_text, root_props, prop_to_art, art_to_mod, prop_to_mod
+                            root,
+                            diff_text,
+                            root_props,
+                            prop_to_art,
+                            prop_to_bom,
+                            art_to_mod,
+                            grp_to_mod,
+                            prop_to_mod,
                         )
                         reasons.extend(pom_reasons)
                         if pom_core:
@@ -475,7 +559,7 @@ def main() -> int:
                         run_core = True
                         reasons.append("pom.xml changed without diff context")
 
-            if harness_for_plugins:
+            if harness_for_local_plugins:
                 selected_local_plugins = list(local_plugin_case_names)
             else:
                 for cname in local_plugin_case_names:
@@ -483,10 +567,28 @@ def main() -> int:
                     if cname in touched_local_cases or (c_plugins & touched_plugins):
                         selected_local_plugins.append(cname)
 
+            if harness_for_service_plugins:
+                selected_service_plugins = list(service_plugin_case_names)
+            else:
+                for cname in service_plugin_case_names:
+                    c_plugins = set(cases[cname]["plugins"])
+                    c_services = set(cases[cname]["services"])
+                    if (
+                        cname in touched_service_cases
+                        or (c_plugins & touched_plugins)
+                        or (c_services & touched_services)
+                    ):
+                        selected_service_plugins.append(cname)
+
+    service_matrix = build_service_matrix(selected_service_plugins, cases)
+    service_matrix_json = json.dumps(service_matrix, separators=(",", ":"))
+
     summary = {
         "run_core": run_core,
         "core_cases": selected_core_cases,
         "local_plugin_cases": selected_local_plugins,
+        "service_plugin_cases": selected_service_plugins,
+        "service_plugin_matrix": service_matrix,
         "reasons": list(dict.fromkeys(reasons)),
     }
 
@@ -495,6 +597,7 @@ def main() -> int:
             fh.write(f"run_core={'true' if run_core else 'false'}\n")
             fh.write(f"core_cases={' '.join(selected_core_cases)}\n")
             fh.write(f"local_plugin_cases={' '.join(selected_local_plugins)}\n")
+            fh.write(f"service_plugin_matrix={service_matrix_json}\n")
 
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0

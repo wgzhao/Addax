@@ -19,16 +19,17 @@
 
 package com.wgzhao.addax.plugin.writer.s3writer.writer;
 
-import com.wgzhao.addax.core.element.Column;
-import com.wgzhao.addax.core.element.Record;
-import com.wgzhao.addax.core.exception.AddaxException;
+import com.wgzhao.addax.core.base.Key;
 import com.wgzhao.addax.core.plugin.RecordReceiver;
 import com.wgzhao.addax.core.plugin.TaskPluginCollector;
 import com.wgzhao.addax.core.util.Configuration;
+import com.wgzhao.addax.storage.writer.StorageWriterUtil;
+import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompletedMultipartUpload;
 import software.amazon.awssdk.services.s3.model.CompletedPart;
@@ -37,14 +38,10 @@ import software.amazon.awssdk.services.s3.model.CreateMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.UploadPartRequest;
 
 import java.io.ByteArrayOutputStream;
-import java.io.IOException;
-import java.nio.charset.Charset;
-import java.text.SimpleDateFormat;
+import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.StringJoiner;
-
-import static com.wgzhao.addax.core.spi.ErrorCode.IO_ERROR;
+import java.util.Objects;
 
 /** Text Writer. */
 public class TextWriter
@@ -192,113 +189,153 @@ public class TextWriter
     @Override
     public void write(RecordReceiver lineReceiver, Configuration config, TaskPluginCollector taskPluginCollector)
     {
+        Configuration streamConfig = config == null ? Configuration.newDefault() : config.clone();
+        if (StringUtils.isBlank(streamConfig.getString(Key.ENCODING)) && StringUtils.isNotBlank(this.encoding)) {
+            streamConfig.set(Key.ENCODING, this.encoding);
+        }
+        if (streamConfig.getString(Key.NULL_FORMAT) == null && this.nullFormat != null) {
+            streamConfig.set(Key.NULL_FORMAT, this.nullFormat);
+        }
+        if (StringUtils.isBlank(streamConfig.getString(Key.DATE_FORMAT)) && StringUtils.isNotBlank(this.dateFormat)) {
+            streamConfig.set(Key.DATE_FORMAT, this.dateFormat);
+        }
+        if (streamConfig.getString(Key.FIELD_DELIMITER) == null && this.fieldDelimiter != 0) {
+            streamConfig.set(Key.FIELD_DELIMITER, String.valueOf(this.fieldDelimiter));
+        }
+        if (streamConfig.get(Key.HEADER) == null && this.header != null) {
+            streamConfig.set(Key.HEADER, this.header);
+        }
 
-        // 设置每块字符串长度
-        final int partSize = 1024 * 1024 * 10;
-        long numberCalc = (this.maxFileSize * 1024 * 1024L) / partSize;
-        final long maxPartNumber = numberCalc >= 1 ? numberCalc : 1;
-        //warn: may be StringBuffer->StringBuilder
-        Record record;
+        // Delegate formatting to StorageWriterUtil so CSV quoting and date/null handling match S3Reader
+        S3MultipartOutputStream s3Output = new S3MultipartOutputStream();
+        try {
+            StorageWriterUtil.writeToStream(lineReceiver, s3Output, streamConfig, object, taskPluginCollector);
+            s3Output.complete();
+        }
+        catch (RuntimeException e) {
+            s3Output.abort();
+            throw e;
+        }
+    }
 
-        LOG.info("Begin do write, each object's max file size is {}MB...", maxPartNumber * 10);
-        // First create a multipart upload and get the upload id
-        CreateMultipartUploadRequest createMultipartUploadRequest = CreateMultipartUploadRequest.builder()
-                .bucket(bucket)
-                .key(object)
-                .build();
-        CreateMultipartUploadResponse response = s3Client.createMultipartUpload(createMultipartUploadRequest);
-        String uploadId = response.uploadId();
-        int currPart = 1;
-        List<CompletedPart> completedParts = new ArrayList<>();
+    /**
+     * Streams encoded bytes to S3 using multipart upload without publishing partial objects on failure.
+     */
+    private final class S3MultipartOutputStream
+            extends OutputStream
+    {
+        private static final int PART_SIZE = 10 * 1024 * 1024;
+        private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        private final List<CompletedPart> completedParts = new ArrayList<>();
+        private String uploadId;
+        private int nextPartNumber = 1;
+        private boolean failed;
 
-        UploadPartRequest uploadPartRequest;
-        uploadPartRequest = UploadPartRequest.builder()
-                .bucket(bucket)
-                .key(object)
-                .uploadId(uploadId)
-                .partNumber(currPart).build();
-        ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
-        Charset charset = Charset.forName(encoding);
-        boolean needInit = true;
-        while ((record = lineReceiver.getFromReader()) != null) {
+        @Override
+        public void write(int b)
+        {
+            if (failed) {
+                return;
+            }
+            buffer.write(b);
+            if (buffer.size() >= PART_SIZE) {
+                uploadBuffer();
+            }
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len)
+        {
+            Objects.checkFromIndexSize(off, len, b.length);
+            if (failed || len == 0) {
+                return;
+            }
+            int remaining = len;
+            int offset = off;
+            while (remaining > 0) {
+                int space = PART_SIZE - buffer.size();
+                int chunk = Math.min(remaining, space);
+                buffer.write(b, offset, chunk);
+                offset += chunk;
+                remaining -= chunk;
+                if (buffer.size() >= PART_SIZE) {
+                    uploadBuffer();
+                }
+            }
+        }
+
+        @Override
+        public void close()
+        {
+            // Keep completion explicit outside close() so an exception during writeToStream
+            // never publishes an incomplete object when try-with-resources closes the writer.
+        }
+
+        private void uploadBuffer()
+        {
+            if (buffer.size() == 0) {
+                return;
+            }
             try {
-                if (needInit && !header.isEmpty()) {
-                    // write header
-                    outputStream.write(String.join(String.valueOf(fieldDelimiter), header).getBytes(charset));
-                    outputStream.write("\n".getBytes(charset));
-                    needInit = false;
+                if (uploadId == null) {
+                    CreateMultipartUploadResponse response = s3Client.createMultipartUpload(
+                            CreateMultipartUploadRequest.builder()
+                                    .bucket(bucket)
+                                    .key(object)
+                                    .build());
+                    uploadId = response.uploadId();
                 }
-                outputStream.write(record2String(record).getBytes(charset));
-                outputStream.write("\n".getBytes(charset));
-
-                if (outputStream.size() > partSize) {
-                    String etag = s3Client.uploadPart(uploadPartRequest, RequestBody.fromBytes(outputStream.toByteArray())).eTag();
-                    CompletedPart completedPart = CompletedPart.builder().partNumber(currPart).eTag(etag).build();
-                    completedParts.add(completedPart);
-                    currPart += 1;
-                    outputStream.reset();
-
-                    uploadPartRequest = UploadPartRequest.builder()
-                            .bucket(bucket)
-                            .key(object)
-                            .uploadId(uploadId)
-                            .partNumber(currPart).build();
-                    needInit = true;
-                }
+                int partNumber = nextPartNumber++;
+                String etag = s3Client.uploadPart(
+                        UploadPartRequest.builder()
+                                .bucket(bucket)
+                                .key(object)
+                                .uploadId(uploadId)
+                                .partNumber(partNumber)
+                                .build(),
+                        RequestBody.fromBytes(buffer.toByteArray())).eTag();
+                completedParts.add(CompletedPart.builder().partNumber(partNumber).eTag(etag).build());
+                buffer.reset();
             }
-            catch (IOException e) {
-                throw AddaxException.asAddaxException(IO_ERROR, e.getMessage());
+            catch (RuntimeException e) {
+                failed = true;
+                throw e;
             }
         }
-        // remain bytes
-        if (outputStream.size() > 0) {
-            String etag = s3Client.uploadPart(uploadPartRequest, RequestBody.fromBytes(outputStream.toByteArray())).eTag();
-            CompletedPart completedPart = CompletedPart.builder().partNumber(currPart).eTag(etag).build();
-            completedParts.add(completedPart);
-            outputStream.reset();
-        }
-        if (!completedParts.isEmpty()) {
-            // Finally, call completeMultipartUpload operation to tell S3 to merge all uploaded
-            // parts and finish the multipart operation.
-            CompletedMultipartUpload completedMultipartUpload = CompletedMultipartUpload.builder()
-                    .parts(completedParts)
-                    .build();
 
-            CompleteMultipartUploadRequest completeMultipartUploadRequest =
+        void complete()
+        {
+            uploadBuffer();
+            if (completedParts.isEmpty()) {
+                LOG.info("no content do write");
+                return;
+            }
+            s3Client.completeMultipartUpload(
                     CompleteMultipartUploadRequest.builder()
                             .bucket(bucket)
                             .key(object)
                             .uploadId(uploadId)
-                            .multipartUpload(completedMultipartUpload)
-                            .build();
-
-            s3Client.completeMultipartUpload(completeMultipartUploadRequest);
+                            .multipartUpload(CompletedMultipartUpload.builder().parts(completedParts).build())
+                            .build());
             LOG.info("end do write");
         }
-        else {
-            LOG.info("no content do write");
-        }
-    }
 
-    private String record2String(Record record)
-    {
-        StringJoiner sj = new StringJoiner(this.fieldDelimiter + "");
-        int columnNum = record.getColumnNumber();
-        for (int i = 0; i < columnNum; i++) {
-            Column column = record.getColumn(i);
-            if (column == null || column.asString() == null) {
-                sj.add(this.nullFormat);
-                continue;
+        void abort()
+        {
+            if (uploadId == null) {
+                return;
             }
-            Column.Type type = column.getType();
-            if (type == Column.Type.DATE) {
-                SimpleDateFormat sdf = new SimpleDateFormat(this.dateFormat);
-                sj.add(sdf.format(column.asDate()));
+            try {
+                s3Client.abortMultipartUpload(
+                        AbortMultipartUploadRequest.builder()
+                                .bucket(bucket)
+                                .key(object)
+                                .uploadId(uploadId)
+                                .build());
             }
-            else {
-                sj.add(column.asString());
+            catch (RuntimeException e) {
+                LOG.warn("Failed to abort multipart upload [{}] for s3://{}/{}", uploadId, bucket, object, e);
             }
         }
-        return sj.toString();
     }
 }
