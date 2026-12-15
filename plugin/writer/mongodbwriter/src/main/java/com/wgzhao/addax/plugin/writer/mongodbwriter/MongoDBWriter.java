@@ -68,6 +68,8 @@ import static com.wgzhao.addax.core.base.Key.PASSWORD;
 import static com.wgzhao.addax.core.base.Key.PRE_SQL;
 import static com.wgzhao.addax.core.base.Key.USERNAME;
 import static com.wgzhao.addax.core.base.Key.WRITE_MODE;
+import static com.wgzhao.addax.core.spi.ErrorCode.CONVERT_NOT_SUPPORT;
+import static com.wgzhao.addax.core.spi.ErrorCode.CONVERT_OVER_FLOW;
 import static com.wgzhao.addax.core.spi.ErrorCode.ILLEGAL_VALUE;
 import static com.wgzhao.addax.core.spi.ErrorCode.REQUIRED_VALUE;
 
@@ -669,33 +671,54 @@ public class MongoDBWriter
         {
             Object rawData = column.getRawData();
             if (rawData == null || (rawData instanceof String str && str.isEmpty())) {
-                setNestedField(data, plan.path(),
-                        plan.type() == ColumnType.ARRAY ? List.of() : column.asString());
+                setNestedField(data, plan.path(), emptyValue(column, plan));
                 return;
             }
 
-            if (column instanceof StringColumn) {
-                processStringColumn(column, plan, data);
+            try {
+                // the declared type decides what is stored, whatever the column carries:
+                // objectid, array and json are encoded in the text of the value, every other
+                // type is converted by the column itself, so a string source is parsed and a
+                // malformed value is collected as a dirty record instead of being stored as is
+                switch (plan.type()) {
+                    case OBJECT_ID -> setNestedField(data, plan.path(), new ObjectId(column.asString()));
+                    case ARRAY -> {
+                        String[] items = plan.splitter().split(column.asString());
+                        Function<String, Object> itemParser = plan.itemParser();
+                        setNestedField(data, plan.path(), itemParser == null
+                                ? List.of(items) : Arrays.stream(items).map(itemParser).toList());
+                    }
+                    case JSON -> setNestedField(data, plan.path(), JSON.toJSON(JSON.parse(column.asString())));
+                    default -> processPrimitiveColumn(column, plan, data);
+                }
             }
-            else {
-                processPrimitiveColumn(column, plan, data);
+            catch (AddaxException e) {
+                // a text value the declared type cannot represent is a dirty record: a
+                // StringColumn parses the value of the record, so the failure is data dependent,
+                // and so is a value outside the range of the type. any other failure means the
+                // column can never produce the declared type, which is a configuration error and
+                // keeps failing the task
+                boolean dataError = e.getErrorCode() == CONVERT_OVER_FLOW
+                        || (e.getErrorCode() == CONVERT_NOT_SUPPORT && column instanceof StringColumn);
+                if (!dataError) {
+                    throw e;
+                }
+                // processRecord collects a plain runtime exception as a dirty record
+                throw new IllegalArgumentException(e.getMessage(), e);
             }
         }
 
-        private void processStringColumn(Column column, ColumnPlan plan, Document data)
+        /**
+         * A missing value cannot satisfy a numeric, boolean, date, bytes or objectid type, so it
+         * is stored as null there instead of as the empty string the declared type cannot hold.
+         */
+        private Object emptyValue(Column column, ColumnPlan plan)
         {
-            String value = column.asString();
-            switch (plan.type()) {
-                case OBJECT_ID -> setNestedField(data, plan.path(), new ObjectId(value));
-                case ARRAY -> {
-                    String[] items = plan.splitter().split(value);
-                    Function<String, Object> itemParser = plan.itemParser();
-                    setNestedField(data, plan.path(), itemParser == null
-                            ? List.of(items) : Arrays.stream(items).map(itemParser).toList());
-                }
-                case JSON -> setNestedField(data, plan.path(), JSON.toJSON(JSON.parse(value)));
-                default -> setNestedField(data, plan.path(), value);
-            }
+            return switch (plan.type()) {
+                case STRING -> column.asString();
+                case ARRAY -> List.of();
+                default -> null;
+            };
         }
 
         private void processPrimitiveColumn(Column column, ColumnPlan plan, Document data)
