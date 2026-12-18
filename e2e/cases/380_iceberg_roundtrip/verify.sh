@@ -30,7 +30,12 @@ incr_actual="$E2E_CASE_WORK/actual/iceberg_incr.sorted.txt"
 LC_ALL=C cat "$E2E_CASE_OUT"/incr*.csv | LC_ALL=C sort -t, -k1,1n >"$incr_actual"
 assert_file_matches "$incr_actual" "$CASE_DIR/expect.incr.txt"
 
-# 7. Latest V2 snapshot with position delete applied (job.07)
+# 7. Latest V2 snapshot with position delete and schema-only evolution (["*"]) (job.07)
 v2del_actual="$E2E_CASE_WORK/actual/iceberg_v2delete.sorted.txt"
 LC_ALL=C cat "$E2E_CASE_OUT"/v2delete*.csv | LC_ALL=C sort -t, -k1,1n >"$v2del_actual"
 assert_file_matches "$v2del_actual" "$CASE_DIR/expect.v2delete.txt"
+
+# 8. Default read selecting newly added column after schema-only evolution (job.08)
+schema_only_actual="$E2E_CASE_WORK/actual/iceberg_schema_only.sorted.txt"
+LC_ALL=C cat "$E2E_CASE_OUT"/schema_only*.csv | LC_ALL=C sort -t, -k1,1n >"$schema_only_actual"
+assert_file_matches "$schema_only_actual" "$CASE_DIR/expect.schema_only.txt"

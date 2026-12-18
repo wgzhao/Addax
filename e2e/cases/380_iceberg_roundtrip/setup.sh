@@ -150,6 +150,9 @@ public class PrepareIcebergTables
             }
             long s3 = evolved.currentSnapshot().snapshotId();
 
+            // Schema-only evolution after Snapshot 3: add a column without writing new data.
+            evolved.updateSchema().addColumn("extra_col", Types.StringType.get()).commit();
+
             String params = "iceberg_s1=" + s1 + "\n"
                     + "iceberg_s2=" + s2 + "\n"
                     + "iceberg_s3=" + s3 + "\n";

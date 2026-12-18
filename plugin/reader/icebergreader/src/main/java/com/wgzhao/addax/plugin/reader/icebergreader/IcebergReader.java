@@ -80,6 +80,7 @@ public class IcebergReader
 {
     private static final String KEY_COLUMN = "column";
     private static final String KEY_SNAPSHOT_ID = "snapshotId";
+    private static final String KEY_PINNED_SNAPSHOT_ID = "pinnedSnapshotId";
     private static final String KEY_START_SNAPSHOT_ID = "startSnapshotId";
     private static final String KEY_END_SNAPSHOT_ID = "endSnapshotId";
     private static final String KEY_EMPTY_SPLIT = "emptySplit";
@@ -115,12 +116,13 @@ public class IcebergReader
                         "endSnapshotId requires startSnapshotId");
             }
 
-            // Pin the current snapshot once in Job so all tasks observe a consistent snapshot
-            // and validate columns against that snapshot's schema.
+            // Pin the current snapshot once in Job so all tasks observe a consistent snapshot,
+            // while keeping KEY_SNAPSHOT_ID reserved for explicit time-travel reads so default
+            // reads still project against the table's current evolved schema.
             if (snapshotId == null && startSnapshotId == null) {
                 Snapshot current = table.currentSnapshot();
                 if (current != null) {
-                    conf.set(KEY_SNAPSHOT_ID, current.snapshotId());
+                    conf.set(KEY_PINNED_SNAPSHOT_ID, current.snapshotId());
                 }
             }
             else if (startSnapshotId != null && endSnapshotId == null) {
@@ -130,7 +132,7 @@ public class IcebergReader
                 }
             }
 
-            Schema targetSchema = resolveTargetSchema(table, conf, tableName);
+            TargetSchema targetSchema = resolveTargetSchema(table, conf, tableName);
             List<String> columns = resolveColumns(conf, targetSchema);
             if (columns != null) {
                 conf.set(KEY_COLUMN, columns);
@@ -141,6 +143,7 @@ public class IcebergReader
         public List<Configuration> split(int adviceNumber)
         {
             if (table.currentSnapshot() == null && conf.getLong(KEY_SNAPSHOT_ID) == null
+                    && conf.getLong(KEY_PINNED_SNAPSHOT_ID) == null
                     && conf.getLong(KEY_START_SNAPSHOT_ID) == null) {
                 LOG.info("table [{}] has no snapshots, emitting a single empty task", tableName);
                 Configuration slice = conf.clone();
@@ -165,9 +168,9 @@ public class IcebergReader
 
         private int countPlanTasks()
         {
-            Schema targetSchema = resolveTargetSchema(table, conf, tableName);
+            TargetSchema targetSchema = resolveTargetSchema(table, conf, tableName);
             List<String> columns = resolveColumns(conf, targetSchema);
-            Schema projectedSchema = columns == null ? targetSchema : targetSchema.select(columns);
+            Schema projectedSchema = columns == null ? targetSchema.schema() : targetSchema.schema().select(columns);
             TableScan scan = buildTableScan(table, conf, projectedSchema);
             int count = 0;
             try (CloseableIterable<FileScanTask> tasks = scan.planFiles()) {
@@ -209,11 +212,11 @@ public class IcebergReader
             this.tableName = IcebergHelper.getTableName(conf);
             this.table = catalog.loadTable(TableIdentifier.of(tableName.split("\\.")));
 
-            // Derive projection from the snapshot's own schema so schema evolution after the
-            // target snapshot never causes index out-of-bounds or misaligned columns.
-            Schema targetSchema = resolveTargetSchema(table, conf, tableName);
+            // Derive projection from the target schema (snapshot schema for historical reads,
+            // current table schema for default reads) so column indices always stay aligned.
+            TargetSchema targetSchema = resolveTargetSchema(table, conf, tableName);
             List<String> columns = resolveColumns(conf, targetSchema);
-            this.projectedSchema = columns == null ? targetSchema : targetSchema.select(columns);
+            this.projectedSchema = columns == null ? targetSchema.schema() : targetSchema.schema().select(columns);
             this.outputFields = buildOutputFields(this.projectedSchema, columns);
         }
 
@@ -231,11 +234,15 @@ public class IcebergReader
                     .project(projectedSchema);
 
             Long snapshotId = conf.getLong(KEY_SNAPSHOT_ID);
+            Long pinnedSnapshotId = conf.getLong(KEY_PINNED_SNAPSHOT_ID);
             Long startSnapshotId = conf.getLong(KEY_START_SNAPSHOT_ID);
             Long endSnapshotId = conf.getLong(KEY_END_SNAPSHOT_ID);
 
             if (snapshotId != null) {
                 builder.useSnapshot(snapshotId);
+            }
+            else if (pinnedSnapshotId != null) {
+                builder.useSnapshot(pinnedSnapshotId);
             }
             else if (startSnapshotId != null && endSnapshotId != null) {
                 // Append-only incremental scan: startSnapshotId is exclusive, endSnapshotId is
@@ -271,7 +278,7 @@ public class IcebergReader
         }
     }
 
-    private static Schema resolveTargetSchema(Table table, Configuration conf, String tableName)
+    private static TargetSchema resolveTargetSchema(Table table, Configuration conf, String tableName)
     {
         Long snapshotId = conf.getLong(KEY_SNAPSHOT_ID);
         Long startSnapshotId = conf.getLong(KEY_START_SNAPSHOT_ID);
@@ -283,7 +290,7 @@ public class IcebergReader
                 throw AddaxException.asAddaxException(CONFIG_ERROR,
                         String.format("snapshotId [%d] does not exist in table [%s]", snapshotId, tableName));
             }
-            return schemaForSnapshot(table, snapshot);
+            return new TargetSchema(schemaForSnapshot(table, snapshot), "target snapshot schema");
         }
         if (startSnapshotId != null) {
             if (table.snapshot(startSnapshotId) == null) {
@@ -296,10 +303,10 @@ public class IcebergReader
                     throw AddaxException.asAddaxException(CONFIG_ERROR,
                             String.format("endSnapshotId [%d] does not exist in table [%s]", endSnapshotId, tableName));
                 }
-                return schemaForSnapshot(table, endSnapshot);
+                return new TargetSchema(schemaForSnapshot(table, endSnapshot), "target snapshot schema");
             }
         }
-        return table.schema();
+        return new TargetSchema(table.schema(), "iceberg table schema");
     }
 
     private static Schema schemaForSnapshot(Table table, Snapshot snapshot)
@@ -319,11 +326,15 @@ public class IcebergReader
         TableScan scan = table.newScan().project(projectedSchema);
 
         Long snapshotId = conf.getLong(KEY_SNAPSHOT_ID);
+        Long pinnedSnapshotId = conf.getLong(KEY_PINNED_SNAPSHOT_ID);
         Long startSnapshotId = conf.getLong(KEY_START_SNAPSHOT_ID);
         Long endSnapshotId = conf.getLong(KEY_END_SNAPSHOT_ID);
 
         if (snapshotId != null) {
             scan = scan.useSnapshot(snapshotId);
+        }
+        else if (pinnedSnapshotId != null) {
+            scan = scan.useSnapshot(pinnedSnapshotId);
         }
         else if (startSnapshotId != null && endSnapshotId != null) {
             scan = scan.appendsBetween(startSnapshotId, endSnapshotId);
@@ -334,7 +345,7 @@ public class IcebergReader
         return scan;
     }
 
-    private static List<String> resolveColumns(Configuration conf, Schema schema)
+    private static List<String> resolveColumns(Configuration conf, TargetSchema targetSchema)
     {
         List<String> configured = conf.getList(KEY_COLUMN, String.class);
         if (configured == null || configured.isEmpty()) {
@@ -349,9 +360,9 @@ public class IcebergReader
                 throw AddaxException.asAddaxException(CONFIG_ERROR, "column name must not be blank");
             }
             String col = name.trim();
-            if (schema.findField(col) == null) {
+            if (targetSchema.schema().findField(col) == null) {
                 throw AddaxException.asAddaxException(CONFIG_ERROR,
-                        String.format("column [%s] does not exist in iceberg table schema", col));
+                        String.format("column [%s] does not exist in %s", col, targetSchema.description()));
             }
             trimmed.add(col);
         }
@@ -467,6 +478,8 @@ public class IcebergReader
         }
         return new StringColumn(String.valueOf(value));
     }
+
+    private record TargetSchema(Schema schema, String description) {}
 
     private record OutputField(int index, Type type) {}
 }
