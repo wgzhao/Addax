@@ -300,7 +300,7 @@ In CI the whole work directory is uploaded as the `e2e-logs` artifact on failure
 | 350_httpreader | httpreader | txtfilewriter | GET pagination (`pageParams`), custom headers, POST `authConfig` token flow, `column: ["*"]` |
 | 360_rdbms_roundtrip | rdbmsreader | rdbmswriter + txtfilewriter | generic JDBC driver auto-guess (`jdbc:sqlite:`), explicit `connection.driver`, `splitPk`, `querySql` |
 | 370_stream_writer_reader | txtfilereader + streamreader | streamwriter + txtfilewriter | `streamwriter` file output + `nullFormat`, `streamreader` multi-slice `incr` (long & date) |
-| 380_iceberg_roundtrip | txtfilereader + icebergreader | icebergwriter + txtfilewriter | local Hadoop catalog (`file:///`), Parquet write/read, `DECIMAL(10,2)`, `DATE`/`TIMESTAMP`, `column: ["*"]` and column projection |
+| 380_iceberg_roundtrip | txtfilereader + icebergreader | icebergwriter + txtfilewriter | empty table, Parquet write/read, reordered column projection, schema evolution + `snapshotId` time-travel, microsecond `TimestampColumn`, append-only incremental reads, V2 position delete |
 
 ### On-demand plugin coverage (Tier 1, lightweight container)
 

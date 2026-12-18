@@ -12,18 +12,19 @@
             "catalogType": "hadoop",
             "warehouse": "file://${e2e_out_dir}/warehouse",
             "tableName": "e2e.src",
-            "column": ["id", "name", "price"]
+            "column": ["*"]
           }
         },
         "writer": {
           "name": "txtfilewriter",
           "parameter": {
             "path": "${e2e_out_dir}",
-            "fileName": "projected",
+            "fileName": "out",
             "fileFormat": "csv",
             "writeMode": "truncate",
             "fieldDelimiter": ",",
             "nullFormat": "<null>",
+            "dateFormat": "yyyy-MM-dd HH:mm:ss",
             "encoding": "UTF-8"
           }
         }

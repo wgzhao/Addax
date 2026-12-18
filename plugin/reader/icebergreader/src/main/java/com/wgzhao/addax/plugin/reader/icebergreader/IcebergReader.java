@@ -28,6 +28,7 @@ import com.wgzhao.addax.core.element.DoubleColumn;
 import com.wgzhao.addax.core.element.LongColumn;
 import com.wgzhao.addax.core.element.Record;
 import com.wgzhao.addax.core.element.StringColumn;
+import com.wgzhao.addax.core.element.TimestampColumn;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordSender;
 import com.wgzhao.addax.core.spi.Reader;
@@ -58,13 +59,22 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.IO_ERROR;
 
-/** Iceberg Reader. */
+/**
+ * Apache Iceberg reader plugin.
+ * <p>
+ * Supports full/snapshot reads via {@code snapshotId} (respecting V2 delete files and historical
+ * schemas) and append-only incremental reads via {@code startSnapshotId} (exclusive) and optional
+ * {@code endSnapshotId} (inclusive). Incremental reads use Iceberg's {@code appendsBetween}/
+ * {@code appendsAfter} scan, which collects appended data files only and does not apply V2 delete
+ * files.
+ */
 public class IcebergReader
         extends Reader
 {
@@ -92,11 +102,6 @@ public class IcebergReader
             this.tableName = IcebergHelper.getTableName(conf);
             this.table = catalog.loadTable(TableIdentifier.of(tableName.split("\\.")));
 
-            List<String> columns = resolveColumns(conf, table.schema());
-            if (columns != null) {
-                conf.set(KEY_COLUMN, columns);
-            }
-
             Long snapshotId = conf.getLong(KEY_SNAPSHOT_ID);
             Long startSnapshotId = conf.getLong(KEY_START_SNAPSHOT_ID);
             Long endSnapshotId = conf.getLong(KEY_END_SNAPSHOT_ID);
@@ -110,7 +115,8 @@ public class IcebergReader
                         "endSnapshotId requires startSnapshotId");
             }
 
-            // Pin the current snapshot once in Job so concurrent tasks observe the same state.
+            // Pin the current snapshot once in Job so all tasks observe a consistent snapshot
+            // and validate columns against that snapshot's schema.
             if (snapshotId == null && startSnapshotId == null) {
                 Snapshot current = table.currentSnapshot();
                 if (current != null) {
@@ -122,6 +128,12 @@ public class IcebergReader
                 if (current != null) {
                     conf.set(KEY_END_SNAPSHOT_ID, current.snapshotId());
                 }
+            }
+
+            Schema targetSchema = resolveTargetSchema(table, conf, tableName);
+            List<String> columns = resolveColumns(conf, targetSchema);
+            if (columns != null) {
+                conf.set(KEY_COLUMN, columns);
             }
         }
 
@@ -153,7 +165,10 @@ public class IcebergReader
 
         private int countPlanTasks()
         {
-            TableScan scan = buildTableScan(table, conf);
+            Schema targetSchema = resolveTargetSchema(table, conf, tableName);
+            List<String> columns = resolveColumns(conf, targetSchema);
+            Schema projectedSchema = columns == null ? targetSchema : targetSchema.select(columns);
+            TableScan scan = buildTableScan(table, conf, projectedSchema);
             int count = 0;
             try (CloseableIterable<FileScanTask> tasks = scan.planFiles()) {
                 for (FileScanTask ignored : tasks) {
@@ -183,7 +198,8 @@ public class IcebergReader
         private Catalog catalog;
         private Table table;
         private String tableName;
-        private Schema readSchema;
+        private Schema projectedSchema;
+        private List<OutputField> outputFields;
 
         @Override
         public void init()
@@ -193,8 +209,12 @@ public class IcebergReader
             this.tableName = IcebergHelper.getTableName(conf);
             this.table = catalog.loadTable(TableIdentifier.of(tableName.split("\\.")));
 
-            List<String> columns = resolveColumns(conf, table.schema());
-            this.readSchema = columns == null ? table.schema() : table.schema().select(columns);
+            // Derive projection from the snapshot's own schema so schema evolution after the
+            // target snapshot never causes index out-of-bounds or misaligned columns.
+            Schema targetSchema = resolveTargetSchema(table, conf, tableName);
+            List<String> columns = resolveColumns(conf, targetSchema);
+            this.projectedSchema = columns == null ? targetSchema : targetSchema.select(columns);
+            this.outputFields = buildOutputFields(this.projectedSchema, columns);
         }
 
         @Override
@@ -205,11 +225,10 @@ public class IcebergReader
                 return;
             }
 
-            IcebergGenerics.ScanBuilder builder = IcebergGenerics.read(table);
-            List<String> columns = resolveColumns(conf, table.schema());
-            if (columns != null) {
-                builder.select(columns);
-            }
+            // Pass the exact projectedSchema via project() rather than select() so the scan and
+            // outputFields always share the same column layout.
+            IcebergGenerics.ScanBuilder builder = IcebergGenerics.read(table)
+                    .project(projectedSchema);
 
             Long snapshotId = conf.getLong(KEY_SNAPSHOT_ID);
             Long startSnapshotId = conf.getLong(KEY_START_SNAPSHOT_ID);
@@ -219,20 +238,20 @@ public class IcebergReader
                 builder.useSnapshot(snapshotId);
             }
             else if (startSnapshotId != null && endSnapshotId != null) {
+                // Append-only incremental scan: startSnapshotId is exclusive, endSnapshotId is
+                // inclusive, and V2 delete files are not applied by Iceberg's IncrementalDataTableScan.
                 builder.appendsBetween(startSnapshotId, endSnapshotId);
             }
             else if (startSnapshotId != null) {
                 builder.appendsAfter(startSnapshotId);
             }
 
-            List<Types.NestedField> fields = readSchema.columns();
             long count = 0;
             try (CloseableIterable<org.apache.iceberg.data.Record> records = builder.build()) {
                 for (org.apache.iceberg.data.Record row : records) {
                     Record record = recordSender.createRecord();
-                    for (int i = 0; i < fields.size(); i++) {
-                        Types.NestedField field = fields.get(i);
-                        record.addColumn(toColumn(row.get(i), field.type()));
+                    for (OutputField field : outputFields) {
+                        record.addColumn(toColumn(row.get(field.index()), field.type()));
                     }
                     recordSender.sendToWriter(record);
                     count++;
@@ -252,13 +271,52 @@ public class IcebergReader
         }
     }
 
-    private static TableScan buildTableScan(Table table, Configuration conf)
+    private static Schema resolveTargetSchema(Table table, Configuration conf, String tableName)
     {
-        TableScan scan = table.newScan();
-        List<String> columns = resolveColumns(conf, table.schema());
-        if (columns != null) {
-            scan = scan.select(columns);
+        Long snapshotId = conf.getLong(KEY_SNAPSHOT_ID);
+        Long startSnapshotId = conf.getLong(KEY_START_SNAPSHOT_ID);
+        Long endSnapshotId = conf.getLong(KEY_END_SNAPSHOT_ID);
+
+        if (snapshotId != null) {
+            Snapshot snapshot = table.snapshot(snapshotId);
+            if (snapshot == null) {
+                throw AddaxException.asAddaxException(CONFIG_ERROR,
+                        String.format("snapshotId [%d] does not exist in table [%s]", snapshotId, tableName));
+            }
+            return schemaForSnapshot(table, snapshot);
         }
+        if (startSnapshotId != null) {
+            if (table.snapshot(startSnapshotId) == null) {
+                throw AddaxException.asAddaxException(CONFIG_ERROR,
+                        String.format("startSnapshotId [%d] does not exist in table [%s]", startSnapshotId, tableName));
+            }
+            if (endSnapshotId != null) {
+                Snapshot endSnapshot = table.snapshot(endSnapshotId);
+                if (endSnapshot == null) {
+                    throw AddaxException.asAddaxException(CONFIG_ERROR,
+                            String.format("endSnapshotId [%d] does not exist in table [%s]", endSnapshotId, tableName));
+                }
+                return schemaForSnapshot(table, endSnapshot);
+            }
+        }
+        return table.schema();
+    }
+
+    private static Schema schemaForSnapshot(Table table, Snapshot snapshot)
+    {
+        Integer schemaId = snapshot.schemaId();
+        if (schemaId != null) {
+            Schema schema = table.schemas().get(schemaId);
+            if (schema != null) {
+                return schema;
+            }
+        }
+        return table.schema();
+    }
+
+    private static TableScan buildTableScan(Table table, Configuration conf, Schema projectedSchema)
+    {
+        TableScan scan = table.newScan().project(projectedSchema);
 
         Long snapshotId = conf.getLong(KEY_SNAPSHOT_ID);
         Long startSnapshotId = conf.getLong(KEY_START_SNAPSHOT_ID);
@@ -300,6 +358,36 @@ public class IcebergReader
         return trimmed;
     }
 
+    private static List<OutputField> buildOutputFields(Schema projectedSchema, List<String> configuredColumns)
+    {
+        List<Types.NestedField> fields = projectedSchema.columns();
+        if (configuredColumns == null) {
+            List<OutputField> result = new ArrayList<>(fields.size());
+            for (int i = 0; i < fields.size(); i++) {
+                result.add(new OutputField(i, fields.get(i).type()));
+            }
+            return result;
+        }
+
+        // Schema.select() returns fields in table schema order; map back to the user's configured
+        // column order so output columns match the job configuration.
+        Map<String, OutputField> byName = new HashMap<>(fields.size());
+        for (int i = 0; i < fields.size(); i++) {
+            Types.NestedField field = fields.get(i);
+            byName.put(field.name(), new OutputField(i, field.type()));
+        }
+        List<OutputField> result = new ArrayList<>(configuredColumns.size());
+        for (String col : configuredColumns) {
+            OutputField mapped = byName.get(col);
+            if (mapped == null) {
+                throw AddaxException.asAddaxException(CONFIG_ERROR,
+                        String.format("column [%s] is missing from projected iceberg schema", col));
+            }
+            result.add(mapped);
+        }
+        return result;
+    }
+
     private static Column toColumn(Object value, Type type)
     {
         if (value == null) {
@@ -314,7 +402,7 @@ public class IcebergReader
                 case DOUBLE -> new DoubleColumn((Double) value);
                 case DECIMAL -> new DoubleColumn((BigDecimal) value);
                 case DATE -> new DateColumn(Date.valueOf((LocalDate) value));
-                case TIME -> new DateColumn(Time.valueOf((LocalTime) value));
+                case TIME -> toTimeColumn((LocalTime) value);
                 case TIMESTAMP, TIMESTAMP_NANO -> toTimestampColumn(value);
                 case STRING, UUID -> new StringColumn(String.valueOf(value));
                 case FIXED -> new BytesColumn((byte[]) value);
@@ -337,22 +425,31 @@ public class IcebergReader
             case BOOLEAN -> new BoolColumn();
             case INTEGER, LONG -> new LongColumn();
             case FLOAT, DOUBLE, DECIMAL -> new DoubleColumn();
-            case DATE, TIME, TIMESTAMP, TIMESTAMP_NANO -> new DateColumn();
+            case DATE, TIME -> new DateColumn();
+            case TIMESTAMP, TIMESTAMP_NANO -> new TimestampColumn();
             case FIXED, BINARY -> new BytesColumn();
             default -> new StringColumn();
         };
     }
 
+    private static Column toTimeColumn(LocalTime lt)
+    {
+        DateColumn column = new DateColumn(Time.valueOf(lt));
+        column.setNanos(lt.getNano());
+        return column;
+    }
+
     private static Column toTimestampColumn(Object value)
     {
+        // Use TimestampColumn instead of DateColumn so microsecond/nanosecond precision is preserved.
         if (value instanceof OffsetDateTime odt) {
-            return new DateColumn(Timestamp.from(odt.toInstant()));
+            return new TimestampColumn(Timestamp.from(odt.toInstant()));
         }
         if (value instanceof LocalDateTime ldt) {
-            return new DateColumn(Timestamp.valueOf(ldt));
+            return new TimestampColumn(Timestamp.valueOf(ldt));
         }
         if (value instanceof Instant instant) {
-            return new DateColumn(Timestamp.from(instant));
+            return new TimestampColumn(Timestamp.from(instant));
         }
         return new StringColumn(String.valueOf(value));
     }
@@ -370,4 +467,6 @@ public class IcebergReader
         }
         return new StringColumn(String.valueOf(value));
     }
+
+    private record OutputField(int index, Type type) {}
 }
