@@ -300,6 +300,7 @@ In CI the whole work directory is uploaded as the `e2e-logs` artifact on failure
 | 350_httpreader | httpreader | txtfilewriter | GET pagination (`pageParams`), custom headers, POST `authConfig` token flow, `column: ["*"]` |
 | 360_rdbms_roundtrip | rdbmsreader | rdbmswriter + txtfilewriter | generic JDBC driver auto-guess (`jdbc:sqlite:`), explicit `connection.driver`, `splitPk`, `querySql` |
 | 370_stream_writer_reader | txtfilereader + streamreader | streamwriter + txtfilewriter | `streamwriter` file output + `nullFormat`, `streamreader` multi-slice `incr` (long & date) |
+| 380_iceberg_roundtrip | txtfilereader + icebergreader | icebergwriter + txtfilewriter | local Hadoop catalog (`file:///`), Parquet write/read, `DECIMAL(10,2)`, `DATE`/`TIMESTAMP`, `column: ["*"]` and column projection |
 
 ### On-demand plugin coverage (Tier 1, lightweight container)
 
@@ -324,7 +325,7 @@ The following plugins are intentionally excluded from automated CI E2E coverage 
 (tested manually off-machine or deferred until an issue/demand warrants dedicated CI fixtures):
 
 - **Heavy / commercial / manually verified**: `oracle`, `sqlserver`, `doris`, `hive`, `hana`, `sybase`
-- **Cluster / low-frequency**: `starrocks`, `greenplum`, `hbase20x`, `hbase20xsql`, `influxdb2`, `paimonwriter`, `icebergwriter`, `tdengine`, `kafka`, `redis`, `kudu`, `cassandra`, `iotdb`, `databend`
+- **Cluster / low-frequency**: `starrocks`, `greenplum`, `hbase20x`, `hbase20xsql`, `influxdb2`, `paimonwriter`, `tdengine`, `kafka`, `redis`, `kudu`, `cassandra`, `iotdb`, `databend`
 
 ## Not covered yet
 
