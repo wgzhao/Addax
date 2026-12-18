@@ -1,0 +1,9 @@
+{
+  "name": "icebergreader",
+  "parameter": {
+    "tableName": "test.test1",
+    "catalogType": "hadoop",
+    "warehouse": "file:///tmp/iceberg",
+    "column": ["*"]
+  }
+}

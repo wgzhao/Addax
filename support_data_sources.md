@@ -21,6 +21,7 @@
 | Hive                | :white_check_mark: | :x:                | hivereader                              |                                 |
 | HTTP                | :white_check_mark: | :x:                | httpreader                              | support RestFul API             |
 | Greenplum           | :white_check_mark: | :white_check_mark: | postgresqlreader/greenplumwriter        |                                 |
+| Iceberg             | :white_check_mark: | :white_check_mark: | icebergreader/icebergwriter             | `hadoop`/`hive` catalog; `snapshotId` & append-only incremental reads |
 | InfluxDB            | :white_check_mark: | :white_check_mark: | influxdbreader/influxdbwriter           | Removed since 6.0.11       |
 | InfluxDB2           | :white_check_mark: | :white_check_mark: | influxdb2reader/influxdb2writer         | ONLY InfluxDB 2.0 or later      |
 | IoTDB               | :white_check_mark: | :white_check_mark: | iotdbreader/iotdbwriter                 | [Apache IoTDB][10] tree 1.3.7+, table 2.x |
