@@ -360,7 +360,11 @@ public class IcebergReader
                 throw AddaxException.asAddaxException(CONFIG_ERROR, "column name must not be blank");
             }
             String col = name.trim();
-            if (targetSchema.schema().findField(col) == null) {
+            if (targetSchema.schema().asStruct().field(col) == null) {
+                if (targetSchema.schema().findField(col) != null) {
+                    throw AddaxException.asAddaxException(CONFIG_ERROR,
+                            String.format("nested column [%s] is not supported; specify top-level column names only", col));
+                }
                 throw AddaxException.asAddaxException(CONFIG_ERROR,
                         String.format("column [%s] does not exist in %s", col, targetSchema.description()));
             }
