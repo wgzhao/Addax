@@ -19,13 +19,17 @@
 
 package com.wgzhao.addax.plugin.writer.bigquerywriter;
 
+import com.google.api.client.http.GenericUrl;
+import com.google.api.client.http.HttpRequestInitializer;
 import com.google.auth.Credentials;
 import com.google.auth.oauth2.GoogleCredentials;
 import com.google.auth.oauth2.ServiceAccountCredentials;
 import com.google.cloud.NoCredentials;
+import com.google.cloud.ServiceOptions;
 import com.google.cloud.bigquery.BigQuery;
 import com.google.cloud.bigquery.BigQueryOptions;
 import com.google.cloud.bigquery.JobId;
+import com.google.cloud.http.HttpTransportOptions;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.util.Configuration;
 import org.apache.commons.lang3.StringUtils;
@@ -36,6 +40,8 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Locale;
+import java.util.Set;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.LOGIN_ERROR;
@@ -46,6 +52,11 @@ import static com.wgzhao.addax.core.spi.ErrorCode.REQUIRED_VALUE;
  */
 public final class BigQueryClientFactory
 {
+    // Emulators such as goccy/bigquery-emulator echo their listen address in the resumable
+    // upload Location header; Java cannot connect to wildcard addresses, so requests built from
+    // those headers must be redirected to the configured endpoint.
+    private static final Set<String> WILDCARD_HOSTS = Set.of("0.0.0.0", "::", "[::]");
+
     private BigQueryClientFactory()
     {
     }
@@ -70,9 +81,51 @@ public final class BigQueryClientFactory
             builder.setLocation(location.trim());
         }
         if (StringUtils.isNotBlank(endpoint)) {
-            builder.setHost(endpoint.trim());
+            String trimmed = endpoint.trim();
+            builder.setHost(trimmed);
+            builder.setTransportOptions(transportOptionsForEndpoint(trimmed));
         }
         return builder.build().getService();
+    }
+
+    static HttpTransportOptions transportOptionsForEndpoint(String endpoint)
+    {
+        String withScheme = endpoint.contains("://") ? endpoint : "http://" + endpoint;
+        GenericUrl endpointUrl = new GenericUrl(withScheme);
+        String endpointHost = endpointUrl.getHost();
+        int endpointPort = endpointUrl.getPort();
+        if (StringUtils.isBlank(endpointHost)) {
+            return HttpTransportOptions.newBuilder().build();
+        }
+        return new HttpTransportOptions(HttpTransportOptions.newBuilder())
+        {
+            @Override
+            public HttpRequestInitializer getHttpRequestInitializer(ServiceOptions<?, ?> serviceOptions)
+            {
+                HttpRequestInitializer delegate = super.getHttpRequestInitializer(serviceOptions);
+                return request -> {
+                    delegate.initialize(request);
+                    GenericUrl rewritten = rewriteWildcardHost(request.getUrl(), endpointHost, endpointPort);
+                    if (rewritten != null) {
+                        request.setUrl(rewritten);
+                    }
+                };
+            }
+        };
+    }
+
+    static GenericUrl rewriteWildcardHost(GenericUrl url, String endpointHost, int endpointPort)
+    {
+        String host = url == null ? null : url.getHost();
+        if (host == null || !WILDCARD_HOSTS.contains(host.toLowerCase(Locale.ROOT))) {
+            return null;
+        }
+        GenericUrl rewritten = url.clone();
+        rewritten.setHost(endpointHost);
+        if (endpointPort > 0) {
+            rewritten.setPort(endpointPort);
+        }
+        return rewritten;
     }
 
     /**
