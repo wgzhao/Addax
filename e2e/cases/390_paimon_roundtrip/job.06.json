@@ -1,0 +1,37 @@
+{
+  "job": {
+    "setting": {
+      "speed": { "channel": 1 },
+      "errorLimit": { "record": 0 }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "paimonreader",
+          "parameter": {
+            "dbName": "e2e",
+            "tableName": "pk_tbl",
+            "tagName": "tag-s1",
+            "column": ["id", "name"],
+            "paimonConfig": {
+              "warehouse": "file://${e2e_out_dir}/warehouse",
+              "metastore": "filesystem"
+            }
+          }
+        },
+        "writer": {
+          "name": "txtfilewriter",
+          "parameter": {
+            "path": "${e2e_out_dir}",
+            "fileName": "tag",
+            "fileFormat": "csv",
+            "writeMode": "truncate",
+            "fieldDelimiter": ",",
+            "nullFormat": "<null>",
+            "encoding": "UTF-8"
+          }
+        }
+      }
+    ]
+  }
+}

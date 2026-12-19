@@ -31,6 +31,7 @@
 | MongoDB             | :white_check_mark: | :white_check_mark: | mongodbreader/mongodbwriter             |                                 |
 | MySQL/MariaDB       | :white_check_mark: | :white_check_mark: | mysqlreader/mysqlwriter                 |                                 |
 | Oracle              | :white_check_mark: | :white_check_mark: | oraclereader/oraclewriter               |                                 |
+| Paimon              | :white_check_mark: | :white_check_mark: | paimonreader/paimonwriter               | `filesystem`/`hive` catalog; `snapshotId`, `tagName` & incremental reads |
 | PostgreSQL          | :white_check_mark: | :white_check_mark: | postgresqlreader/postgresqlwriter       |                                 |
 | AWS S3              | :white_check_mark: | :white_check_mark: | s3reader/s3writer                       | [AWS S3][6], [MinIO][7]         |
 | Trino               | :white_check_mark: | :white_check_mark: | rdbmsreader/rdbmswriter                 | [trino][3]                      |
