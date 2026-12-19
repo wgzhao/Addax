@@ -23,6 +23,7 @@ import com.google.cloud.NoCredentials;
 import com.google.cloud.bigquery.Field;
 import com.google.cloud.bigquery.FieldValue;
 import com.google.cloud.bigquery.FieldValueList;
+import com.google.cloud.bigquery.LegacySQLTypeName;
 import com.google.cloud.bigquery.StandardSQLTypeName;
 import com.wgzhao.addax.core.element.Column;
 import com.wgzhao.addax.core.exception.AddaxException;
@@ -127,5 +128,16 @@ class BigQueryReaderTest
         )));
         Column col = BigQueryReader.convertFieldValue(arrayField, repeated);
         assertEquals("[\"a\",\"b\"]", col.asString());
+    }
+
+    @Test
+    void resolveStandardTypeHandlesCustomStandardSqlNames()
+    {
+        Field int64 = Field.of("id", LegacySQLTypeName.valueOf("INT64"));
+        Field bool = Field.of("active", LegacySQLTypeName.valueOf("BOOL"));
+        assertEquals(StandardSQLTypeName.INT64, BigQueryReader.resolveStandardType(int64));
+        assertEquals(StandardSQLTypeName.BOOL, BigQueryReader.resolveStandardType(bool));
+        assertEquals(7L, BigQueryReader.convertFieldValue(int64,
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, "7")).asLong());
     }
 }

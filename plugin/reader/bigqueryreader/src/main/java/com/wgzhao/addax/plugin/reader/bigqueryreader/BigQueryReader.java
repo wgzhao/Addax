@@ -61,6 +61,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
@@ -300,9 +301,41 @@ public class BigQueryReader
         return !name.isEmpty();
     }
 
+    static StandardSQLTypeName resolveStandardType(Field field)
+    {
+        if (field == null || field.getType() == null) {
+            return StandardSQLTypeName.STRING;
+        }
+        StandardSQLTypeName std = field.getType().getStandardType();
+        if (std != null) {
+            return std;
+        }
+        String raw = field.getType().name();
+        if (raw == null) {
+            return StandardSQLTypeName.STRING;
+        }
+        return switch (raw.trim().toUpperCase(Locale.ROOT)) {
+            case "BOOL", "BOOLEAN" -> StandardSQLTypeName.BOOL;
+            case "INT64", "INTEGER", "INT", "SMALLINT", "BIGINT", "TINYINT", "BYTEINT" -> StandardSQLTypeName.INT64;
+            case "FLOAT64", "FLOAT" -> StandardSQLTypeName.FLOAT64;
+            case "NUMERIC", "DECIMAL" -> StandardSQLTypeName.NUMERIC;
+            case "BIGNUMERIC", "BIGDECIMAL" -> StandardSQLTypeName.BIGNUMERIC;
+            case "BYTES" -> StandardSQLTypeName.BYTES;
+            case "DATE" -> StandardSQLTypeName.DATE;
+            case "TIME" -> StandardSQLTypeName.TIME;
+            case "DATETIME" -> StandardSQLTypeName.DATETIME;
+            case "TIMESTAMP" -> StandardSQLTypeName.TIMESTAMP;
+            case "STRUCT", "RECORD" -> StandardSQLTypeName.STRUCT;
+            case "ARRAY" -> StandardSQLTypeName.ARRAY;
+            case "GEOGRAPHY" -> StandardSQLTypeName.GEOGRAPHY;
+            case "JSON" -> StandardSQLTypeName.JSON;
+            default -> StandardSQLTypeName.STRING;
+        };
+    }
+
     static Column convertFieldValue(Field field, FieldValue value)
     {
-        StandardSQLTypeName type = field.getType().getStandardType();
+        StandardSQLTypeName type = resolveStandardType(field);
         if (value == null || value.isNull()) {
             return nullColumnFor(field.getMode(), type);
         }
@@ -367,7 +400,7 @@ public class BigQueryReader
             }
             return map;
         }
-        StandardSQLTypeName type = field.getType().getStandardType();
+        StandardSQLTypeName type = resolveStandardType(field);
         return switch (type) {
             case BOOL -> value.getBooleanValue();
             case INT64 -> value.getLongValue();

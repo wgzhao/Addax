@@ -390,12 +390,44 @@ public class BigQueryWriter
         return JSON.toJSONString(row, JSONWriter.Feature.WriteMapNullValue).getBytes(StandardCharsets.UTF_8);
     }
 
+    static StandardSQLTypeName resolveStandardType(Field field)
+    {
+        if (field == null || field.getType() == null) {
+            return StandardSQLTypeName.STRING;
+        }
+        StandardSQLTypeName std = field.getType().getStandardType();
+        if (std != null) {
+            return std;
+        }
+        String raw = field.getType().name();
+        if (raw == null) {
+            return StandardSQLTypeName.STRING;
+        }
+        return switch (raw.trim().toUpperCase(Locale.ROOT)) {
+            case "BOOL", "BOOLEAN" -> StandardSQLTypeName.BOOL;
+            case "INT64", "INTEGER", "INT", "SMALLINT", "BIGINT", "TINYINT", "BYTEINT" -> StandardSQLTypeName.INT64;
+            case "FLOAT64", "FLOAT" -> StandardSQLTypeName.FLOAT64;
+            case "NUMERIC", "DECIMAL" -> StandardSQLTypeName.NUMERIC;
+            case "BIGNUMERIC", "BIGDECIMAL" -> StandardSQLTypeName.BIGNUMERIC;
+            case "BYTES" -> StandardSQLTypeName.BYTES;
+            case "DATE" -> StandardSQLTypeName.DATE;
+            case "TIME" -> StandardSQLTypeName.TIME;
+            case "DATETIME" -> StandardSQLTypeName.DATETIME;
+            case "TIMESTAMP" -> StandardSQLTypeName.TIMESTAMP;
+            case "STRUCT", "RECORD" -> StandardSQLTypeName.STRUCT;
+            case "ARRAY" -> StandardSQLTypeName.ARRAY;
+            case "GEOGRAPHY" -> StandardSQLTypeName.GEOGRAPHY;
+            case "JSON" -> StandardSQLTypeName.JSON;
+            default -> StandardSQLTypeName.STRING;
+        };
+    }
+
     static Object convertColumnValue(Column col, Field field)
     {
         if (col == null || col.getRawData() == null) {
             return null;
         }
-        StandardSQLTypeName type = field.getType().getStandardType();
+        StandardSQLTypeName type = resolveStandardType(field);
         if (field.getMode() == Field.Mode.REPEATED || type == StandardSQLTypeName.STRUCT) {
             String raw = col.asString();
             if (StringUtils.isBlank(raw)) {

@@ -23,6 +23,7 @@ import com.alibaba.fastjson2.JSON;
 import com.alibaba.fastjson2.JSONObject;
 import com.google.cloud.NoCredentials;
 import com.google.cloud.bigquery.Field;
+import com.google.cloud.bigquery.LegacySQLTypeName;
 import com.google.cloud.bigquery.StandardSQLTypeName;
 import com.wgzhao.addax.core.element.BoolColumn;
 import com.wgzhao.addax.core.element.DoubleColumn;
@@ -98,5 +99,16 @@ class BigQueryWriterTest
         assertEquals(true, obj.getBooleanValue("flag"));
         assertEquals("2024-02-29T12:34:56.123456Z", obj.getString("ts"));
         assertNull(obj.get("note"));
+    }
+
+    @Test
+    void resolveStandardTypeHandlesCustomStandardSqlNames()
+    {
+        Field int64 = Field.of("id", LegacySQLTypeName.valueOf("INT64"));
+        Field bool = Field.of("active", LegacySQLTypeName.valueOf("BOOL"));
+        assertEquals(StandardSQLTypeName.INT64, BigQueryWriter.resolveStandardType(int64));
+        assertEquals(StandardSQLTypeName.BOOL, BigQueryWriter.resolveStandardType(bool));
+        assertEquals(42L, BigQueryWriter.convertColumnValue(new LongColumn(42L), int64));
+        assertEquals(true, BigQueryWriter.convertColumnValue(new BoolColumn(true), bool));
     }
 }
