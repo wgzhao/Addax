@@ -1,0 +1,35 @@
+{
+  "job": {
+    "setting": {
+      "speed": { "channel": 1 },
+      "errorLimit": { "record": 0 }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "bigqueryreader",
+          "parameter": {
+            "endpoint": "${bigquery_endpoint}",
+            "projectId": "${bigquery_project}",
+            "dataset": "${bigquery_dataset}",
+            "table": "${bigquery_table}",
+            "column": ["id", "name", "amount", "active", "dt"],
+            "pageSize": 2
+          }
+        },
+        "writer": {
+          "name": "txtfilewriter",
+          "parameter": {
+            "path": "${e2e_out_dir}",
+            "fileName": "out_full",
+            "fileFormat": "csv",
+            "writeMode": "truncate",
+            "fieldDelimiter": ",",
+            "nullFormat": "<null>",
+            "encoding": "UTF-8"
+          }
+        }
+      }
+    ]
+  }
+}

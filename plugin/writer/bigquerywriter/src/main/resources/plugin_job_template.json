@@ -1,0 +1,11 @@
+{
+  "name": "bigquerywriter",
+  "parameter": {
+    "projectId": "my-gcp-project",
+    "dataset": "my_dataset",
+    "table": "my_table",
+    "location": "US",
+    "writeMode": "append",
+    "column": ["*"]
+  }
+}

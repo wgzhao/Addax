@@ -1,0 +1,6 @@
+{
+  "name": "bigquerywriter",
+  "class": "com.wgzhao.addax.plugin.writer.bigquerywriter.BigQueryWriter",
+  "description": "write data into Google BigQuery via Load Job",
+  "developer": "wgzhao"
+}
