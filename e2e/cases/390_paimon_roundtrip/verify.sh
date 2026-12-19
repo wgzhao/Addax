@@ -1,7 +1,9 @@
 # shellcheck shell=bash
 
-# 1. Empty table read produces 0 rows
-empty_lines="$(cat "$E2E_CASE_OUT"/empty*.csv 2>/dev/null | wc -l | tr -d ' ')"
+# 1. Empty table read takes the empty-split path and produces a 0-line output file
+assert_contains "$E2E_CASE_WORK/logs/job.01.console.log" "empty split for table \[e2e\.src\]" "paimonreader took empty-split path"
+assert_file_count "$E2E_CASE_OUT" 'empty*.csv' 1 "empty table output file"
+empty_lines="$(cat "$E2E_CASE_OUT"/empty*.csv | wc -l | tr -d ' ')"
 [ "$empty_lines" = "0" ] || die "expected 0 rows from empty Paimon table, got $empty_lines"
 
 # 2. Verify paimonwriter wrote 6 rows and paimonreader read them back
@@ -34,6 +36,8 @@ LC_ALL=C cat "$E2E_CASE_OUT"/incr*.csv | LC_ALL=C sort -t, -k1,1n >"$incr_actual
 assert_file_matches "$incr_actual" "$CASE_DIR/expect.incr.txt"
 
 # 8. Latest primary-key merged state with multi-channel parallel split read (job.08)
+assert_contains "$E2E_CASE_WORK/logs/job.08.console.log" "across 2 task(s)" "paimonreader distributed splits across 2 tasks"
+assert_file_count "$E2E_CASE_OUT" 'latest*.csv' 2 "job.08 parallel output files"
 latest_actual="$E2E_CASE_WORK/actual/paimon_latest.sorted.txt"
 LC_ALL=C cat "$E2E_CASE_OUT"/latest*.csv | LC_ALL=C sort -t, -k1,1n >"$latest_actual"
 assert_file_matches "$latest_actual" "$CASE_DIR/expect.latest.txt"

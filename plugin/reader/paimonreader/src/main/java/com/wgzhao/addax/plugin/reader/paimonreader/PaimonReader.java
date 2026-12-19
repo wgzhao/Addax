@@ -110,6 +110,12 @@ public class PaimonReader
     /**
      * Holds planned splits in-JVM between {@link Job#split(int)} and {@link Task#startRead(RecordSender)}
      * so tasks never deserialize untrusted Java objects from job JSON or incur Base64 bloat.
+     * <p>
+     * Single-JVM contract: assumes {@link Job} and every {@link Task} run in the same JVM and share
+     * the same plugin classloader (which holds today because {@code LoadUtil} caches one {@code JarLoader}
+     * per plugin and the server spawns one Engine JVM per job). On fail-fast {@code shutdownNow()},
+     * {@link Job#destroy()} may clear tokens while a straggler task is still starting, which can surface
+     * a secondary "missing planned paimon splits" error behind the root failure.
      */
     private static final ConcurrentHashMap<String, List<Split>> SPLIT_REGISTRY = new ConcurrentHashMap<>();
 
@@ -545,7 +551,8 @@ public class PaimonReader
                         toJavaRow(row.getRow(pos, rowType.getFieldCount()), rowType),
                         JSONWriter.Feature.WriteMapNullValue));
             }
-            default -> new StringColumn(String.valueOf(readJavaValue(row, pos, type)));
+            default -> throw AddaxException.asAddaxException(CONFIG_ERROR,
+                    String.format("unsupported paimon data type [%s] (%s)", type, type.getTypeRoot()));
         };
     }
 
@@ -643,7 +650,8 @@ public class PaimonReader
                 RowType rowType = (RowType) type;
                 yield toJavaRow(getters.getRow(pos, rowType.getFieldCount()), rowType);
             }
-            default -> getters.getString(pos).toString();
+            default -> throw AddaxException.asAddaxException(CONFIG_ERROR,
+                    String.format("unsupported paimon data type [%s] (%s)", type, type.getTypeRoot()));
         };
     }
 
