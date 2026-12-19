@@ -234,6 +234,6 @@ public class PrepareDeltaTables
 JAVA
 
 java -Dlogback.configurationFile="${ADDAX_HOME}/conf/logback.xml" \
-    --class-path "${ADDAX_HOME}/plugin/writer/deltalakewriter/libs/*:${ADDAX_HOME}/lib/*" \
+    --class-path "${ADDAX_HOME}/plugin/writer/deltalakewriter/*:${ADDAX_HOME}/plugin/writer/deltalakewriter/libs/*:${ADDAX_HOME}/lib/*" \
     "$src" "${E2E_CASE_OUT}/tables" \
     || die "failed to prepare Delta Lake E2E tables"
