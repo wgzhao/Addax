@@ -436,8 +436,8 @@ public class PaimonReader
         }
         return switch (type.getTypeRoot()) {
             case BOOLEAN -> new BoolColumn(row.getBoolean(pos));
-            case TINYINT -> new LongColumn(row.getByte(pos));
-            case SMALLINT -> new LongColumn(row.getShort(pos));
+            case TINYINT -> new LongColumn((long) row.getByte(pos));
+            case SMALLINT -> new LongColumn((long) row.getShort(pos));
             case INTEGER -> new LongColumn(row.getInt(pos));
             case BIGINT -> new LongColumn(row.getLong(pos));
             case FLOAT -> new DoubleColumn(row.getFloat(pos));
