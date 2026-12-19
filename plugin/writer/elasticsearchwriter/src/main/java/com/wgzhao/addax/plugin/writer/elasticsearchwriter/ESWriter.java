@@ -19,20 +19,18 @@
 
 package com.wgzhao.addax.plugin.writer.elasticsearchwriter;
 
+import com.alibaba.fastjson2.JSON;
+import com.alibaba.fastjson2.JSONObject;
+import com.alibaba.fastjson2.TypeReference;
 import com.wgzhao.addax.core.element.Column;
 import com.wgzhao.addax.core.element.Record;
+import com.wgzhao.addax.core.element.StringColumn;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordReceiver;
 import com.wgzhao.addax.core.spi.Writer;
 import com.wgzhao.addax.core.util.Configuration;
 import com.wgzhao.addax.core.util.RetryUtil;
-import com.alibaba.fastjson2.JSON;
-import com.alibaba.fastjson2.JSONObject;
-import com.alibaba.fastjson2.TypeReference;
-import io.searchbox.client.JestResult;
-import io.searchbox.core.Bulk;
-import io.searchbox.core.BulkResult;
-import io.searchbox.core.Index;
+import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -48,20 +46,21 @@ import java.time.temporal.ChronoField;
 import java.time.temporal.TemporalAccessor;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.EXECUTE_FAIL;
 import static com.wgzhao.addax.core.spi.ErrorCode.NOT_SUPPORT_TYPE;
-import static com.wgzhao.addax.core.spi.ErrorCode.REQUIRED_VALUE;
 
 /** ESWriter. */
 public class ESWriter
@@ -71,6 +70,20 @@ public class ESWriter
 
     /** The shape joda-time used to render, and the one elasticsearch's default parser reads. */
     private static final DateTimeFormatter ISO_DATE_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSXXX");
+
+    /** Marker exception for transient bulk failures (429/5xx) that should trigger RetryUtil backoff. */
+    private static final class RetryableBulkException
+            extends RuntimeException
+    {
+        RetryableBulkException(String message)
+        {
+            super(message);
+        }
+    }
+
+    private record BulkEntry(Record record, String actionLine, String sourceLine)
+    {
+    }
 
     /** Job. */
     public static class Job
@@ -89,24 +102,17 @@ public class ESWriter
         @Override
         public void prepare()
         {
-            ESClient esClient = new ESClient();
-            esClient.createClient(ESKey.getEndpoint(conf),
-                    ESKey.getAccessID(conf),
-                    ESKey.getAccessKey(conf),
-                    ESKey.isMultiThread(conf),
-                    ESKey.getTimeout(conf),
-                    ESKey.isCompression(conf),
-                    ESKey.isDiscovery(conf));
+            if (StringUtils.isNotBlank(ESKey.getType(conf))) {
+                log.warn("parameter [type] is ignored because mapping types were removed in Elasticsearch 7+/OpenSearch");
+            }
 
             String indexName = ESKey.getIndexName(conf);
             boolean dynamic = ESKey.getDynamic(conf);
             String mappings = genMappings();
-            String settings = JSON.toJSONString(
-                    ESKey.getSettings(conf)
-            );
+            String settings = JSON.toJSONString(ESKey.getSettings(conf));
             log.info("index:[{}], mappings:[{}]", indexName, mappings);
 
-            try {
+            try (ESClient esClient = ESClient.fromConfig(conf, false)) {
                 boolean isIndicesExists = esClient.indicesExists(indexName);
                 if (ESKey.isCleanup(this.conf) && isIndicesExists) {
                     esClient.deleteIndex(indexName);
@@ -115,28 +121,33 @@ public class ESWriter
                     throw new IOException("create index or mapping failed");
                 }
             }
-            catch (Exception ex) {
-                throw AddaxException.asAddaxException(EXECUTE_FAIL, ex.toString());
+            catch (AddaxException ex) {
+                throw ex;
             }
-            esClient.closeJestClient();
+            catch (Exception ex) {
+                throw AddaxException.asAddaxException(EXECUTE_FAIL, ex.toString(), ex);
+            }
         }
 
         /**
          * Builds the mappings of the index from the column configuration.
          *
-         * <p>Elasticsearch 7.0 removed the mapping type, so this is a plain
-         * {@code {"properties": {...}}} body, for the create request as well as for the one
-         * that puts the mappings of an index that is already there.
+         * <p>Elasticsearch 7.0+ and OpenSearch use typeless mappings, so this is a plain
+         * {@code {"properties": {...}}} body for both index creation and {@code /_mapping} updates.
          */
         private String genMappings()
         {
             Map<String, Object> propMap = new HashMap<>();
             List<ESColumn> columnList = new ArrayList<>();
 
-            List column = conf.getList("column");
+            List<?> column = conf.getList("column");
             if (column != null) {
                 for (Object col : column) {
-                    JSONObject jo = JSON.parseObject(col.toString());
+                    JSONObject jo = col instanceof JSONObject jsonObj
+                            ? jsonObj
+                            : (col instanceof Map<?, ?>
+                                    ? JSON.parseObject(JSON.toJSONString(col))
+                                    : JSON.parseObject(col.toString()));
                     String colName = jo.getString("name");
                     String colTypeStr = jo.getString("type");
                     if (colTypeStr == null) {
@@ -149,7 +160,7 @@ public class ESWriter
 
                     ESColumn columnItem = new ESColumn();
 
-                    if (colName.equals(ESKey.PRIMARY_KEY_COLUMN_NAME)) {
+                    if (ESKey.PRIMARY_KEY_COLUMN_NAME.equals(colName)) {
                         // compatible with old addax version
                         colType = ESFieldType.ID;
                         colTypeStr = "id";
@@ -169,8 +180,6 @@ public class ESWriter
                     }
                     Map<String, Object> field = new HashMap<>();
                     field.put("type", colTypeStr);
-                    //https://www.elastic.co/guide/en/elasticsearch/reference/5.2/breaking_50_mapping_changes.html#_literal_index_literal_property
-                    // https://www.elastic.co/guide/en/elasticsearch/guide/2.x/_deep_dive_on_doc_values.html#_disabling_doc_values
                     field.put("doc_values", jo.getBoolean("doc_values"));
                     field.put("ignore_above", jo.getInteger("ignore_above"));
                     field.put("index", jo.getBoolean("index"));
@@ -180,12 +189,10 @@ public class ESWriter
                             // compatible with es version 5 or before
                             break;
                         case KEYWORD:
-                            // https://www.elastic.co/guide/en/elasticsearch/reference/current/tune-for-search-speed.html#_warm_up_global_ordinals
                             field.put("eager_global_ordinals", jo.getBoolean("eager_global_ordinals"));
                             break;
                         case TEXT:
                             field.put("analyzer", jo.getString("analyzer"));
-                            // https://www.elastic.co/guide/en/elasticsearch/reference/current/tune-for-disk-usage.html
                             field.put("norms", jo.getBoolean("norms"));
                             field.put("index_options", jo.getString("index_options"));
                             break;
@@ -232,23 +239,17 @@ public class ESWriter
         @Override
         public void post()
         {
-            ESClient esClient = new ESClient();
-            esClient.createClient(ESKey.getEndpoint(conf),
-                    ESKey.getAccessID(conf),
-                    ESKey.getAccessKey(conf),
-                    false,
-                    300000,
-                    false,
-                    false);
             String alias = ESKey.getAlias(conf);
-            if (!"".equals(alias)) {
-                log.info(String.format("alias [%s] to [%s]", alias, ESKey.getIndexName(conf)));
-                try {
-                    esClient.alias(ESKey.getIndexName(conf), alias, ESKey.isNeedCleanAlias(conf));
-                }
-                catch (IOException e) {
-                    throw AddaxException.asAddaxException(EXECUTE_FAIL, e);
-                }
+            if (StringUtils.isEmpty(alias)) {
+                return;
+            }
+            String indexName = ESKey.getIndexName(conf);
+            log.info("alias [{}] to [{}]", alias, indexName);
+            try (ESClient esClient = ESClient.fromConfig(conf, false)) {
+                esClient.alias(indexName, alias, ESKey.isNeedCleanAlias(conf));
+            }
+            catch (IOException e) {
+                throw AddaxException.asAddaxException(EXECUTE_FAIL, e);
             }
         }
 
@@ -263,7 +264,6 @@ public class ESWriter
     public static class Task
             extends Writer.Task
     {
-
         private static final Logger log = LoggerFactory.getLogger(Task.class);
         ESClient esClient = null;
         private Configuration conf;
@@ -271,6 +271,7 @@ public class ESWriter
         private List<ESColumn> columnList;
 
         private int trySize;
+        private long retryIntervalMs;
         private int batchSize;
         private int parallelBulk;
         private String index;
@@ -285,6 +286,7 @@ public class ESWriter
             index = ESKey.getIndexName(conf);
 
             trySize = ESKey.getTrySize(conf);
+            retryIntervalMs = ESKey.getRetryIntervalMs(conf);
             batchSize = ESKey.getBatchSize(conf);
             parallelBulk = ESKey.getParallelBulk(conf);
             if (parallelBulk < 1) {
@@ -305,24 +307,15 @@ public class ESWriter
             });
 
             typeList = new ArrayList<>();
-
             for (ESColumn col : columnList) {
                 typeList.add(ESFieldType.getESFieldType(col.getType()));
             }
-
-            esClient = new ESClient();
         }
 
         @Override
         public void prepare()
         {
-            esClient.createClient(ESKey.getEndpoint(conf),
-                    ESKey.getAccessID(conf),
-                    ESKey.getAccessKey(conf),
-                    ESKey.isMultiThread(conf),
-                    ESKey.getTimeout(conf),
-                    ESKey.isCompression(conf),
-                    ESKey.isDiscovery(conf));
+            this.esClient = ESClient.fromConfig(conf);
         }
 
         @Override
@@ -330,13 +323,13 @@ public class ESWriter
         {
             // A full batch is handed to a worker and its result is collected once parallelBulk
             // batches are in flight: the round trip of one bulk then overlaps with the records
-            // of the next, which is what a task otherwise waits for. With parallelBulk=1 this
-            // is the loop that writes one batch and waits for it.
+            // of the next. With parallelBulk=1 this writes one batch and waits for it.
             //
             // The batches are applied in the order they are sent only while parallelBulk is 1:
             // two records carrying the same primary key in different batches may reach the
             // index in either order.
-            ExecutorService workers = Executors.newFixedThreadPool(parallelBulk, runnable -> {
+            int effectiveWorkers = ESKey.isMultiThread(conf) ? parallelBulk : 1;
+            ExecutorService workers = Executors.newFixedThreadPool(effectiveWorkers, runnable -> {
                 Thread thread = new Thread(runnable, "es-bulk-" + index);
                 thread.setDaemon(true);
                 return thread;
@@ -372,7 +365,9 @@ public class ESWriter
             String msg = String.format("task end, write size :%d", total);
             getTaskPluginCollector().collectMessage("writeSize", String.valueOf(total));
             log.info(msg);
-            esClient.closeJestClient();
+            if (esClient != null) {
+                esClient.close();
+            }
         }
 
         /**
@@ -396,22 +391,16 @@ public class ESWriter
             }
             catch (ExecutionException e) {
                 Throwable cause = e.getCause() == null ? e : e.getCause();
+                if (cause instanceof AddaxException addaxException) {
+                    throw addaxException;
+                }
                 throw AddaxException.asAddaxException(EXECUTE_FAIL, cause);
             }
         }
 
         /**
-         * Renders a date column as the ISO-8601 text elasticsearch parses without a format in
-         * the mapping (its default is date_optional_time).
-         *
-         * <p>The millisecond part is always written: the values this used to produce with
-         * joda-time carried it, and a downstream consumer may match on it.
-         */
-        /**
          * The columns of the writer are matched to the record by position, so a record of a
-         * different width is a mistake in the job rather than something to write: without this
-         * it surfaced as an IndexOutOfBoundsException in the middle of a batch, or as columns
-         * that silently stayed empty.
+         * different width is a mistake in the job rather than something to write.
          */
         private void checkRecordShape(Record record)
         {
@@ -426,22 +415,27 @@ public class ESWriter
             }
         }
 
+        /**
+         * Renders a date column as the ISO-8601 text elasticsearch/opensearch parses without
+         * a format in the mapping (default is date_optional_time).
+         */
         private String getDateStr(ESColumn esColumn, Column column)
         {
             ZoneId zone = esColumn.getTimezone() != null
                     ? ZoneId.of(esColumn.getTimezone())
                     : ZoneId.systemDefault();
             if (column.getType() != Column.Type.DATE && esColumn.getFormat() != null) {
-                TemporalAccessor parsed = DateTimeFormatter.ofPattern(esColumn.getFormat()).parse(column.asString());
+                String raw = column.asString();
+                if (raw == null) {
+                    return null;
+                }
+                TemporalAccessor parsed = DateTimeFormatter.ofPattern(esColumn.getFormat()).parse(raw);
                 ZonedDateTime date;
                 if (parsed.isSupported(ChronoField.INSTANT_SECONDS)) {
                     // the format carried an offset or a zone of its own
                     date = ZonedDateTime.from(parsed);
                 }
                 else {
-                    // a pattern may leave the time out ("yyyy-MM-dd"), and one that leaves the
-                    // date out is read as the epoch day, the way a partial pattern used to be
-                    // filled in
                     LocalDate day = parsed.isSupported(ChronoField.EPOCH_DAY)
                             ? LocalDate.from(parsed)
                             : LocalDate.ofEpochDay(0);
@@ -453,7 +447,8 @@ public class ESWriter
                 return date.format(ISO_DATE_TIME);
             }
             else if (column.getType() == Column.Type.DATE) {
-                return Instant.ofEpochMilli(column.asLong()).atZone(zone).format(ISO_DATE_TIME);
+                Long epochMillis = column.asLong();
+                return epochMillis == null ? null : Instant.ofEpochMilli(epochMillis).atZone(zone).format(ISO_DATE_TIME);
             }
             else {
                 return column.asString();
@@ -462,27 +457,127 @@ public class ESWriter
 
         private long doBatchInsert(final List<Record> writerBuffer)
         {
-            Map<String, Object> data;
-            final Bulk.Builder bulkAction = new Bulk.Builder().defaultIndex(this.index);
+            List<BulkEntry> entries = buildBulkEntries(writerBuffer);
+            if (entries.isEmpty()) {
+                return 0;
+            }
+
+            final boolean ignoreParseError = ESKey.isIgnoreParseError(conf);
+            final AtomicReference<List<BulkEntry>> pendingRef = new AtomicReference<>(entries);
+            final AtomicLong succeededCount = new AtomicLong(0L);
+
+            try {
+                return RetryUtil.executeWithRetry(() -> {
+                    List<BulkEntry> pending = pendingRef.get();
+                    String ndjson = buildNdjsonPayload(pending);
+                    EsResponse resp = esClient.bulkInsert(this.index, ndjson);
+                    if (resp.isBulkSucceeded()) {
+                        return succeededCount.addAndGet(pending.size());
+                    }
+
+                    log.warn("response code: [{}] error :[{}]", resp.getStatusCode(), resp.getErrorMessage());
+                    if (resp.isSucceeded() && resp.isBulkResult()) {
+                        List<EsResponse.BulkItem> items = resp.getBulkItems();
+                        if (items.size() != pending.size()) {
+                            throw new RetryableBulkException(String.format(
+                                    "bulk response items count [%d] does not match request batch size [%d]",
+                                    items.size(), pending.size()));
+                        }
+
+                        List<BulkEntry> retryEntries = new ArrayList<>();
+                        String firstRetryableError = null;
+                        for (int idx = 0; idx < items.size(); idx++) {
+                            EsResponse.BulkItem item = items.get(idx);
+                            if (!item.isFailed()) {
+                                succeededCount.incrementAndGet();
+                                continue;
+                            }
+                            if (item.status() == 400) {
+                                if (!ignoreParseError) {
+                                    throw AddaxException.asAddaxException(EXECUTE_FAIL,
+                                            String.format("status:[%d], error: %s, config not ignoreParseError so throw this error",
+                                                    item.status(), item.error()));
+                                }
+                                getTaskPluginCollector().collectDirtyRecord(
+                                        pending.get(idx).record(),
+                                        String.format("status:[%d], error: %s", item.status(), item.error()));
+                            }
+                            else if (isRetryableStatus(item.status())) {
+                                retryEntries.add(pending.get(idx));
+                                if (firstRetryableError == null) {
+                                    firstRetryableError = String.format("status:[%d], error: %s", item.status(), item.error());
+                                }
+                            }
+                            else {
+                                throw AddaxException.asAddaxException(EXECUTE_FAIL,
+                                        String.format("status:[%d], error: %s", item.status(), item.error()));
+                            }
+                        }
+
+                        if (retryEntries.isEmpty()) {
+                            return succeededCount.get();
+                        }
+                        // Narrow the next retry to only the failed items to avoid re-indexing
+                        // already-accepted documents (especially when IDs are auto-generated).
+                        pendingRef.set(retryEntries);
+                        throw new RetryableBulkException(firstRetryableError);
+                    }
+
+                    if (resp.isSucceeded()) {
+                        // A 2xx response without a valid bulk JSON body (e.g. proxy HTML login or
+                        // maintenance page) indicates misrouting/interception rather than a transient
+                        // cluster overload, so fail fast instead of backing off across trySize retries.
+                        throw AddaxException.asAddaxException(EXECUTE_FAIL,
+                                String.format("status:[%d], error: %s", resp.getStatusCode(), resp.getErrorMessage()));
+                    }
+
+                    int status = resp.getStatus();
+                    if (status == 429) {
+                        log.warn("elasticsearch/opensearch is overloaded ({}), the batch is sent again", status);
+                    }
+                    if (isRetryableStatus(status)) {
+                        throw new RetryableBulkException(String.format("status:[%d], error: %s", status, resp.getErrorMessage()));
+                    }
+                    throw AddaxException.asAddaxException(EXECUTE_FAIL,
+                            String.format("status:[%d], error: %s", status, resp.getErrorMessage()));
+                }, trySize, retryIntervalMs, true, List.of(RetryableBulkException.class, IOException.class));
+            }
+            catch (Exception e) {
+                if (ESKey.isIgnoreWriteError(this.conf)) {
+                    log.warn("failed to write after {} attempts, ignoring batch error: {}", trySize, e.getMessage());
+                    return succeededCount.get();
+                }
+                if (e instanceof AddaxException addaxException) {
+                    throw addaxException;
+                }
+                throw AddaxException.asAddaxException(EXECUTE_FAIL, e);
+            }
+        }
+
+        private List<BulkEntry> buildBulkEntries(List<Record> writerBuffer)
+        {
+            List<BulkEntry> entries = new ArrayList<>(writerBuffer.size());
             for (Record record : writerBuffer) {
-                data = new HashMap<>();
+                Map<String, Object> data = new HashMap<>();
                 StringBuilder id = new StringBuilder();
                 for (int i = 0; i < record.getColumnNumber(); i++) {
                     Column column = record.getColumn(i);
-                    String columnName = columnList.get(i).getName();
+                    ESColumn esColumn = columnList.get(i);
+                    String columnName = esColumn.getName();
                     ESFieldType columnType = typeList.get(i);
                     // for array type, it must be string type
-                    if (columnList.get(i).isArray() != null && columnList.get(i).isArray()) {
-                        if (null == column.asString()) {
+                    if (Boolean.TRUE.equals(esColumn.isArray())) {
+                        if (column.asString() == null) {
                             data.put(columnName, null);
-                        } else {
+                        }
+                        else {
                             String[] dataList = column.asString().split(splitter);
                             if (!columnType.equals(ESFieldType.DATE)) {
                                 data.put(columnName, dataList);
                             }
                             else {
                                 for (int pos = 0; pos < dataList.length; pos++) {
-                                    dataList[pos] = getDateStr(columnList.get(i), column);
+                                    dataList[pos] = getDateStr(esColumn, new StringColumn(dataList[pos]));
                                 }
                                 data.put(columnName, dataList);
                             }
@@ -491,7 +586,7 @@ public class ESWriter
                     else {
                         switch (columnType) {
                             case ID:
-                                String idValue = record.getColumn(i).asString();
+                                String idValue = column.asString();
                                 if (idValue == null) {
                                     if (!missingIdLogged) {
                                         missingIdLogged = true;
@@ -504,11 +599,11 @@ public class ESWriter
                                 break;
                             case DATE:
                                 try {
-                                    String dateStr = getDateStr(columnList.get(i), column);
+                                    String dateStr = getDateStr(esColumn, column);
                                     data.put(columnName, dateStr);
                                 }
                                 catch (Exception e) {
-                                    getTaskPluginCollector().collectDirtyRecord(record, String.format("failed to parse " +  columnName + " : "  + e));
+                                    getTaskPluginCollector().collectDirtyRecord(record, "failed to parse " + columnName + " : " + e);
                                 }
                                 break;
                             case KEYWORD:
@@ -522,12 +617,12 @@ public class ESWriter
                                 data.put(columnName, column.asBoolean());
                                 break;
                             case BYTE:
-                                // the byte type is an integer of 8 bits, and a byte[] would
-                                // reach elasticsearch base64 encoded
+                                // byte in ES/OpenSearch is an 8-bit signed integer; raw byte[] would be base64
                                 data.put(columnName, column.asLong());
                                 break;
                             case BINARY:
-                                data.put(columnName, column.asBytes());
+                                byte[] bytes = column.asBytes();
+                                data.put(columnName, bytes == null ? null : Base64.getEncoder().encodeToString(bytes));
                                 break;
                             case LONG:
                                 data.put(columnName, column.asLong());
@@ -552,76 +647,29 @@ public class ESWriter
                     }
                 }
 
-                if (id.length() == 0) {
-                    // no id column, or no value in it: elasticsearch generates the id. A null
-                    // primary key used to be written as the literal id "null" -- every such
-                    // document landed on that one id and overwrote the previous one.
-                    bulkAction.addAction(new Index.Builder(data).build());
-                }
-                else {
-                    bulkAction.addAction(new Index.Builder(data).id(id.toString()).build());
-                }
+                // Typeless bulk action header compatible with ES 7/8/9 and OpenSearch 1/2/3.
+                String actionLine = id.isEmpty()
+                        ? "{\"index\":{}}"
+                        : "{\"index\":{\"_id\":" + JSON.toJSONString(id.toString()) + "}}";
+                String sourceLine = JSON.toJSONString(data);
+                entries.add(new BulkEntry(record, actionLine, sourceLine));
             }
+            return entries;
+        }
 
-            try {
-                return RetryUtil.executeWithRetry(new Callable<Integer>()
-                {
-                    @Override
-                    public Integer call()
-                            throws Exception
-                    {
-                        JestResult jestResult = esClient.bulkInsert(bulkAction);
-                        if (jestResult.isSucceeded()) {
-                            return writerBuffer.size();
-                        }
-
-                        String msg = String.format("response code: [%d] error :[%s]", jestResult.getResponseCode(), jestResult.getErrorMessage());
-                        log.warn(msg);
-                        if (esClient.isBulkResult(jestResult)) {
-                            BulkResult brst = (BulkResult) jestResult;
-                            List<BulkResult.BulkResultItem> failedItems = brst.getFailedItems();
-                            for (BulkResult.BulkResultItem item : failedItems) {
-                                if (item.status != 400) {
-                                    // 400 BAD_REQUEST  如果非数据异常,请求异常,则不允许忽略
-                                    throw AddaxException.asAddaxException(EXECUTE_FAIL, String.format("status:[%d], error: %s", item.status, item.error));
-                                }
-                                else {
-                                    // 如果用户选择不忽略解析错误,则抛异常,默认为忽略
-                                    if (!ESKey.isIgnoreParseError(conf)) {
-                                        throw AddaxException.asAddaxException(EXECUTE_FAIL, String.format("status:[%d], error: %s, config not ignoreParseError so throw this error", item.status, item.error));
-                                    }
-                                }
-                            }
-
-                            List<BulkResult.BulkResultItem> items = brst.getItems();
-                            for (int idx = 0; idx < items.size(); ++idx) {
-                                BulkResult.BulkResultItem item = items.get(idx);
-                                if (item.error != null && !"".equals(item.error)) {
-                                    getTaskPluginCollector().collectDirtyRecord(writerBuffer.get(idx), String.format("status:[%d], error: %s", item.status, item.error));
-                                }
-                            }
-                            return writerBuffer.size() - brst.getFailedItems().size();
-                        }
-                        else {
-                            Integer status = esClient.getStatus(jestResult);
-                            if (status == 429) {
-                                //TOO_MANY_REQUESTS
-                                log.warn("elasticsearch is overloaded ({}), the batch is sent again", status);
-                            }
-                            throw AddaxException.asAddaxException(EXECUTE_FAIL, jestResult.getErrorMessage());
-                        }
-                    }
-                }, trySize, 60000L, true);
+        private static String buildNdjsonPayload(List<BulkEntry> entries)
+        {
+            StringBuilder sb = new StringBuilder(entries.size() * 128);
+            for (BulkEntry entry : entries) {
+                sb.append(entry.actionLine()).append('\n');
+                sb.append(entry.sourceLine()).append('\n');
             }
-            catch (Exception e) {
-                if (ESKey.isIgnoreWriteError(this.conf)) {
-                    log.warn("failed to write in " +  trySize + " times, so ignore it");
-                }
-                else {
-                    throw AddaxException.asAddaxException(EXECUTE_FAIL, e);
-                }
-            }
-            return 0;
+            return sb.toString();
+        }
+
+        private static boolean isRetryableStatus(int status)
+        {
+            return status == 429 || status == 500 || status == 502 || status == 503 || status == 504;
         }
 
         @Override
@@ -633,7 +681,9 @@ public class ESWriter
         @Override
         public void destroy()
         {
-            esClient.closeJestClient();
+            if (esClient != null) {
+                esClient.close();
+            }
         }
     }
 }

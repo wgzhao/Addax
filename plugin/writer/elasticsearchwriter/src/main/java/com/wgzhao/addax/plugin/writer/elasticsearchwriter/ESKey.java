@@ -20,6 +20,7 @@
 package com.wgzhao.addax.plugin.writer.elasticsearchwriter;
 
 import com.wgzhao.addax.core.util.Configuration;
+import org.apache.commons.lang3.StringUtils;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -53,6 +54,39 @@ public final class ESKey
         return conf.getString("accessKey", "");
     }
 
+    /** Returns username, falling back to legacy accessId for backward compatibility. */
+    public static String getUsername(Configuration conf)
+    {
+        String username = conf.getString("username", "");
+        return StringUtils.isNotEmpty(username) ? username : getAccessID(conf);
+    }
+
+    /** Returns password, falling back to legacy accessKey for backward compatibility. */
+    public static String getPassword(Configuration conf)
+    {
+        String password = conf.getString("password", "");
+        return StringUtils.isNotEmpty(password) ? password : getAccessKey(conf);
+    }
+
+    /** Returns the Elasticsearch API key (either base64-encoded or {@code id:api_key}). */
+    public static String getApiKey(Configuration conf)
+    {
+        return conf.getString("apiKey", "");
+    }
+
+    /** Returns the Bearer token (reads {@code bearerToken} with {@code token} as alias). */
+    public static String getBearerToken(Configuration conf)
+    {
+        String bearer = conf.getString("bearerToken", "");
+        return StringUtils.isNotEmpty(bearer) ? bearer : conf.getString("token", "");
+    }
+
+    /** Returns custom HTTP request headers. */
+    public static Map<String, Object> getHeaders(Configuration conf)
+    {
+        return conf.getMap("headers", new HashMap<>());
+    }
+
     /** Returns the batchsize. */
     public static int getBatchSize(Configuration conf)
     {
@@ -71,10 +105,22 @@ public final class ESKey
         return conf.getInt("trySize", 30);
     }
 
-    /** Returns the timeout. */
+    /** Returns the initial retry backoff interval in milliseconds. */
+    public static long getRetryIntervalMs(Configuration conf)
+    {
+        return conf.getLong("retryIntervalMs", 1000L);
+    }
+
+    /** Returns the read timeout in milliseconds. */
     public static int getTimeout(Configuration conf)
     {
         return conf.getInt("timeout", 600000);
+    }
+
+    /** Returns the connect timeout in milliseconds. */
+    public static int getConnectTimeout(Configuration conf)
+    {
+        return conf.getInt("connectTimeout", 30000);
     }
 
     /** Checks whether the cleanup condition holds. */
@@ -101,10 +147,46 @@ public final class ESKey
         return conf.getBool("multiThread", true);
     }
 
+    /** Checks whether TLS certificate and hostname verification is enabled. */
+    public static boolean isSslVerify(Configuration conf)
+    {
+        return conf.getBool("sslVerify", true);
+    }
+
+    /** Returns the PEM CA certificate file path for TLS verification. */
+    public static String getCaCert(Configuration conf)
+    {
+        return conf.getString("caCert", "");
+    }
+
+    /** Returns the Java truststore file path for TLS verification. */
+    public static String getTruststorePath(Configuration conf)
+    {
+        return conf.getString("truststorePath", "");
+    }
+
+    /** Returns the Java truststore password. */
+    public static String getTruststorePassword(Configuration conf)
+    {
+        return conf.getString("truststorePassword", "");
+    }
+
+    /** Returns the Java truststore type (e.g. PKCS12, JKS). */
+    public static String getTruststoreType(Configuration conf)
+    {
+        return conf.getString("truststoreType", "");
+    }
+
     /** Returns the indexname. */
     public static String getIndexName(Configuration conf)
     {
         return conf.getNecessaryValue("index", REQUIRED_VALUE);
+    }
+
+    /** Returns the legacy mapping type (ignored in ES 7+/OpenSearch). */
+    public static String getType(Configuration conf)
+    {
+        return conf.getString("type", "");
     }
 
     /** Checks whether the ignorewriteerror condition holds. */
@@ -149,5 +231,4 @@ public final class ESKey
     {
         return conf.getBool("dynamic", false);
     }
-
 }
