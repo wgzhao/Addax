@@ -1,0 +1,8 @@
+1,alpha-中文,<null>
+2,"a,b",<null>
+3,"quote""here",<null>
+4,,<null>
+5,<null>,<null>
+6,"  padded  ",<null>
+7,evolved-row7,added-in-v1
+8,evolved-row8,<null>

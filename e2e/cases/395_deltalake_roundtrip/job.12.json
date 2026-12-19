@@ -1,0 +1,47 @@
+{
+  "job": {
+    "setting": {
+      "speed": { "channel": 1 },
+      "errorLimit": { "record": 0 }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "txtfilereader",
+          "parameter": {
+            "path": ["${e2e_out_dir}/in.csv"],
+            "encoding": "UTF-8",
+            "fieldDelimiter": ",",
+            "nullFormat": "<null>",
+            "column": [
+              { "index": 0, "type": "long" },
+              { "index": 1, "type": "string" },
+              { "index": 2, "type": "long" },
+              { "index": 3, "type": "double" },
+              { "index": 4, "type": "boolean" },
+              { "index": 5, "type": "date", "format": "yyyy-MM-dd" },
+              { "index": 6, "type": "date", "format": "yyyy-MM-dd HH:mm:ss" }
+            ]
+          }
+        },
+        "writer": {
+          "name": "deltalakewriter",
+          "parameter": {
+            "path": "file://${e2e_out_dir}/tables/part_tbl",
+            "writeMode": "append",
+            "partitionColumn": ["active"],
+            "column": [
+              { "name": "id", "type": "long" },
+              { "name": "name", "type": "string" },
+              { "name": "qty", "type": "int" },
+              { "name": "price", "type": "decimal(10,2)" },
+              { "name": "active", "type": "boolean" },
+              { "name": "d", "type": "date" },
+              { "name": "ts", "type": "timestamp" }
+            ]
+          }
+        }
+      }
+    ]
+  }
+}

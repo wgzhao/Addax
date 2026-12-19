@@ -148,6 +148,7 @@
         <taos.jdbc.version>3.2.1</taos.jdbc.version>
         <trino.jdbc.version>351</trino.jdbc.version>
         <ucanaccess.version>5.4.0</ucanaccess.version>
+        <delta.kernel.version>4.4.0</delta.kernel.version>
         <iceberg.version>1.12.0</iceberg.version>
 
         <!-- maven configuration -->
@@ -174,6 +175,7 @@
         <module>plugin/reader/clickhousereader</module>
         <module>plugin/reader/databendreader</module>
         <module>plugin/reader/dbfreader</module>
+        <module>plugin/reader/deltalakereader</module>
         <module>plugin/reader/dorisreader</module>
         <module>plugin/reader/duckdbreader</module>
         <module>plugin/reader/elasticsearchreader</module>
@@ -212,6 +214,7 @@
         <module>plugin/writer/clickhousewriter</module>
         <module>plugin/writer/databendwriter</module>
         <module>plugin/writer/dbfwriter</module>
+        <module>plugin/writer/deltalakewriter</module>
         <module>plugin/writer/doriswriter</module>
         <module>plugin/writer/duckdbwriter</module>
         <module>plugin/writer/elasticsearchwriter</module>

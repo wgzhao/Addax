@@ -1,0 +1,6 @@
+{
+  "name": "deltalakereader",
+  "class": "com.wgzhao.addax.plugin.reader.deltalakereader.DeltaLakeReader",
+  "description": "read data from Delta Lake tables via Delta Kernel Java",
+  "developer": "wgzhao"
+}

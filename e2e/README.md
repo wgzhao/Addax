@@ -302,6 +302,7 @@ In CI the whole work directory is uploaded as the `e2e-logs` artifact on failure
 | 370_stream_writer_reader | txtfilereader + streamreader | streamwriter + txtfilewriter | `streamwriter` file output + `nullFormat`, `streamreader` multi-slice `incr` (long & date) |
 | 380_iceberg_roundtrip | txtfilereader + icebergreader | icebergwriter + txtfilewriter | empty table, Parquet write/read, reordered column projection, schema evolution + `snapshotId` time-travel, microsecond `TimestampColumn`, append-only incremental reads, V2 position delete, schema-only evolution |
 | 390_paimon_roundtrip | txtfilereader + paimonreader | paimonwriter + txtfilewriter | empty table, `paimonwriter`+`paimonreader` round-trip, reordered column projection, multi-channel PK table parallel split read, microsecond `TimestampColumn`, `snapshotId` time-travel, `tagName`, delta incremental reads, `TIME` + `ARRAY`/`MAP`/`ROW` null preservation, `scanOptions` |
+| 395_deltalake_roundtrip | txtfilereader + deltalakereader | deltalakewriter + txtfilewriter | empty table, Parquet write/read round-trip, reordered column projection, `mergeSchema` schema evolution, `version` & `timestamp` time-travel, `overwrite` mode, inline Deletion Vectors read, partitioned table multi-channel parallel read |
 
 ### On-demand plugin coverage (Tier 1, lightweight container)
 
