@@ -1,0 +1,12 @@
+{
+  "name": "paimonreader",
+  "parameter": {
+    "dbName": "test",
+    "tableName": "test",
+    "column": ["*"],
+    "paimonConfig": {
+      "warehouse": "file:///tmp/paimon",
+      "metastore": "filesystem"
+    }
+  }
+}

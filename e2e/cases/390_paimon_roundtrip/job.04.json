@@ -1,0 +1,36 @@
+{
+  "job": {
+    "setting": {
+      "speed": { "channel": 1 },
+      "errorLimit": { "record": 0 }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "paimonreader",
+          "parameter": {
+            "dbName": "e2e",
+            "tableName": "src",
+            "column": ["price", "name", "id"],
+            "paimonConfig": {
+              "warehouse": "file://${e2e_out_dir}/warehouse",
+              "metastore": "filesystem"
+            }
+          }
+        },
+        "writer": {
+          "name": "txtfilewriter",
+          "parameter": {
+            "path": "${e2e_out_dir}",
+            "fileName": "projected",
+            "fileFormat": "csv",
+            "writeMode": "truncate",
+            "fieldDelimiter": ",",
+            "nullFormat": "<null>",
+            "encoding": "UTF-8"
+          }
+        }
+      }
+    ]
+  }
+}

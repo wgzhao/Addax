@@ -403,7 +403,8 @@ public class PaimonWriter
                     return date == null ? null : (int) new java.sql.Date(date.getTime()).toLocalDate().toEpochDay();
                 case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
                 case TIMESTAMP_WITHOUT_TIME_ZONE:
-                    return Timestamp.fromSQLTimestamp(column.asTimestamp());
+                    java.sql.Timestamp ts = column.asTimestamp();
+                    return ts == null ? null : Timestamp.fromSQLTimestamp(ts);
                 case VARBINARY:
                 case BINARY:
                     return column.asBytes();

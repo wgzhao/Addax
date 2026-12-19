@@ -1,0 +1,6 @@
+{
+  "name": "paimonreader",
+  "class": "com.wgzhao.addax.plugin.reader.paimonreader.PaimonReader",
+  "description": "read data from Apache Paimon",
+  "developer": "wgzhao"
+}
