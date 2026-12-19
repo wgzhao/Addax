@@ -24,6 +24,7 @@ import com.wgzhao.addax.core.util.Configuration;
 import io.delta.kernel.defaults.engine.DefaultEngine;
 import io.delta.kernel.engine.Engine;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.security.UserGroupInformation;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -33,9 +34,12 @@ import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoField;
 import java.util.Map;
 
+import static com.wgzhao.addax.core.base.Key.HDFS_SITE_PATH;
 import static com.wgzhao.addax.core.base.Key.KERBEROS_KEYTAB_FILE_PATH;
 import static com.wgzhao.addax.core.base.Key.KERBEROS_PRINCIPAL;
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
@@ -45,8 +49,12 @@ import static com.wgzhao.addax.core.spi.ErrorCode.LOGIN_ERROR;
 public final class DeltaLakeHelper
 {
     private static final Logger LOG = LoggerFactory.getLogger(DeltaLakeHelper.class);
-    private static final DateTimeFormatter SPACE_DATETIME_FORMATTER =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss[.SSSSSS][.SSS]");
+    private static final DateTimeFormatter SPACE_DATETIME_FORMATTER = new DateTimeFormatterBuilder()
+            .appendPattern("yyyy-MM-dd HH:mm:ss")
+            .optionalStart()
+            .appendFraction(ChronoField.NANO_OF_SECOND, 1, 9, true)
+            .optionalEnd()
+            .toFormatter();
 
     private DeltaLakeHelper()
     {
@@ -66,6 +74,10 @@ public final class DeltaLakeHelper
     public static Engine createEngine(Configuration conf)
     {
         org.apache.hadoop.conf.Configuration hadoopConf = new org.apache.hadoop.conf.Configuration();
+        String hdfsSitePath = StringUtils.trimToNull(conf.getString(HDFS_SITE_PATH));
+        if (hdfsSitePath != null) {
+            hadoopConf.addResource(new Path(hdfsSitePath));
+        }
         if (conf.getConfiguration("hadoopConfig") != null) {
             Map<String, Object> hadoopConfig = conf.getMap("hadoopConfig");
             for (Map.Entry<String, Object> entry : hadoopConfig.entrySet()) {
@@ -73,19 +85,19 @@ public final class DeltaLakeHelper
                     hadoopConf.set(entry.getKey(), String.valueOf(entry.getValue()));
                 }
             }
+        }
 
-            Object auth = hadoopConfig.get("hadoop.security.authentication");
-            if (auth != null && "kerberos".equalsIgnoreCase(auth.toString())) {
-                String keytab = StringUtils.trimToNull(conf.getString(KERBEROS_KEYTAB_FILE_PATH));
-                if (keytab == null) {
-                    throw AddaxException.asAddaxException(CONFIG_ERROR, "kerberosKeytabFilePath is not set");
-                }
-                String principal = StringUtils.trimToNull(conf.getString(KERBEROS_PRINCIPAL));
-                if (principal == null) {
-                    throw AddaxException.asAddaxException(CONFIG_ERROR, "kerberosPrincipal is not set");
-                }
-                kerberosAuthentication(hadoopConf, principal, keytab);
+        String auth = hadoopConf.get("hadoop.security.authentication");
+        if ("kerberos".equalsIgnoreCase(auth)) {
+            String keytab = StringUtils.trimToNull(conf.getString(KERBEROS_KEYTAB_FILE_PATH));
+            if (keytab == null) {
+                throw AddaxException.asAddaxException(CONFIG_ERROR, "kerberosKeytabFilePath is not set");
             }
+            String principal = StringUtils.trimToNull(conf.getString(KERBEROS_PRINCIPAL));
+            if (principal == null) {
+                throw AddaxException.asAddaxException(CONFIG_ERROR, "kerberosPrincipal is not set");
+            }
+            kerberosAuthentication(hadoopConf, principal, keytab);
         }
         return DefaultEngine.create(hadoopConf);
     }
@@ -105,7 +117,8 @@ public final class DeltaLakeHelper
 
     /**
      * Parses a time-travel timestamp parameter into epoch milliseconds.
-     * Supports epoch milliseconds (numeric) or ISO-8601 / {@code yyyy-MM-dd HH:mm:ss} UTC strings.
+     * Supports epoch milliseconds (numeric) or ISO-8601 / {@code yyyy-MM-dd HH:mm:ss[.fffffffff]}
+     * strings. Zone-less timestamp strings are interpreted in UTC (matching {@code DeltaLakeWriter}).
      */
     public static long parseTimestampMillis(Object raw)
     {

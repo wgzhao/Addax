@@ -83,6 +83,12 @@ import static com.wgzhao.addax.core.spi.ErrorCode.IO_ERROR;
  * Supports table creation, {@code append} and {@code overwrite}/{@code truncate} write modes,
  * partitioned tables, optional top-level schema evolution ({@code mergeSchema: true}), and
  * multi-channel parallel Parquet writing with a single atomic commit in {@link Job#post()}.
+ * <p>
+ * Note: when {@code mergeSchema} adds new columns to a table that does not yet have column mapping
+ * enabled, {@link Job#prepare()} commits {@code delta.columnMapping.mode=name} as a separate
+ * metadata-only transaction before the data transaction (required by Delta Kernel). If the job
+ * subsequently fails or writes zero rows, the column-mapping property remains enabled on the table;
+ * avoid running concurrent writers during this one-time metadata upgrade.
  */
 public class DeltaLakeWriter
         extends Writer
@@ -200,9 +206,21 @@ public class DeltaLakeWriter
             else {
                 StructType existingSchema = existingSnapshot.getSchema();
                 partitionColumns = existingSnapshot.getPartitionColumnNames();
+                if (!configuredPartitions.isEmpty() && !configuredPartitions.equals(partitionColumns)) {
+                    throw AddaxException.asAddaxException(CONFIG_ERROR,
+                            "configured partitionColumn " + configuredPartitions
+                                    + " does not match existing Delta table partition columns " + partitionColumns);
+                }
                 StructType evolvedSchema = null;
 
                 if (configuredSchema != null) {
+                    for (String pCol : partitionColumns) {
+                        if (configuredSchema.indexOf(pCol) < 0) {
+                            throw AddaxException.asAddaxException(CONFIG_ERROR,
+                                    "existing Delta table partition column [" + pCol
+                                            + "] must be present in column configuration");
+                        }
+                    }
                     evolvedSchema = resolveSchemaUpdate(existingSchema, configuredSchema, mergeSchema);
                 }
 
@@ -237,6 +255,7 @@ public class DeltaLakeWriter
                         writeMode, tablePath, existingSnapshot.getVersion(), evolvedSchema != null);
             }
 
+            DeltaLakeWriterHelper.validateSupportedTypes(tableSchema);
             int[] inputToTableIndex = buildInputMapping(configuredSchema, tableSchema);
             Row txnState = transaction.getTransactionState(engine);
             CommitCoordinator coordinator = new CommitCoordinator(
@@ -330,8 +349,12 @@ public class DeltaLakeWriter
             while ((record = lineReceiver.getFromReader()) != null) {
                 Object[] rowValues = new Object[tableColCount];
                 try {
-                    int limit = Math.min(record.getColumnNumber(), inputToTable.length);
-                    for (int i = 0; i < limit; i++) {
+                    if (record.getColumnNumber() != inputToTable.length) {
+                        throw new IllegalArgumentException(
+                                "column count mismatch: record has " + record.getColumnNumber()
+                                        + " column(s) but DeltaLakeWriter expects " + inputToTable.length);
+                    }
+                    for (int i = 0; i < inputToTable.length; i++) {
                         int targetIdx = inputToTable[i];
                         rowValues[targetIdx] = DeltaLakeWriterHelper.convertColumnValue(
                                 record.getColumn(i), tableTypes[targetIdx]);
@@ -350,7 +373,7 @@ public class DeltaLakeWriter
 
                 if (partBuf.size() >= batchSize) {
                     flushPartition(partKey, partBuf);
-                    partBuf.clear();
+                    buffers.remove(partKey);
                 }
             }
 

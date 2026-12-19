@@ -44,7 +44,9 @@ dv_actual="$E2E_CASE_WORK/actual/delta_dv.sorted.txt"
 LC_ALL=C cat "$E2E_CASE_OUT"/dv*.csv | LC_ALL=C sort -t, -k1,1n >"$dv_actual"
 assert_file_matches "$dv_actual" "$CASE_DIR/expect.dv.txt"
 
-# 9. Partitioned table write & multi-channel parallel read (job.12 & job.13)
+# 9. Partitioned table multi-channel write (single atomic commit) & parallel read (job.12 & job.13)
+[ -f "$E2E_CASE_OUT/tables/part_tbl/_delta_log/00000000000000000000.json" ] || fail "expected version 0 commit for part_tbl"
+[ ! -f "$E2E_CASE_OUT/tables/part_tbl/_delta_log/00000000000000000001.json" ] || fail "expected single atomic commit from multi-channel writer"
 [ -d "$E2E_CASE_OUT/tables/part_tbl/active=true" ] || fail "expected partition directory active=true"
 [ -d "$E2E_CASE_OUT/tables/part_tbl/active=false" ] || fail "expected partition directory active=false"
 part_actual="$E2E_CASE_WORK/actual/delta_part.sorted.txt"

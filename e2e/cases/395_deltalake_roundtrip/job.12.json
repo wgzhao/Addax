@@ -1,7 +1,7 @@
 {
   "job": {
     "setting": {
-      "speed": { "channel": 1 },
+      "speed": { "channel": 2 },
       "errorLimit": { "record": 0 }
     },
     "content": [

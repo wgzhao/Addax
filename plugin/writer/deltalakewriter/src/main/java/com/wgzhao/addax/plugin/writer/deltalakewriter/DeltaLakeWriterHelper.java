@@ -43,6 +43,7 @@ import io.delta.kernel.types.StructType;
 import io.delta.kernel.types.TimestampNTZType;
 import io.delta.kernel.types.TimestampType;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.security.UserGroupInformation;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -57,7 +58,9 @@ import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoField;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
@@ -66,6 +69,7 @@ import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import static com.wgzhao.addax.core.base.Key.HDFS_SITE_PATH;
 import static com.wgzhao.addax.core.base.Key.KERBEROS_KEYTAB_FILE_PATH;
 import static com.wgzhao.addax.core.base.Key.KERBEROS_PRINCIPAL;
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
@@ -77,8 +81,12 @@ public final class DeltaLakeWriterHelper
     private static final Logger LOG = LoggerFactory.getLogger(DeltaLakeWriterHelper.class);
     private static final Pattern DECIMAL_PATTERN =
             Pattern.compile("^decimal\\s*\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*\\)$", Pattern.CASE_INSENSITIVE);
-    private static final DateTimeFormatter SPACE_DATETIME_FORMATTER =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss[.SSSSSS][.SSS]");
+    private static final DateTimeFormatter SPACE_DATETIME_FORMATTER = new DateTimeFormatterBuilder()
+            .appendPattern("yyyy-MM-dd HH:mm:ss")
+            .optionalStart()
+            .appendFraction(ChronoField.NANO_OF_SECOND, 1, 9, true)
+            .optionalEnd()
+            .toFormatter();
 
     private DeltaLakeWriterHelper()
     {
@@ -98,6 +106,10 @@ public final class DeltaLakeWriterHelper
     public static Engine createEngine(Configuration conf)
     {
         org.apache.hadoop.conf.Configuration hadoopConf = new org.apache.hadoop.conf.Configuration();
+        String hdfsSitePath = StringUtils.trimToNull(conf.getString(HDFS_SITE_PATH));
+        if (hdfsSitePath != null) {
+            hadoopConf.addResource(new Path(hdfsSitePath));
+        }
         if (conf.getConfiguration("hadoopConfig") != null) {
             Map<String, Object> hadoopConfig = conf.getMap("hadoopConfig");
             for (Map.Entry<String, Object> entry : hadoopConfig.entrySet()) {
@@ -105,19 +117,19 @@ public final class DeltaLakeWriterHelper
                     hadoopConf.set(entry.getKey(), String.valueOf(entry.getValue()));
                 }
             }
+        }
 
-            Object auth = hadoopConfig.get("hadoop.security.authentication");
-            if (auth != null && "kerberos".equalsIgnoreCase(auth.toString())) {
-                String keytab = StringUtils.trimToNull(conf.getString(KERBEROS_KEYTAB_FILE_PATH));
-                if (keytab == null) {
-                    throw AddaxException.asAddaxException(CONFIG_ERROR, "kerberosKeytabFilePath is not set");
-                }
-                String principal = StringUtils.trimToNull(conf.getString(KERBEROS_PRINCIPAL));
-                if (principal == null) {
-                    throw AddaxException.asAddaxException(CONFIG_ERROR, "kerberosPrincipal is not set");
-                }
-                kerberosAuthentication(hadoopConf, principal, keytab);
+        String auth = hadoopConf.get("hadoop.security.authentication");
+        if ("kerberos".equalsIgnoreCase(auth)) {
+            String keytab = StringUtils.trimToNull(conf.getString(KERBEROS_KEYTAB_FILE_PATH));
+            if (keytab == null) {
+                throw AddaxException.asAddaxException(CONFIG_ERROR, "kerberosKeytabFilePath is not set");
             }
+            String principal = StringUtils.trimToNull(conf.getString(KERBEROS_PRINCIPAL));
+            if (principal == null) {
+                throw AddaxException.asAddaxException(CONFIG_ERROR, "kerberosPrincipal is not set");
+            }
+            kerberosAuthentication(hadoopConf, principal, keytab);
         }
         return DefaultEngine.create(hadoopConf);
     }
@@ -154,6 +166,36 @@ public final class DeltaLakeWriterHelper
             fields.add(new StructField(name, parseDataType(type), nullable));
         }
         return new StructType(fields);
+    }
+
+    /** Validates that every field in the target schema is a supported top-level scalar type. */
+    public static void validateSupportedTypes(StructType schema)
+    {
+        for (StructField field : schema.fields()) {
+            if (!isSupportedScalarType(field.getDataType())) {
+                throw AddaxException.asAddaxException(CONFIG_ERROR,
+                        "DeltaLakeWriter only supports top-level scalar columns; column ["
+                                + field.getName() + "] has unsupported type [" + field.getDataType() + "]");
+            }
+        }
+    }
+
+    /** Returns {@code true} if {@code type} is a scalar type supported by {@code DeltaLakeWriter}. */
+    public static boolean isSupportedScalarType(DataType type)
+    {
+        return type instanceof BooleanType
+                || type instanceof ByteType
+                || type instanceof ShortType
+                || type instanceof IntegerType
+                || type instanceof LongType
+                || type instanceof FloatType
+                || type instanceof DoubleType
+                || type instanceof DecimalType
+                || type instanceof DateType
+                || type instanceof TimestampType
+                || type instanceof TimestampNTZType
+                || type instanceof BinaryType
+                || type instanceof StringType;
     }
 
     /** Parses a type string into a Delta Kernel DataType. */
@@ -231,7 +273,8 @@ public final class DeltaLakeWriterHelper
         if (type instanceof StringType) {
             return col.asString();
         }
-        return col.asString();
+        throw AddaxException.asAddaxException(CONFIG_ERROR,
+                "DeltaLakeWriter only supports top-level scalar columns; unsupported type: [" + type + "]");
     }
 
     /** Converts a column value to a Delta Kernel Literal for partition metadata. */
@@ -298,6 +341,11 @@ public final class DeltaLakeWriterHelper
         return Math.toIntExact(localDate.toEpochDay());
     }
 
+    /**
+     * Converts a timestamp column to epoch microseconds.
+     * Zone-less timestamp strings are interpreted in UTC to stay aligned with
+     * {@code DeltaLakeHelper.parseTimestampMillis}.
+     */
     private static long toEpochMicros(Column col, boolean ntz)
     {
         if (col instanceof TimestampColumn tsCol) {
@@ -326,18 +374,14 @@ public final class DeltaLakeWriterHelper
             }
             try {
                 LocalDateTime ldt = LocalDateTime.parse(trimmed);
-                Instant instant = ntz ? ldt.toInstant(ZoneOffset.UTC)
-                        : ldt.atZone(ZoneId.systemDefault()).toInstant();
-                return instantToMicros(instant);
+                return instantToMicros(ldt.toInstant(ZoneOffset.UTC));
             }
             catch (DateTimeParseException ignored) {
                 // Try space-separated datetime
             }
             try {
                 LocalDateTime ldt = LocalDateTime.parse(trimmed, SPACE_DATETIME_FORMATTER);
-                Instant instant = ntz ? ldt.toInstant(ZoneOffset.UTC)
-                        : ldt.atZone(ZoneId.systemDefault()).toInstant();
-                return instantToMicros(instant);
+                return instantToMicros(ldt.toInstant(ZoneOffset.UTC));
             }
             catch (DateTimeParseException ignored) {
                 // Fall back to col.asDate()
