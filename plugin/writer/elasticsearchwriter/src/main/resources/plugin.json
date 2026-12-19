@@ -8,7 +8,6 @@
     "accessId": "",
     "accessKey": "",
     "index": "",
-    "type": "",
     "cleanup": true,
     "discovery": false,
     "batchSize": 1000,

@@ -29,7 +29,6 @@
           "parameter": {
             "endpoint": "http://localhost:9200",
             "index": "test-1",
-            "type": "default",
             "cleanup": true,
             "settings": {"index" :{"number_of_shards": 1, "number_of_replicas": 0}},
             "discovery": false,

@@ -43,8 +43,6 @@ import com.wgzhao.addax.core.spi.Reader;
 import com.wgzhao.addax.core.statistics.PerfRecord;
 import com.wgzhao.addax.core.util.Configuration;
 import com.wgzhao.addax.plugin.reader.elasticsearchreader.gson.MapTypeAdapter;
-import io.searchbox.client.JestResult;
-import io.searchbox.params.SearchType;
 import ognl.Ognl;
 import ognl.OgnlContext;
 import ognl.OgnlException;
@@ -74,7 +72,6 @@ import static com.wgzhao.addax.core.spi.ErrorCode.REQUIRED_VALUE;
  * @author kesc mail:492167585@qq.com
  * @since 2020-04-14 10:32
  */
-
 public class EsReader
         extends Reader
 {
@@ -90,23 +87,18 @@ public class EsReader
         public void prepare()
         {
             String indexName = ESKey.getIndexName(conf);
+            if (StringUtils.isNotBlank(ESKey.getType(conf))) {
+                log.warn("parameter [type] is ignored because mapping types were removed in Elasticsearch 7+/OpenSearch");
+            }
             log.info("index:[{}]", indexName);
-            ESClient esClient = new ESClient();
-            esClient.createClient(ESKey.getEndpoint(conf),
-                    ESKey.getAccessID(conf),
-                    ESKey.getAccessKey(conf),
-                    false,
-                    300000,
-                    false,
-                    false);
-            try {
+            try (ESClient esClient = ESClient.fromConfig(conf, false)) {
                 esClient.checkIndexExists(indexName);
+            }
+            catch (AddaxException ex) {
+                throw ex;
             }
             catch (Exception ex) {
                 throw AddaxException.asAddaxException(CONFIG_ERROR, ex.getMessage(), ex);
-            }
-            finally {
-                esClient.closeJestClient();
             }
         }
 
@@ -175,6 +167,7 @@ public class EsReader
         private Map<String, Object> headers;
         private String query;
         private String scroll;
+        private String pit;
         private List<String> column;
         private String filter;
         /** The filter expression, parsed once: Ognl.getValue(String, ..) reparses on every call. */
@@ -184,25 +177,23 @@ public class EsReader
         @Override
         public void prepare()
         {
-            esClient.createClient(ESKey.getEndpoint(conf),
-                    ESKey.getAccessID(conf),
-                    ESKey.getAccessKey(conf),
-                    ESKey.isMultiThread(conf),
-                    ESKey.getTimeout(conf),
-                    ESKey.isCompression(conf),
-                    ESKey.isDiscovery(conf));
+            this.esClient = ESClient.fromConfig(conf);
         }
 
         @Override
         public void init()
         {
             this.conf = getPluginJobConf();
-            this.esClient = new ESClient();
             this.gson = new GsonBuilder().registerTypeAdapterFactory(MapTypeAdapter.FACTORY).create();
             this.index = ESKey.getIndexName(conf);
             this.searchType = ESKey.getSearchType(conf);
             this.headers = ESKey.getHeaders(conf);
             this.scroll = ESKey.getScroll(conf);
+            this.pit = ESKey.getPit(conf);
+            if (StringUtils.isNotBlank(this.scroll) && StringUtils.isNotBlank(this.pit)) {
+                throw AddaxException.asAddaxException(CONFIG_ERROR,
+                        "scroll and pit cannot be configured at the same time");
+            }
             this.filter = ESKey.getFilter(conf);
             this.column = ESKey.getColumn(conf);
             this.query = withDefaultPageSize(ESKey.getQuery(conf));
@@ -224,11 +215,11 @@ public class EsReader
         }
 
         /**
-         * Fills in the page size of a scroll when the search body leaves it open.
+         * Fills in the page size of a scroll or PIT search when the search body leaves it open.
          *
-         * <p>Elasticsearch returns 10 documents per page by default, so a scroll without a size
+         * <p>Elasticsearch returns 10 documents per page by default, so a scroll/PIT without a size
          * costs one round trip per 10 documents. A size configured in the search body always
-         * wins, and without scroll the body is left untouched: a single page request is a
+         * wins, and without scroll/PIT the body is left untouched: a single page request is a
          * legitimate way to read the first documents of an index.
          */
         private String withDefaultPageSize(String query)
@@ -250,7 +241,8 @@ public class EsReader
                 return query;
             }
             boolean hasSize = body.has("size") && !body.get("size").isJsonNull();
-            if (StringUtils.isBlank(this.scroll)) {
+            boolean paged = StringUtils.isNotBlank(this.scroll) || StringUtils.isNotBlank(this.pit);
+            if (!paged) {
                 if (!hasSize) {
                     log.warn("no scroll is configured and the search body has no size: "
                             + "at most 10 documents will be read");
@@ -269,7 +261,12 @@ public class EsReader
                 return query;
             }
             body.addProperty("size", batchSize);
-            log.info("search body has no size, using scroll page size batchSize={}", batchSize);
+            if (StringUtils.isNotBlank(this.pit)) {
+                log.info("search body has no size, using pit page size batchSize={}", batchSize);
+            }
+            else {
+                log.info("search body has no size, using scroll page size batchSize={}", batchSize);
+            }
             return body.toString();
         }
 
@@ -279,8 +276,13 @@ public class EsReader
             PerfRecord queryPerfRecord = new PerfRecord(getTaskGroupId(), getTaskId(), PerfRecord.PHASE.SQL_QUERY);
             PerfRecord allResultPerfRecord = new PerfRecord(getTaskGroupId(), getTaskId(), PerfRecord.PHASE.RESULT_NEXT_ALL);
 
+            if (StringUtils.isNotBlank(this.pit)) {
+                readWithPit(recordSender, queryPerfRecord, allResultPerfRecord);
+                return;
+            }
+
             queryPerfRecord.start();
-            JestResult page;
+            EsResponse page;
             try {
                 page = esClient.search(query, searchType, index, scroll, headers, column);
             }
@@ -297,8 +299,7 @@ public class EsReader
                 return;
             }
 
-            // Background scroll prefetch requires a thread-safe connection manager (multiThread=true);
-            // when multiThread=false Jest uses BasicHttpClientConnectionManager which rejects concurrent use.
+            // Respect multiThread=false to allow callers to disable background scroll prefetch.
             boolean prefetch = ESKey.isMultiThread(conf);
             ExecutorService fetcher = prefetch
                     ? Executors.newSingleThreadExecutor(r -> {
@@ -309,7 +310,7 @@ public class EsReader
                     : null;
             long total = 0;
             long pages = 0;
-            Future<JestResult> inFlight = null;
+            Future<EsResponse> inFlight = null;
             try {
                 while (true) {
                     // elasticsearch may hand out a new scroll id with every page; use the latest
@@ -367,7 +368,120 @@ public class EsReader
             log.info("index[{}] read finished: {} records in {} scroll pages", index, total, pages);
         }
 
-        private long transportPage(RecordSender recordSender, PerfRecord perfRecord, JestResult page)
+        private void readWithPit(RecordSender recordSender, PerfRecord queryPerfRecord, PerfRecord allResultPerfRecord)
+        {
+            ESClient.PitSession pitSession;
+            try {
+                pitSession = esClient.openPit(index, this.pit);
+            }
+            catch (Exception e) {
+                throw AddaxException.asAddaxException(EXECUTE_FAIL, e);
+            }
+
+            JsonObject baseBody = parsePitQueryBody(this.query);
+            long total = 0;
+            long pages = 0;
+            JsonArray searchAfter = null;
+            try {
+                while (true) {
+                    JsonObject pageBody = baseBody.deepCopy();
+                    JsonObject pitObj = new JsonObject();
+                    pitObj.addProperty("id", pitSession.id());
+                    pitObj.addProperty("keep_alive", this.pit);
+                    pageBody.add("pit", pitObj);
+                    if (searchAfter != null) {
+                        pageBody.add("search_after", searchAfter);
+                    }
+
+                    queryPerfRecord.start();
+                    EsResponse page;
+                    try {
+                        page = esClient.searchWithPit(pageBody.toString(), searchType, headers, column);
+                    }
+                    catch (Exception e) {
+                        throw AddaxException.asAddaxException(EXECUTE_FAIL, e);
+                    }
+                    queryPerfRecord.end();
+                    checkSucceeded(page, "pit search");
+
+                    String updatedPitId = pitIdOf(page);
+                    if (updatedPitId != null) {
+                        pitSession = new ESClient.PitSession(updatedPitId, pitSession.openSearch());
+                    }
+
+                    JsonArray hits = hitsOf(page);
+                    if (hits == null || hits.isEmpty()) {
+                        break;
+                    }
+                    pages++;
+                    total += transportPage(recordSender, allResultPerfRecord, page);
+
+                    JsonArray nextSearchAfter = lastSortOf(hits);
+                    if (nextSearchAfter == null || nextSearchAfter.isEmpty()) {
+                        break;
+                    }
+                    searchAfter = nextSearchAfter;
+                }
+            }
+            finally {
+                esClient.closePit(pitSession);
+            }
+            log.info("index[{}] read finished: {} records in {} pit pages", index, total, pages);
+        }
+
+        private static JsonObject parsePitQueryBody(String rawQuery)
+        {
+            JsonObject body;
+            if (StringUtils.isBlank(rawQuery)) {
+                body = new JsonObject();
+            }
+            else {
+                try {
+                    JsonElement parsed = JsonParser.parseString(rawQuery);
+                    if (!parsed.isJsonObject()) {
+                        throw AddaxException.asAddaxException(ILLEGAL_VALUE,
+                                "search query body must be a JSON object when pit is enabled");
+                    }
+                    body = parsed.getAsJsonObject();
+                }
+                catch (JsonParseException e) {
+                    throw AddaxException.asAddaxException(ILLEGAL_VALUE,
+                            "search query body must be valid JSON when pit is enabled: " + e.getMessage(), e);
+                }
+            }
+            // PIT pagination with search_after requires a deterministic sort order; default to
+            // _shard_doc ascending when the user did not specify one.
+            if (!body.has("sort") || body.get("sort").isJsonNull()) {
+                JsonArray defaultSort = new JsonArray();
+                JsonObject shardDoc = new JsonObject();
+                shardDoc.addProperty("_shard_doc", "asc");
+                defaultSort.add(shardDoc);
+                body.add("sort", defaultSort);
+            }
+            return body;
+        }
+
+        private static String pitIdOf(EsResponse result)
+        {
+            JsonObject jsonObject = result.getJsonObject();
+            if (jsonObject == null || !jsonObject.has("pit_id")) {
+                return null;
+            }
+            JsonElement pitId = jsonObject.get("pit_id");
+            return pitId.isJsonNull() ? null : pitId.getAsString();
+        }
+
+        private static JsonArray lastSortOf(JsonArray hits)
+        {
+            JsonElement last = hits.get(hits.size() - 1);
+            if (!last.isJsonObject()) {
+                return null;
+            }
+            JsonElement sort = last.getAsJsonObject().get("sort");
+            return sort != null && sort.isJsonArray() ? sort.getAsJsonArray() : null;
+        }
+
+        private long transportPage(RecordSender recordSender, PerfRecord perfRecord, EsResponse page)
         {
             perfRecord.start();
             long records = transportRecords(recordSender, page);
@@ -375,7 +489,7 @@ public class EsReader
             return records;
         }
 
-        private static JestResult await(Future<JestResult> pending)
+        private static EsResponse await(Future<EsResponse> pending)
         {
             try {
                 return pending.get();
@@ -390,15 +504,15 @@ public class EsReader
             }
         }
 
-        private static void checkSucceeded(JestResult result, String what)
+        private static void checkSucceeded(EsResponse result, String what)
         {
             if (!result.isSucceeded()) {
                 throw AddaxException.asAddaxException(EXECUTE_FAIL,
-                        String.format("%s failed, code:%s, msg:%s", what, result.getResponseCode(), result.getErrorMessage()));
+                        String.format("%s failed, code:%s, msg:%s", what, result.getStatusCode(), result.getErrorMessage()));
             }
         }
 
-        private static String scrollIdOf(JestResult result)
+        private static String scrollIdOf(EsResponse result)
         {
             JsonObject jsonObject = result.getJsonObject();
             if (jsonObject == null || !jsonObject.has("_scroll_id")) {
@@ -408,17 +522,21 @@ public class EsReader
             return scrollId.isJsonNull() ? null : scrollId.getAsString();
         }
 
-        private static JsonArray hitsOf(JestResult result)
+        private static JsonArray hitsOf(EsResponse result)
         {
             JsonObject jsonObject = result.getJsonObject();
             if (jsonObject == null || !jsonObject.has("hits")) {
                 return null;
             }
-            JsonElement hits = jsonObject.get("hits").getAsJsonObject().get("hits");
+            JsonElement hitsObj = jsonObject.get("hits");
+            if (!hitsObj.isJsonObject()) {
+                return null;
+            }
+            JsonElement hits = hitsObj.getAsJsonObject().get("hits");
             return hits != null && hits.isJsonArray() ? hits.getAsJsonArray() : null;
         }
 
-        private static int hitCount(JestResult result)
+        private static int hitCount(EsResponse result)
         {
             JsonArray hits = hitsOf(result);
             return hits == null ? 0 : hits.size();
@@ -432,7 +550,7 @@ public class EsReader
          *
          * @return the number of records handed to the writer
          */
-        private long transportRecords(RecordSender recordSender, JestResult result)
+        private long transportRecords(RecordSender recordSender, EsResponse result)
         {
             JsonArray hits = hitsOf(result);
             if (hits == null) {
@@ -678,7 +796,7 @@ public class EsReader
         {
             log.debug("============elasticsearch reader taskGroup[{}] taskId[{}] destroy=================", getTaskGroupId(), getTaskId());
             if (esClient != null) {
-                esClient.closeJestClient();
+                esClient.close();
             }
         }
     }

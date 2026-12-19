@@ -19,9 +19,9 @@
 
 package com.wgzhao.addax.plugin.reader.elasticsearchreader;
 
-import com.wgzhao.addax.core.util.Configuration;
-import io.searchbox.params.SearchType;
 import com.google.gson.Gson;
+import com.wgzhao.addax.core.util.Configuration;
+import org.apache.commons.lang3.StringUtils;
 
 import java.util.HashMap;
 import java.util.List;
@@ -40,8 +40,8 @@ public final class ESKey
     /** Returns the searchtype. */
     public static SearchType getSearchType(Configuration conf)
     {
-        String searchType = conf.getString("searchType", SearchType.DFS_QUERY_THEN_FETCH.toString());
-        return SearchType.valueOf(searchType.toUpperCase());
+        String searchType = conf.getString("searchType", SearchType.DFS_QUERY_THEN_FETCH.getValue());
+        return SearchType.fromString(searchType);
     }
 
     /** Returns the endpoint. */
@@ -62,16 +62,49 @@ public final class ESKey
         return conf.getString("accessKey", "");
     }
 
+    /** Returns username, falling back to legacy accessId for backward compatibility. */
+    public static String getUsername(Configuration conf)
+    {
+        String username = conf.getString("username", "");
+        return StringUtils.isNotEmpty(username) ? username : getAccessID(conf);
+    }
+
+    /** Returns password, falling back to legacy accessKey for backward compatibility. */
+    public static String getPassword(Configuration conf)
+    {
+        String password = conf.getString("password", "");
+        return StringUtils.isNotEmpty(password) ? password : getAccessKey(conf);
+    }
+
+    /** Returns the Elasticsearch API key (either base64-encoded or {@code id:api_key}). */
+    public static String getApiKey(Configuration conf)
+    {
+        return conf.getString("apiKey", "");
+    }
+
+    /** Returns the Bearer token (reads {@code bearerToken} with {@code token} as alias). */
+    public static String getBearerToken(Configuration conf)
+    {
+        String bearer = conf.getString("bearerToken", "");
+        return StringUtils.isNotEmpty(bearer) ? bearer : conf.getString("token", "");
+    }
+
     /** Returns the batchsize. */
     public static int getBatchSize(Configuration conf)
     {
         return conf.getInt("batchSize", 1000);
     }
 
-    /** Returns the timeout. */
+    /** Returns the read timeout in milliseconds (configured in seconds). */
     public static int getTimeout(Configuration conf)
     {
         return conf.getInt("timeout", 60) * 1000;
+    }
+
+    /** Returns the connect timeout in milliseconds (configured in seconds). */
+    public static int getConnectTimeout(Configuration conf)
+    {
+        return conf.getInt("connectTimeout", 30) * 1000;
     }
 
     /** Checks whether the discovery condition holds. */
@@ -92,10 +125,46 @@ public final class ESKey
         return conf.getBool("multiThread", true);
     }
 
+    /** Checks whether TLS certificate and hostname verification is enabled. */
+    public static boolean isSslVerify(Configuration conf)
+    {
+        return conf.getBool("sslVerify", true);
+    }
+
+    /** Returns the PEM CA certificate file path for TLS verification. */
+    public static String getCaCert(Configuration conf)
+    {
+        return conf.getString("caCert", "");
+    }
+
+    /** Returns the Java truststore file path for TLS verification. */
+    public static String getTruststorePath(Configuration conf)
+    {
+        return conf.getString("truststorePath", "");
+    }
+
+    /** Returns the Java truststore password. */
+    public static String getTruststorePassword(Configuration conf)
+    {
+        return conf.getString("truststorePassword", "");
+    }
+
+    /** Returns the Java truststore type (e.g. PKCS12, JKS). */
+    public static String getTruststoreType(Configuration conf)
+    {
+        return conf.getString("truststoreType", "");
+    }
+
     /** Returns the indexname. */
     public static String getIndexName(Configuration conf)
     {
-        return conf.getNecessaryValue("index",  CONFIG_ERROR);
+        return conf.getNecessaryValue("index", CONFIG_ERROR);
+    }
+
+    /** Returns the legacy mapping type (ignored in ES 7+/OpenSearch). */
+    public static String getType(Configuration conf)
+    {
+        return conf.getString("type", "");
     }
 
     /** Returns the headers. */
@@ -111,8 +180,6 @@ public final class ESKey
             return null;
         }
         // The search configuration may be provided as a raw JSON string or as a nested configuration/map.
-        // If it's a string, return it directly. Otherwise, serialize the object to a JSON string so
-        // Jest receives valid JSON (Configuration.toString() may not produce valid ES JSON).
         Object searchObj = conf.get(SEARCH_KEY);
         if (searchObj == null) {
             return null;
@@ -120,14 +187,19 @@ public final class ESKey
         if (searchObj instanceof String) {
             return (String) searchObj;
         }
-        // use Gson to serialize map/objects to a valid JSON string
         return new Gson().toJson(searchObj);
     }
 
-    /** Returns the scroll. */
+    /** Returns the scroll keep-alive duration. */
     public static String getScroll(Configuration conf)
     {
         return conf.getString("scroll");
+    }
+
+    /** Returns the Point-in-Time (PIT) keep-alive duration. */
+    public static String getPit(Configuration conf)
+    {
+        return conf.getString("pit");
     }
 
     /** Returns the column. */
