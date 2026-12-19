@@ -24,8 +24,6 @@ svc_apply_endpoint() {
         ip="$(rt_container_ip "$BIGQUERY_CONTAINER" || true)"
         if [ -n "$ip" ]; then
             export BIGQUERY_HOST="$ip"
-            export BIGQUERY_PORT=9050
-            export BIGQUERY_GRPC_PORT=9060
         fi
     fi
 }
@@ -38,14 +36,17 @@ svc_start() {
         rt start "$BIGQUERY_CONTAINER" >/dev/null
     else
         log "bigquery: creating container ${BIGQUERY_CONTAINER} from ${BIGQUERY_IMAGE}"
+        # Listen on the same port inside the container as the published host port:
+        # goccy/bigquery-emulator 0.8.1 builds resumable upload Location headers from
+        # its own --port flag rather than the incoming Host header.
         # shellcheck disable=SC2046
         rt run -d --name "$BIGQUERY_CONTAINER" \
-            $(rt_publish_port "$BIGQUERY_HOST" "$BIGQUERY_PORT" 9050) \
-            $(rt_publish_port "$BIGQUERY_HOST" "$BIGQUERY_GRPC_PORT" 9060) \
+            $(rt_publish_port "$BIGQUERY_HOST" "$BIGQUERY_PORT" "$BIGQUERY_PORT") \
+            $(rt_publish_port "$BIGQUERY_HOST" "$BIGQUERY_GRPC_PORT" "$BIGQUERY_GRPC_PORT") \
             "$BIGQUERY_IMAGE" \
             --project="$BIGQUERY_PROJECT" \
-            --port=9050 \
-            --grpc-port=9060 >/dev/null
+            --port="$BIGQUERY_PORT" \
+            --grpc-port="$BIGQUERY_GRPC_PORT" >/dev/null
     fi
 }
 
