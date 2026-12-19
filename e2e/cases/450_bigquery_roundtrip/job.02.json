@@ -26,7 +26,6 @@
             "writeMode": "truncate",
             "fieldDelimiter": ",",
             "nullFormat": "<null>",
-            "dateFormat": "yyyy-MM-dd",
             "encoding": "UTF-8"
           }
         }
