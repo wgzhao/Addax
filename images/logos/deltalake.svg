@@ -5,7 +5,7 @@
     <path d="M22 17L12 37h20L22 17z" fill="#FFFFFF"/>
   </g>
   <!-- DELTA -->
-  <g fill="#003366" transform="translate(58, 16)">
+  <g fill="#808080" transform="translate(58, 16)">
     <path d="M0 0h8.5c6.5 0 10.8 4.4 10.8 12s-4.3 12-10.8 12H0V0zm4.6 4.1v15.8h3.7c3.9 0 6.3-2.8 6.3-7.9s-2.4-7.9-6.3-7.9H4.6z"/>
     <path d="M23.5 0h15.5v4.1H28.1v5.7h9.5v4.1h-9.5v6h11.3V24H23.5V0z"/>
     <path d="M43.5 0h4.6v19.9h10.4V24h-15V0z"/>

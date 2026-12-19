@@ -33,65 +33,61 @@ Addax 是阿里开源 [DataX](https://github.com/alibaba/datax) 的活跃维护�
 
 Addax 支持超过 30 种[关系型和非关系型数据库](support_data_sources.md)，通过简单的配置，还可以快速增加更多的数据源支持。
 
-<table>
-<tr>
-<td><img src="./images/logos/cassandra.svg" height="50px" alt="Cassandra" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/clickhouse.svg" height="50px" alt="Clickhouse" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/databend.svg" height="50px" alt="DataBend" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/db2.svg" height="50px" alt="IMB DB2" style="border: 1px solid #ddd;"></td>
-</tr>
-<tr>
-<td><img src="./images/logos/dbase.svg" height="50px" alt="dBase" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/doris.svg"  height="50px" alt="Doris" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/elasticsearch.svg" height="50px" alt="Elasticsearch" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/excel.svg" height="50px" alt="Excel" style="border: 1px solid #ddd;"></td>
-</tr>
-<tr>
-<td><img src="./images/logos/greenplum.svg" height="50px" alt="Greenplum" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/hbase.svg" height="50px" alt="Apache HBase" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/hive.svg" height="50px" alt="Hive" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/influxdata.svg" height="50px" alt="InfluxDB" style="border: 1px solid #ddd;"></td>
-</tr>
-<tr>
-<td><img src="./images/logos/kafka.svg" height="50px" alt="Kafka" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/kudu.svg" height="50px" alt="Kudu" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/minio.svg" height="50px" alt="MinIO" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/mongodb.svg" height="50px" alt="MongoDB" style="border: 1px solid #ddd;"></td>
-</tr>
-<tr>
-<td><img src="./images/logos/mysql.svg" height="50px" alt="MySQL" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/oracle.svg" height="50px" alt="Oracle" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/phoenix.svg" height="50px" alt="Phoenix" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/postgresql.svg" height="50px" alt="PostgreSQL" style="border: 1px solid #ddd;"></td>
-</tr>
-<tr>
-<td><img src="./images/logos/presto.svg" height="50px" alt="Presto" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/redis.svg" height="50px" alt="Redis" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/s3.svg" height="50px" alt="Amazon S3" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/sqlite.svg" height="50px" alt="SQLite" style="border: 1px solid #ddd;"></td>
-</tr>
-<tr>
-<td><img src="./images/logos/sqlserver.svg" height="50px" alt="SQLServer" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/starrocks.svg" height="50px" alt="Starrocks" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/sybase.svg" height="50px" alt="Sybase" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/tdengine.svg" height="50px" alt="TDengine"  style="border: 1px solid #ddd;"></td>
-</tr>
-<tr>
-<td><img src="./images/logos/trino.svg" height="50px" alt="Trino" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/access.svg" height="50px" alt="Access" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/sap.svg" height="50px" alt="SAP HANA" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/paimon.svg" height="50px" alt="Paimon" style="border: 1px solid #ddd;"></td>
-</tr>
-<tr>
-<td><img src="./images/logos/iceberg.svg" height="50px" alt="Iceberg" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/duckdb.svg" height="50px" alt="DuckDB" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/iotdb.svg" height="50px" alt="Apache IoTDB" style="border: 1px solid #ddd;"></td>
-<td><img src="./images/logos/opensearch.svg" height="50px" alt="OpenSearch" style="border: 1px solid #ddd;"></td>
-</tr>
-<tr>
-<td><img src="./images/logos/deltalake.svg" height="50px" alt="Delta Lake" style="border: 1px solid #ddd;"></td>
-</tr>
-</table>
+<p align="center">
+  <img src="./images/logos/cassandra.svg" height="40" alt="Cassandra">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/clickhouse.svg" height="40" alt="ClickHouse">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/databend.svg" height="40" alt="DataBend">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/db2.svg" height="40" alt="IBM DB2">
+</p>
+<p align="center">
+  <img src="./images/logos/dbase.svg" height="40" alt="dBase">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/doris.svg" height="40" alt="Doris">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/elasticsearch.svg" height="40" alt="Elasticsearch">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/excel.svg" height="40" alt="Excel">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/greenplum.svg" height="40" alt="Greenplum">
+</p>
+<p align="center">
+  <img src="./images/logos/hbase.svg" height="40" alt="Apache HBase">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/hive.svg" height="40" alt="Hive">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/influxdata.svg" height="40" alt="InfluxDB">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/kafka.svg" height="40" alt="Kafka">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/kudu.svg" height="40" alt="Kudu">
+</p>
+<p align="center">
+  <img src="./images/logos/minio.svg" height="40" alt="MinIO">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/mongodb.svg" height="40" alt="MongoDB">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/mysql.svg" height="40" alt="MySQL">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/oracle.svg" height="40" alt="Oracle">
+</p>
+<p align="center">
+  <img src="./images/logos/phoenix.svg" height="40" alt="Phoenix">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/postgresql.svg" height="40" alt="PostgreSQL">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/presto.svg" height="40" alt="Presto">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/redis.svg" height="40" alt="Redis">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/s3.svg" height="40" alt="Amazon S3">
+</p>
+<p align="center">
+  <img src="./images/logos/sqlite.svg" height="40" alt="SQLite">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/sqlserver.svg" height="40" alt="SQL Server">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/starrocks.svg" height="40" alt="StarRocks">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/sybase.svg" height="40" alt="Sybase">
+</p>
+<p align="center">
+  <img src="./images/logos/tdengine.svg" height="40" alt="TDengine">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/trino.svg" height="40" alt="Trino">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/access.svg" height="40" alt="Access">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/sap.svg" height="40" alt="SAP HANA">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/paimon.svg" height="40" alt="Apache Paimon">
+</p>
+<p align="center">
+  <img src="./images/logos/iceberg.svg" height="40" alt="Apache Iceberg">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/duckdb.svg" height="40" alt="DuckDB">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/iotdb.svg" height="40" alt="Apache IoTDB">
+</p>
+<p align="center">
+  <img src="./images/logos/opensearch.svg" height="40" alt="OpenSearch">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/deltalake.svg" height="40" alt="Delta Lake">
+</p>
 
 ## 快速开始
 
