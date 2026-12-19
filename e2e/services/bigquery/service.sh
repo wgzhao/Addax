@@ -36,14 +36,16 @@ svc_start() {
         rt start "$BIGQUERY_CONTAINER" >/dev/null
     else
         log "bigquery: creating container ${BIGQUERY_CONTAINER} from ${BIGQUERY_IMAGE}"
-        # Listen on the same port inside the container as the published host port:
-        # goccy/bigquery-emulator 0.8.1 builds resumable upload Location headers from
-        # its own --port flag rather than the incoming Host header.
+        # Bind IPv4 0.0.0.0 and match the container port to the published host port:
+        # goccy/bigquery-emulator 0.8.1 builds resumable upload Location headers directly
+        # from httpServer.Addr (defaulting to [::]:port), which fails with Connection refused
+        # when Docker only publishes the IPv4 127.0.0.1 host port.
         # shellcheck disable=SC2046
         rt run -d --name "$BIGQUERY_CONTAINER" \
             $(rt_publish_port "$BIGQUERY_HOST" "$BIGQUERY_PORT" "$BIGQUERY_PORT") \
             $(rt_publish_port "$BIGQUERY_HOST" "$BIGQUERY_GRPC_PORT" "$BIGQUERY_GRPC_PORT") \
             "$BIGQUERY_IMAGE" \
+            --host=0.0.0.0 \
             --project="$BIGQUERY_PROJECT" \
             --port="$BIGQUERY_PORT" \
             --grpc-port="$BIGQUERY_GRPC_PORT" >/dev/null
