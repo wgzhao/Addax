@@ -12,6 +12,16 @@ cat >"$E2E_CASE_OUT/in.csv" <<'CSV'
 6,"  padded  ",100,99.99,true,2038-01-19,2038-01-19 03:14:07
 CSV
 
+# Split into two input files so job.12 genuinely runs 2 reader/writer tasks in parallel.
+head -n 3 "$E2E_CASE_OUT/in.csv" >"$E2E_CASE_OUT/part_in_1.csv"
+tail -n +4 "$E2E_CASE_OUT/in.csv" >"$E2E_CASE_OUT/part_in_2.csv"
+
+cat >"$E2E_CASE_OUT/ntz_in.csv" <<'CSV'
+1,1970-01-01 00:00:01,1970-01-01 00:00:01
+2,2024-02-29 12:30:45,2024-02-29 12:30:45
+3,<null>,<null>
+CSV
+
 cat >"$E2E_CASE_OUT/evolve_in.csv" <<'CSV'
 7,"evolved-row7",70,7.77,true,2025-05-01,2025-05-01 08:00:00,"added-in-v1"
 8,"evolved-row8",80,8.88,false,2025-05-02,2025-05-02 09:30:00,<null>

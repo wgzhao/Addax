@@ -388,7 +388,11 @@ public final class DeltaLakeWriterHelper
             }
         }
         Date date = col.asDate();
-        return date.getTime() * 1_000L;
+        if (ntz) {
+            LocalDateTime ldt = LocalDateTime.ofInstant(date.toInstant(), ZoneId.systemDefault());
+            return instantToMicros(ldt.toInstant(ZoneOffset.UTC));
+        }
+        return instantToMicros(date.toInstant());
     }
 
     private static long timestampToMicros(Timestamp ts, boolean ntz)

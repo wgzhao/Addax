@@ -9,7 +9,7 @@
         "reader": {
           "name": "txtfilereader",
           "parameter": {
-            "path": ["${e2e_out_dir}/in.csv"],
+            "path": ["${e2e_out_dir}/part_in_1.csv", "${e2e_out_dir}/part_in_2.csv"],
             "encoding": "UTF-8",
             "fieldDelimiter": ",",
             "nullFormat": "<null>",
