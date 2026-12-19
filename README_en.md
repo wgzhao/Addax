@@ -117,6 +117,9 @@ Addax supports a wide range of database systems and file sources. Below is a sel
 <td><img src="./images/logos/iotdb.svg" height="50px" alt="Apache IoTDB" style="border: 1px solid #ddd;"></td>
 <td><img src="./images/logos/opensearch.svg" height="50px" alt="OpenSearch" style="border: 1px solid #ddd;"></td>
 </tr>
+<tr>
+<td><img src="./images/logos/deltalake.svg" height="50px" alt="Delta Lake" style="border: 1px solid #ddd;"></td>
+</tr>
 </table>
 
 > **See the [full list](support_data_sources.md) of supported data sources**.
