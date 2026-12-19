@@ -131,8 +131,13 @@ public class PaimonReader
         {
             this.conf = this.getPluginJobConf();
             // Clear internal keys so user-supplied JSON cannot spoof split state.
-            this.conf.remove(KEY_EMPTY_SPLIT);
-            this.conf.remove(KEY_SPLIT_TOKEN);
+            // Configuration.remove() throws if the key is absent, so guard with get().
+            if (this.conf.get(KEY_EMPTY_SPLIT) != null) {
+                this.conf.remove(KEY_EMPTY_SPLIT);
+            }
+            if (this.conf.get(KEY_SPLIT_TOKEN) != null) {
+                this.conf.remove(KEY_SPLIT_TOKEN);
+            }
 
             this.identifier = PaimonHelper.getIdentifier(conf);
             validateScanConfig(conf);
