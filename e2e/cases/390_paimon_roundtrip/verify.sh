@@ -2,7 +2,7 @@
 
 # 1. Empty table read produces 0 rows
 empty_lines="$(cat "$E2E_CASE_OUT"/empty*.csv 2>/dev/null | wc -l | tr -d ' ')"
-[ "$empty_lines" = "0" ] || fail "expected 0 rows from empty Paimon table, got $empty_lines"
+[ "$empty_lines" = "0" ] || die "expected 0 rows from empty Paimon table, got $empty_lines"
 
 # 2. Verify paimonwriter wrote 6 rows and paimonreader read them back
 assert_contains "$E2E_CASE_WORK/logs/job.02.console.log" "write size :6" "paimonwriter wrote 6 rows"
@@ -28,7 +28,7 @@ tag_actual="$E2E_CASE_WORK/actual/paimon_tag.sorted.txt"
 LC_ALL=C cat "$E2E_CASE_OUT"/tag*.csv | LC_ALL=C sort -t, -k1,1n >"$tag_actual"
 assert_file_matches "$tag_actual" "$CASE_DIR/expect.tag.txt"
 
-# 7. Incremental read between snapshot 1 and snapshot 2 (job.07)
+# 7. Delta incremental read between snapshot 1 and snapshot 2 (job.07)
 incr_actual="$E2E_CASE_WORK/actual/paimon_incr.sorted.txt"
 LC_ALL=C cat "$E2E_CASE_OUT"/incr*.csv | LC_ALL=C sort -t, -k1,1n >"$incr_actual"
 assert_file_matches "$incr_actual" "$CASE_DIR/expect.incr.txt"
@@ -37,3 +37,13 @@ assert_file_matches "$incr_actual" "$CASE_DIR/expect.incr.txt"
 latest_actual="$E2E_CASE_WORK/actual/paimon_latest.sorted.txt"
 LC_ALL=C cat "$E2E_CASE_OUT"/latest*.csv | LC_ALL=C sort -t, -k1,1n >"$latest_actual"
 assert_file_matches "$latest_actual" "$CASE_DIR/expect.latest.txt"
+
+# 9. TIME and nested types (ARRAY/MAP/ROW with null entries preserved) (job.09)
+complex_actual="$E2E_CASE_WORK/actual/paimon_complex.sorted.txt"
+LC_ALL=C cat "$E2E_CASE_OUT"/complex* | LC_ALL=C sort -t'|' -k1,1n >"$complex_actual"
+assert_file_matches "$complex_actual" "$CASE_DIR/expect.complex.txt"
+
+# 10. Dynamic scanOptions pass-through (scan.snapshot-id) (job.10)
+scanopts_actual="$E2E_CASE_WORK/actual/paimon_scanopts.sorted.txt"
+LC_ALL=C cat "$E2E_CASE_OUT"/scanopts*.csv | LC_ALL=C sort -t, -k1,1n >"$scanopts_actual"
+assert_file_matches "$scanopts_actual" "$CASE_DIR/expect.s1.txt"

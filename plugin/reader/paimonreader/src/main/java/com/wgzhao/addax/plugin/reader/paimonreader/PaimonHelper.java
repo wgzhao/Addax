@@ -121,7 +121,7 @@ public final class PaimonHelper
         if (StringUtils.isBlank(kerberosPrincipal) || StringUtils.isBlank(kerberosKeytabFilePath)) {
             throw AddaxException.asAddaxException(CONFIG_ERROR, String.format(
                     "kerberos authentication is configured but %s is missing",
-                    StringUtils.isBlank(kerberosPrincipal) ? "hadoop.kerberos.principal" : "hadoop.kerberos.keytab"));
+                    StringUtils.isBlank(kerberosPrincipal) ? KERBEROS_PRINCIPAL : KERBEROS_KEYTAB_FILE_PATH));
         }
         UserGroupInformation.setConfiguration(hadoopConf);
         try {

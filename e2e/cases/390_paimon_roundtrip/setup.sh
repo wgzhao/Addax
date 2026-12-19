@@ -17,6 +17,8 @@ import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.options.Options;
@@ -30,6 +32,8 @@ import org.apache.paimon.types.DataTypes;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 public class PreparePaimonTables
 {
@@ -62,10 +66,21 @@ public class PreparePaimonTables
                 .option("bucket", "2")
                 .build();
 
+        Schema complexSchema = Schema.newBuilder()
+                .column("id", DataTypes.BIGINT())
+                .column("t", DataTypes.TIME())
+                .column("arr", DataTypes.ARRAY(DataTypes.STRING()))
+                .column("mp", DataTypes.MAP(DataTypes.STRING(), DataTypes.INT()))
+                .column("st", DataTypes.ROW(
+                        DataTypes.FIELD(0, "a", DataTypes.STRING()),
+                        DataTypes.FIELD(1, "b", DataTypes.INT())))
+                .build();
+
         try (Catalog catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
             catalog.createDatabase("e2e", true);
             catalog.createTable(Identifier.create("e2e", "src"), srcSchema, false);
             catalog.createTable(Identifier.create("e2e", "pk_tbl"), pkSchema, false);
+            catalog.createTable(Identifier.create("e2e", "complex_tbl"), complexSchema, false);
 
             Table pkTable = catalog.getTable(Identifier.create("e2e", "pk_tbl"));
 
@@ -110,6 +125,29 @@ public class PreparePaimonTables
                 commit.commit(write.prepareCommit());
             }
             long s2 = pkTable.latestSnapshot().orElseThrow().id();
+
+            // Complex table: TIME + ARRAY/MAP/ROW with embedded nulls.
+            Table complexTable = catalog.getTable(Identifier.create("e2e", "complex_tbl"));
+            BatchWriteBuilder wbComplex = complexTable.newBatchWriteBuilder();
+            try (BatchTableWrite write = wbComplex.newWrite();
+                    BatchTableCommit commit = wbComplex.newCommit()) {
+                Map<Object, Object> mapEntries = new LinkedHashMap<>();
+                mapEntries.put(BinaryString.fromString("k1"), null);
+                mapEntries.put(BinaryString.fromString("k2"), 3);
+
+                write.write(GenericRow.of(
+                        1L,
+                        (12 * 3600 + 30 * 60 + 45) * 1000,
+                        new GenericArray(new Object[]{
+                                BinaryString.fromString("a"),
+                                null,
+                                BinaryString.fromString("b")
+                        }),
+                        new GenericMap(mapEntries),
+                        GenericRow.of(BinaryString.fromString("x"), null)));
+                write.write(GenericRow.of(2L, null, null, null, null));
+                commit.commit(write.prepareCommit());
+            }
 
             String params = "paimon_s1=" + s1 + "\n"
                     + "paimon_s2=" + s2 + "\n";

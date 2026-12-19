@@ -301,7 +301,7 @@ In CI the whole work directory is uploaded as the `e2e-logs` artifact on failure
 | 360_rdbms_roundtrip | rdbmsreader | rdbmswriter + txtfilewriter | generic JDBC driver auto-guess (`jdbc:sqlite:`), explicit `connection.driver`, `splitPk`, `querySql` |
 | 370_stream_writer_reader | txtfilereader + streamreader | streamwriter + txtfilewriter | `streamwriter` file output + `nullFormat`, `streamreader` multi-slice `incr` (long & date) |
 | 380_iceberg_roundtrip | txtfilereader + icebergreader | icebergwriter + txtfilewriter | empty table, Parquet write/read, reordered column projection, schema evolution + `snapshotId` time-travel, microsecond `TimestampColumn`, append-only incremental reads, V2 position delete, schema-only evolution |
-| 390_paimon_roundtrip | txtfilereader + paimonreader | paimonwriter + txtfilewriter | empty table, `paimonwriter`+`paimonreader` round-trip, reordered column projection, multi-channel PK table parallel split read, microsecond `TimestampColumn`, `snapshotId` time-travel, `tagName`, incremental reads |
+| 390_paimon_roundtrip | txtfilereader + paimonreader | paimonwriter + txtfilewriter | empty table, `paimonwriter`+`paimonreader` round-trip, reordered column projection, multi-channel PK table parallel split read, microsecond `TimestampColumn`, `snapshotId` time-travel, `tagName`, delta incremental reads, `TIME` + `ARRAY`/`MAP`/`ROW` null preservation, `scanOptions` |
 
 ### On-demand plugin coverage (Tier 1, lightweight container)
 

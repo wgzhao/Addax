@@ -1,0 +1,36 @@
+{
+  "job": {
+    "setting": {
+      "speed": { "channel": 1 },
+      "errorLimit": { "record": 0 }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "paimonreader",
+          "parameter": {
+            "dbName": "e2e",
+            "tableName": "complex_tbl",
+            "column": ["*"],
+            "paimonConfig": {
+              "warehouse": "file://${e2e_out_dir}/warehouse",
+              "metastore": "filesystem"
+            }
+          }
+        },
+        "writer": {
+          "name": "txtfilewriter",
+          "parameter": {
+            "path": "${e2e_out_dir}",
+            "fileName": "complex",
+            "fileFormat": "text",
+            "writeMode": "truncate",
+            "fieldDelimiter": "|",
+            "nullFormat": "<null>",
+            "encoding": "UTF-8"
+          }
+        }
+      }
+    ]
+  }
+}

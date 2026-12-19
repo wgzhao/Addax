@@ -20,6 +20,7 @@
 package com.wgzhao.addax.plugin.reader.paimonreader;
 
 import com.alibaba.fastjson2.JSON;
+import com.alibaba.fastjson2.JSONWriter;
 import com.wgzhao.addax.core.element.BoolColumn;
 import com.wgzhao.addax.core.element.BytesColumn;
 import com.wgzhao.addax.core.element.Column;
@@ -54,22 +55,17 @@ import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.LocalZonedTimestampType;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.MultisetType;
+import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.TimestampType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
-import java.io.IOException;
-import java.io.ObjectInputStream;
-import java.io.ObjectOutputStream;
 import java.sql.Date;
 import java.sql.Time;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -77,6 +73,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.IO_ERROR;
@@ -87,8 +85,13 @@ import static com.wgzhao.addax.core.spi.ErrorCode.IO_ERROR;
  * Plans {@link Split}s once in {@link Job#split(int)} against a consistent snapshot and distributes
  * them across reader tasks for parallel execution. Supports full table reads, configured-order
  * column projection, snapshot time-travel ({@code snapshotId}), tag reads ({@code tagName}),
- * incremental batch reads ({@code startSnapshotId} exclusive to {@code endSnapshotId} inclusive),
- * and arbitrary dynamic Paimon read options via {@code scanOptions}.
+ * delta-only incremental batch reads ({@code startSnapshotId} exclusive to {@code endSnapshotId}
+ * inclusive), and arbitrary dynamic Paimon read options via {@code scanOptions}.
+ * <p>
+ * Note: Addax batch records do not carry retraction semantics. Incremental reads therefore use
+ * Paimon's {@code delta} scan mode (which reads newly added data files in the range without
+ * merging multiple updates of the same key or reflecting deletes), and any retraction rows
+ * ({@code UPDATE_BEFORE}/{@code DELETE}) emitted by custom {@code scanOptions} are skipped.
  */
 public class PaimonReader
         extends Reader
@@ -100,9 +103,15 @@ public class PaimonReader
     private static final String KEY_END_SNAPSHOT_ID = "endSnapshotId";
     private static final String KEY_INCREMENTAL_SCAN_MODE = "incrementalScanMode";
     private static final String KEY_SCAN_OPTIONS = "scanOptions";
-    private static final String KEY_EMPTY_SPLIT = "emptySplit";
-    private static final String KEY_SERIALIZED_SPLITS = "serializedSplits";
-    private static final Set<String> INCREMENTAL_SCAN_MODES = Set.of("auto", "delta", "changelog");
+    private static final String KEY_EMPTY_SPLIT = "__emptySplit";
+    private static final String KEY_SPLIT_TOKEN = "__splitToken";
+    private static final Set<String> INCREMENTAL_SCAN_MODES = Set.of("delta");
+
+    /**
+     * Holds planned splits in-JVM between {@link Job#split(int)} and {@link Task#startRead(RecordSender)}
+     * so tasks never deserialize untrusted Java objects from job JSON or incur Base64 bloat.
+     */
+    private static final ConcurrentHashMap<String, List<Split>> SPLIT_REGISTRY = new ConcurrentHashMap<>();
 
     /** Job. */
     public static class Job
@@ -115,17 +124,22 @@ public class PaimonReader
         private Table table;
         private int[] projection;
         private boolean emptyScan;
+        private final List<String> registeredTokens = new ArrayList<>();
 
         @Override
         public void init()
         {
             this.conf = this.getPluginJobConf();
+            // Clear internal keys so user-supplied JSON cannot spoof split state.
+            this.conf.remove(KEY_EMPTY_SPLIT);
+            this.conf.remove(KEY_SPLIT_TOKEN);
+
             this.identifier = PaimonHelper.getIdentifier(conf);
             validateScanConfig(conf);
 
             try (Catalog catalog = PaimonHelper.openCatalog(conf)) {
                 Table baseTable = catalog.getTable(identifier);
-                ScanTarget target = applyScanOptions(baseTable, conf);
+                ScanTarget target = applyScanOptions(baseTable, conf, identifier.getFullName());
                 this.emptyScan = target.empty();
                 this.table = target.table();
                 this.projection = resolveProjection(conf, this.table.rowType(), identifier.getFullName());
@@ -169,7 +183,7 @@ public class PaimonReader
             // Plan splits once in Job and partition them round-robin across channels so every task
             // reads a disjoint subset of splits from the same planned snapshot.
             int taskCount = Math.min(Math.max(1, adviceNumber), splits.size());
-            List<ArrayList<Split>> buckets = new ArrayList<>(taskCount);
+            List<List<Split>> buckets = new ArrayList<>(taskCount);
             for (int i = 0; i < taskCount; i++) {
                 buckets.add(new ArrayList<>());
             }
@@ -181,9 +195,13 @@ public class PaimonReader
                     splits.size(), identifier.getFullName(), taskCount);
 
             List<Configuration> slices = new ArrayList<>(taskCount);
-            for (ArrayList<Split> bucket : buckets) {
+            for (List<Split> bucket : buckets) {
+                String token = UUID.randomUUID().toString();
+                SPLIT_REGISTRY.put(token, bucket);
+                registeredTokens.add(token);
+
                 Configuration slice = conf.clone();
-                slice.set(KEY_SERIALIZED_SPLITS, serializeSplits(bucket));
+                slice.set(KEY_SPLIT_TOKEN, token);
                 slices.add(slice);
             }
             return slices;
@@ -199,6 +217,10 @@ public class PaimonReader
         @Override
         public void destroy()
         {
+            for (String token : registeredTokens) {
+                SPLIT_REGISTRY.remove(token);
+            }
+            registeredTokens.clear();
         }
     }
 
@@ -225,8 +247,9 @@ public class PaimonReader
 
             try (Catalog catalog = PaimonHelper.openCatalog(conf)) {
                 Table baseTable = catalog.getTable(identifier);
-                ScanTarget target = applyScanOptions(baseTable, conf);
-                Table table = target.table();
+                // Splits were already planned against a fixed snapshot in Job.split(); Task only
+                // applies user scanOptions for TableRead behavior without re-querying latestSnapshot().
+                Table table = applyReadOptions(baseTable, conf);
                 int[] projection = resolveProjection(conf, table.rowType(), identifier.getFullName());
                 ReadBuilder readBuilder = buildReadBuilder(table, projection);
                 this.readTypes = readBuilder.readType().getFieldTypes().toArray(new DataType[0]);
@@ -249,14 +272,26 @@ public class PaimonReader
                 return;
             }
 
-            List<Split> splits = deserializeSplits(conf.getString(KEY_SERIALIZED_SPLITS));
+            String token = conf.getString(KEY_SPLIT_TOKEN);
+            List<Split> splits = StringUtils.isBlank(token) ? null : SPLIT_REGISTRY.get(token);
+            if (splits == null) {
+                throw AddaxException.asAddaxException(IO_ERROR,
+                        "missing planned paimon splits for table [" + identifier.getFullName() + "]");
+            }
+
             long count = 0;
+            long skippedRetractions = 0;
             try (RecordReader<InternalRow> reader = tableRead.createReader(splits)) {
                 RecordReader.RecordIterator<InternalRow> batch;
                 while ((batch = reader.readBatch()) != null) {
                     try {
                         InternalRow row;
                         while ((row = batch.next()) != null) {
+                            RowKind kind = row.getRowKind();
+                            if (kind == RowKind.UPDATE_BEFORE || kind == RowKind.DELETE) {
+                                skippedRetractions++;
+                                continue;
+                            }
                             Record record = recordSender.createRecord();
                             for (int i = 0; i < readTypes.length; i++) {
                                 record.addColumn(toColumn(row, i, readTypes[i]));
@@ -278,6 +313,10 @@ public class PaimonReader
                         "failed to read paimon table [" + identifier.getFullName() + "]", e);
             }
 
+            if (skippedRetractions > 0) {
+                LOG.warn("skipped {} retraction row(s) (UPDATE_BEFORE/DELETE) from [{}]",
+                        skippedRetractions, identifier.getFullName());
+            }
             LOG.info("task end, read {} row(s) from [{}]", count, identifier.getFullName());
         }
 
@@ -325,13 +364,71 @@ public class PaimonReader
             String normalized = incrementalScanMode.trim().toLowerCase(Locale.ROOT);
             if (!INCREMENTAL_SCAN_MODES.contains(normalized)) {
                 throw AddaxException.asAddaxException(CONFIG_ERROR,
-                        String.format("incrementalScanMode [%s] is not supported, use one of %s",
+                        String.format("incrementalScanMode [%s] is not supported; batch incremental reads only support %s",
                                 incrementalScanMode, INCREMENTAL_SCAN_MODES));
             }
         }
     }
 
-    private static ScanTarget applyScanOptions(Table table, Configuration conf)
+    private static ScanTarget applyScanOptions(Table table, Configuration conf, String tableName)
+    {
+        Map<String, String> dynamicOptions = extractScanOptions(conf);
+
+        Long snapshotId = conf.getLong(KEY_SNAPSHOT_ID);
+        String tagName = conf.getString(KEY_TAG_NAME);
+        Long startSnapshotId = conf.getLong(KEY_START_SNAPSHOT_ID);
+        Long endSnapshotId = conf.getLong(KEY_END_SNAPSHOT_ID);
+
+        if (snapshotId != null) {
+            dynamicOptions.put("scan.snapshot-id", String.valueOf(snapshotId));
+        }
+        else if (StringUtils.isNotBlank(tagName)) {
+            dynamicOptions.put("scan.tag-name", tagName.trim());
+        }
+        else if (startSnapshotId != null) {
+            Optional<Snapshot> latest = table.latestSnapshot();
+            if (latest.isEmpty()) {
+                throw AddaxException.asAddaxException(CONFIG_ERROR,
+                        String.format("startSnapshotId [%d] is invalid because table [%s] has no snapshots",
+                                startSnapshotId, tableName));
+            }
+            long latestId = latest.get().id();
+            if (startSnapshotId > latestId) {
+                throw AddaxException.asAddaxException(CONFIG_ERROR,
+                        String.format("startSnapshotId [%d] exceeds latest snapshot [%d] in table [%s]",
+                                startSnapshotId, latestId, tableName));
+            }
+            long effectiveEnd;
+            if (endSnapshotId != null) {
+                if (endSnapshotId > latestId) {
+                    throw AddaxException.asAddaxException(CONFIG_ERROR,
+                            String.format("endSnapshotId [%d] exceeds latest snapshot [%d] in table [%s]",
+                                    endSnapshotId, latestId, tableName));
+                }
+                effectiveEnd = endSnapshotId;
+            }
+            else {
+                effectiveEnd = latestId;
+            }
+            if (effectiveEnd == startSnapshotId) {
+                return new ScanTarget(table, true);
+            }
+            dynamicOptions.put("incremental-between", startSnapshotId + "," + effectiveEnd);
+            // Force delta mode so tables with changelog-producer do not silently turn retractions into inserts.
+            dynamicOptions.put("incremental-between-scan-mode", "delta");
+        }
+
+        Table effectiveTable = dynamicOptions.isEmpty() ? table : table.copy(dynamicOptions);
+        return new ScanTarget(effectiveTable, false);
+    }
+
+    private static Table applyReadOptions(Table table, Configuration conf)
+    {
+        Map<String, String> dynamicOptions = extractScanOptions(conf);
+        return dynamicOptions.isEmpty() ? table : table.copy(dynamicOptions);
+    }
+
+    private static Map<String, String> extractScanOptions(Configuration conf)
     {
         Map<String, String> dynamicOptions = new LinkedHashMap<>();
         Map<String, Object> rawScanOptions = conf.getMap(KEY_SCAN_OPTIONS);
@@ -342,43 +439,7 @@ public class PaimonReader
                 }
             });
         }
-
-        Long snapshotId = conf.getLong(KEY_SNAPSHOT_ID);
-        String tagName = conf.getString(KEY_TAG_NAME);
-        Long startSnapshotId = conf.getLong(KEY_START_SNAPSHOT_ID);
-        Long endSnapshotId = conf.getLong(KEY_END_SNAPSHOT_ID);
-        String incrementalScanMode = conf.getString(KEY_INCREMENTAL_SCAN_MODE);
-
-        if (snapshotId != null) {
-            dynamicOptions.put("scan.snapshot-id", String.valueOf(snapshotId));
-        }
-        else if (StringUtils.isNotBlank(tagName)) {
-            dynamicOptions.put("scan.tag-name", tagName.trim());
-        }
-        else if (startSnapshotId != null) {
-            long effectiveEnd;
-            if (endSnapshotId != null) {
-                effectiveEnd = endSnapshotId;
-            }
-            else {
-                Optional<Snapshot> latest = table.latestSnapshot();
-                if (latest.isEmpty() || latest.get().id() <= startSnapshotId) {
-                    return new ScanTarget(table, true);
-                }
-                effectiveEnd = latest.get().id();
-            }
-            if (effectiveEnd == startSnapshotId) {
-                return new ScanTarget(table, true);
-            }
-            dynamicOptions.put("incremental-between", startSnapshotId + "," + effectiveEnd);
-            if (StringUtils.isNotBlank(incrementalScanMode)) {
-                dynamicOptions.put("incremental-between-scan-mode",
-                        incrementalScanMode.trim().toLowerCase(Locale.ROOT));
-            }
-        }
-
-        Table effectiveTable = dynamicOptions.isEmpty() ? table : table.copy(dynamicOptions);
-        return new ScanTarget(effectiveTable, false);
+        return dynamicOptions;
     }
 
     private static ReadBuilder buildReadBuilder(Table table, int[] projection)
@@ -459,21 +520,25 @@ public class PaimonReader
                 yield new TimestampColumn(row.getTimestamp(pos, precision).toSQLTimestamp());
             }
             case ARRAY -> new StringColumn(JSON.toJSONString(
-                    toJavaArray(row.getArray(pos), ((ArrayType) type).getElementType())));
+                    toJavaArray(row.getArray(pos), ((ArrayType) type).getElementType()),
+                    JSONWriter.Feature.WriteMapNullValue));
             case MAP -> {
                 MapType mapType = (MapType) type;
                 yield new StringColumn(JSON.toJSONString(
-                        toJavaMap(row.getMap(pos), mapType.getKeyType(), mapType.getValueType())));
+                        toJavaMap(row.getMap(pos), mapType.getKeyType(), mapType.getValueType()),
+                        JSONWriter.Feature.WriteMapNullValue));
             }
             case MULTISET -> {
                 MultisetType multisetType = (MultisetType) type;
                 yield new StringColumn(JSON.toJSONString(
-                        toJavaMap(row.getMap(pos), multisetType.getElementType(), DataTypes.INT())));
+                        toJavaMap(row.getMap(pos), multisetType.getElementType(), DataTypes.INT()),
+                        JSONWriter.Feature.WriteMapNullValue));
             }
             case ROW -> {
                 RowType rowType = (RowType) type;
                 yield new StringColumn(JSON.toJSONString(
-                        toJavaRow(row.getRow(pos, rowType.getFieldCount()), rowType)));
+                        toJavaRow(row.getRow(pos, rowType.getFieldCount()), rowType),
+                        JSONWriter.Feature.WriteMapNullValue));
             }
             default -> new StringColumn(String.valueOf(readJavaValue(row, pos, type)));
         };
@@ -575,33 +640,6 @@ public class PaimonReader
             }
             default -> getters.getString(pos).toString();
         };
-    }
-
-    private static String serializeSplits(ArrayList<Split> splits)
-    {
-        try (ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                ObjectOutputStream oos = new ObjectOutputStream(baos)) {
-            oos.writeObject(splits);
-            return Base64.getEncoder().encodeToString(baos.toByteArray());
-        }
-        catch (IOException e) {
-            throw AddaxException.asAddaxException(IO_ERROR, "failed to serialize paimon splits", e);
-        }
-    }
-
-    @SuppressWarnings("unchecked")
-    private static List<Split> deserializeSplits(String encoded)
-    {
-        if (StringUtils.isBlank(encoded)) {
-            return List.of();
-        }
-        byte[] bytes = Base64.getDecoder().decode(encoded);
-        try (ObjectInputStream ois = new ObjectInputStream(new ByteArrayInputStream(bytes))) {
-            return (List<Split>) ois.readObject();
-        }
-        catch (IOException | ClassNotFoundException e) {
-            throw AddaxException.asAddaxException(IO_ERROR, "failed to deserialize paimon splits", e);
-        }
     }
 
     private record ScanTarget(Table table, boolean empty) {}
