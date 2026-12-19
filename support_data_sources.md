@@ -3,6 +3,7 @@
 | database/filesystem | read               | write              | plugin(reader/writer)                   | memo                            |
 |---------------------|--------------------|--------------------|-----------------------------------------|---------------------------------|
 | Access              | :white_check_mark: | :white_check_mark: | accessreader/accesswriter               | suuport [Access][9]             |
+| BigQuery            | :white_check_mark: | :white_check_mark: | bigqueryreader/bigquerywriter           | Google BigQuery (REST Query & Load Job) |
 | Cassandra           | :white_check_mark: | :white_check_mark: | cassandrareader/cassandrawriter         |                                 |
 | ClickHouse          | :white_check_mark: | :white_check_mark: | clickhousereader/clickhousewriter       |                                 |
 | Databend            | :white_check_mark: | :white_check_mark: | databendreader/databendwriter           | support [Databend][8]           |

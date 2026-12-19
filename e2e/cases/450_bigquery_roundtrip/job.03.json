@@ -1,0 +1,35 @@
+{
+  "job": {
+    "setting": {
+      "speed": { "channel": 1 },
+      "errorLimit": { "record": 0 }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "bigqueryreader",
+          "parameter": {
+            "endpoint": "${bigquery_endpoint}",
+            "projectId": "${bigquery_project}",
+            "dataset": "${bigquery_dataset}",
+            "querySql": [
+              "SELECT id, name, amount FROM `${bigquery_project}.${bigquery_dataset}.${bigquery_table}` WHERE id <= 3 ORDER BY id"
+            ]
+          }
+        },
+        "writer": {
+          "name": "txtfilewriter",
+          "parameter": {
+            "path": "${e2e_out_dir}",
+            "fileName": "out_filtered",
+            "fileFormat": "csv",
+            "writeMode": "truncate",
+            "fieldDelimiter": ",",
+            "nullFormat": "<null>",
+            "encoding": "UTF-8"
+          }
+        }
+      }
+    ]
+  }
+}
