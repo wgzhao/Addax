@@ -1,0 +1,6 @@
+{
+  "name": "bigqueryreader",
+  "class": "com.wgzhao.addax.plugin.reader.bigqueryreader.BigQueryReader",
+  "description": "read data from Google BigQuery via REST Query API",
+  "developer": "wgzhao"
+}

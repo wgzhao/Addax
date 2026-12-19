@@ -317,6 +317,7 @@ Each Tier 1 case runs in an isolated CI matrix leg with its own modular service 
 | 422_elasticsearch8_roundtrip | elasticsearch8 | txtfilereader + elasticsearchreader | elasticsearchwriter + txtfilewriter | Elasticsearch 8.x typeless mappings, `_source_includes`, exclusive alias, scroll pagination, ES PIT (`/_pit`) + `_shard_doc` tiebreaker + `search_after` |
 | 430_sftp_roundtrip | sftp | txtfilereader + ftpreader | ftpwriter + txtfilewriter | SFTP plain CSV (`header`/`skipHeader`) and `gzip` compressed round-trip (`column: ["*"]`) |
 | 440_s3_roundtrip | s3 | txtfilereader + s3reader | s3writer + txtfilewriter | path-style S3 API (RustFS), multi-channel write (`part_<uuid>.csv`), wildcard read (`part_*.csv`) |
+| 450_bigquery_roundtrip | bigquery | txtfilereader + bigqueryreader | bigquerywriter + txtfilewriter | `goccy/bigquery-emulator`, multi-channel batched NDJSON Load Job (`writeMode: truncate`), REST Query pagination (`pageSize`), `querySql` filtering |
 
 The fixture behind all of them is six rows carrying the values that readers and writers
 actually get wrong: CJK, an embedded delimiter and double quote, a backslash, leading
