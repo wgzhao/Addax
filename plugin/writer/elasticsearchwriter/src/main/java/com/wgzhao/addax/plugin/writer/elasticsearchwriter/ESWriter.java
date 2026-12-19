@@ -524,10 +524,11 @@ public class ESWriter
                     }
 
                     if (resp.isSucceeded()) {
-                        // A 2xx response without a valid bulk JSON body (e.g. proxy HTML page)
-                        // must not be mistaken for a successful write.
-                        throw new RetryableBulkException(String.format(
-                                "status:[%d], error: %s", resp.getStatusCode(), resp.getErrorMessage()));
+                        // A 2xx response without a valid bulk JSON body (e.g. proxy HTML login or
+                        // maintenance page) indicates misrouting/interception rather than a transient
+                        // cluster overload, so fail fast instead of backing off across trySize retries.
+                        throw AddaxException.asAddaxException(EXECUTE_FAIL,
+                                String.format("status:[%d], error: %s", resp.getStatusCode(), resp.getErrorMessage()));
                     }
 
                     int status = resp.getStatus();

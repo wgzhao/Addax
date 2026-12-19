@@ -396,10 +396,11 @@ public class EsReader
                     }
                     queryPerfRecord.end();
 
-                    // OpenSearch < 3.3 does not support explicit _shard_doc sorting and returns
-                    // HTTP 400 "No mapping found for [_shard_doc]"; fall back once on page 1.
-                    if (pages == 0 && !page.isSucceeded() && isUnsupportedShardDocError(pitSession, page)) {
-                        log.warn("OpenSearch cluster rejected _shard_doc sort (expected on OpenSearch < 3.3); "
+                    // Elasticsearch 7.10-7.11 and OpenSearch < 3.3 support PIT but do not support
+                    // explicit _shard_doc sorting (HTTP 400 "No mapping found for [_shard_doc]");
+                    // fall back once on page 1 and reuse the rewritten body for subsequent pages.
+                    if (pages == 0 && !page.isSucceeded() && isUnsupportedShardDocError(page)) {
+                        log.warn("Cluster rejected _shard_doc sort (expected on Elasticsearch 7.10-7.11 or OpenSearch < 3.3); "
                                 + "retrying PIT query without _shard_doc tiebreaker");
                         baseBody = preparePitQueryBody(this.query, false);
                         pageBody = buildPitPageBody(baseBody, pitSession.id(), this.pit, null);
@@ -453,13 +454,13 @@ public class EsReader
             return pageBody;
         }
 
-        private static boolean isUnsupportedShardDocError(ESClient.PitSession pitSession, EsResponse page)
+        private static boolean isUnsupportedShardDocError(EsResponse page)
         {
-            if (!pitSession.openSearch() || page.getStatusCode() != 400) {
+            if (page.getStatusCode() != 400) {
                 return false;
             }
-            // OpenSearch wraps shard sort failures under error.root_cause / failed_shards while
-            // the top-level reason is "all shards failed", so inspect the full body as well.
+            // Clusters wrap shard sort failures under error.root_cause / failed_shards while
+            // the top-level reason is "all shards failed", so inspect the full body.
             String body = page.getBody();
             return body != null && body.contains("_shard_doc");
         }

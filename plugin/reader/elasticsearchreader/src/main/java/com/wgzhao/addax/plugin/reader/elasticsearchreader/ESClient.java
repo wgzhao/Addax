@@ -103,6 +103,8 @@ public class ESClient
     private final Map<String, String> defaultHeaders;
     private final String authHeaderValue;
     private final ScheduledExecutorService discoveryScheduler;
+    /** Cached after the first successful OpenSearch PIT probe to skip redundant /_pit calls. */
+    private volatile boolean preferOpenSearchPit;
 
     private ESClient(
             List<URI> initialEndpoints,
@@ -261,23 +263,40 @@ public class ESClient
         String encodedIndex = encodeIndexPath(index);
         String queryParams = "keep_alive=" + encodeQueryValue(keepAlive);
 
-        EsResponse esResp = send("POST", "/" + encodedIndex + "/_pit", queryParams, "", JSON_CONTENT_TYPE, null);
-        if (esResp.isSucceeded()) {
-            JsonObject obj = esResp.getJsonObject();
-            if (obj != null && obj.has("id") && !obj.get("id").isJsonNull()) {
-                return new PitSession(obj.get("id").getAsString(), false);
+        if (preferOpenSearchPit) {
+            EsResponse osResp = send("POST", "/" + encodedIndex + "/_search/point_in_time", queryParams, "", JSON_CONTENT_TYPE, null, false);
+            PitSession osPit = extractOpenSearchPit(osResp);
+            if (osPit != null) {
+                return osPit;
             }
+            if (isPitEndpointUnsupported(osResp.getStatusCode())) {
+                EsResponse esResp = send("POST", "/" + encodedIndex + "/_pit", queryParams, "", JSON_CONTENT_TYPE, null, false);
+                PitSession esPit = extractElasticsearchPit(esResp);
+                if (esPit != null) {
+                    preferOpenSearchPit = false;
+                    return esPit;
+                }
+                throw new IOException(String.format(
+                        "failed to open PIT for index[%s]: opensearch /_search/point_in_time returned code=%d (%s); elasticsearch /_pit returned code=%d (%s)",
+                        index, osResp.getStatusCode(), osResp.getErrorMessage(), esResp.getStatusCode(), esResp.getErrorMessage()));
+            }
+            throw new IOException(String.format("failed to open PIT for index[%s]: code=%d, msg=%s",
+                    index, osResp.getStatusCode(), osResp.getErrorMessage()));
         }
 
-        // OpenSearch exposes PIT at /{index}/_search/point_in_time instead of /{index}/_pit.
-        int code = esResp.getStatusCode();
-        if (code == 400 || code == 404 || code == 405) {
-            EsResponse osResp = send("POST", "/" + encodedIndex + "/_search/point_in_time", queryParams, "", JSON_CONTENT_TYPE, null);
-            if (osResp.isSucceeded()) {
-                JsonObject obj = osResp.getJsonObject();
-                if (obj != null && obj.has("pit_id") && !obj.get("pit_id").isJsonNull()) {
-                    return new PitSession(obj.get("pit_id").getAsString(), true);
-                }
+        // Probe silently at DEBUG so OpenSearch clusters do not emit misleading WARN noise on /_pit.
+        EsResponse esResp = send("POST", "/" + encodedIndex + "/_pit", queryParams, "", JSON_CONTENT_TYPE, null, false);
+        PitSession esPit = extractElasticsearchPit(esResp);
+        if (esPit != null) {
+            return esPit;
+        }
+
+        if (isPitEndpointUnsupported(esResp.getStatusCode())) {
+            EsResponse osResp = send("POST", "/" + encodedIndex + "/_search/point_in_time", queryParams, "", JSON_CONTENT_TYPE, null, false);
+            PitSession osPit = extractOpenSearchPit(osResp);
+            if (osPit != null) {
+                preferOpenSearchPit = true;
+                return osPit;
             }
             throw new IOException(String.format(
                     "failed to open PIT for index[%s]: elasticsearch /_pit returned code=%d (%s); opensearch /_search/point_in_time returned code=%d (%s)",
@@ -286,6 +305,35 @@ public class ESClient
 
         throw new IOException(String.format("failed to open PIT for index[%s]: code=%d, msg=%s",
                 index, esResp.getStatusCode(), esResp.getErrorMessage()));
+    }
+
+    private static PitSession extractElasticsearchPit(EsResponse resp)
+    {
+        if (!resp.isSucceeded()) {
+            return null;
+        }
+        JsonObject obj = resp.getJsonObject();
+        if (obj != null && obj.has("id") && !obj.get("id").isJsonNull()) {
+            return new PitSession(obj.get("id").getAsString(), false);
+        }
+        return null;
+    }
+
+    private static PitSession extractOpenSearchPit(EsResponse resp)
+    {
+        if (!resp.isSucceeded()) {
+            return null;
+        }
+        JsonObject obj = resp.getJsonObject();
+        if (obj != null && obj.has("pit_id") && !obj.get("pit_id").isJsonNull()) {
+            return new PitSession(obj.get("pit_id").getAsString(), true);
+        }
+        return null;
+    }
+
+    private static boolean isPitEndpointUnsupported(int statusCode)
+    {
+        return statusCode == 400 || statusCode == 404 || statusCode == 405;
     }
 
     /** Executes a PIT search against {@code /_search} (index is carried inside the PIT context). */
@@ -347,6 +395,18 @@ public class ESClient
             Map<String, String> extraHeaders)
             throws IOException
     {
+        return send(method, path, queryParams, body, contentType, extraHeaders, true);
+    }
+
+    private EsResponse send(String method,
+            String path,
+            String queryParams,
+            String body,
+            String contentType,
+            Map<String, String> extraHeaders,
+            boolean logNon2xxAsWarn)
+            throws IOException
+    {
         List<URI> currentEndpoints = endpoints.get();
         int count = currentEndpoints.size();
         int startIdx = Math.floorMod(nextEndpoint.getAndIncrement(), count);
@@ -398,7 +458,12 @@ public class ESClient
                 String responseBody = readResponseBody(resp);
                 EsResponse result = new EsResponse(resp.statusCode(), responseBody);
                 if (!result.isSucceeded()) {
-                    log.warn("ES request {} {} failed, code={}, error={}", method, target, result.getStatusCode(), result.getErrorMessage());
+                    if (logNon2xxAsWarn) {
+                        log.warn("ES request {} {} failed, code={}, error={}", method, target, result.getStatusCode(), result.getErrorMessage());
+                    }
+                    else {
+                        log.debug("ES probe {} {} returned code={}, error={}", method, target, result.getStatusCode(), result.getErrorMessage());
+                    }
                 }
                 return result;
             }
