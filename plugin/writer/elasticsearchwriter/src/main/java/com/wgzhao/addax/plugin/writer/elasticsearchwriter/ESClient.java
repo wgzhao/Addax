@@ -336,12 +336,6 @@ public class ESClient
         return send("POST", "/" + encodeIndexPath(indexName) + "/_bulk", null, ndjsonBody, NDJSON_CONTENT_TYPE);
     }
 
-    /** Returns the currently active endpoint list (for diagnostics and testing). */
-    List<URI> getEndpoints()
-    {
-        return endpoints.get();
-    }
-
     @Override
     public void close()
     {
@@ -478,7 +472,7 @@ public class ESClient
 
     // ------------------------------------------------------------------ builders & helpers
 
-    static List<URI> parseEndpoints(String rawEndpoints)
+    private static List<URI> parseEndpoints(String rawEndpoints)
     {
         if (StringUtils.isBlank(rawEndpoints)) {
             throw AddaxException.asAddaxException(CONFIG_ERROR, "endpoint must not be empty");
@@ -564,7 +558,7 @@ public class ESClient
         return URI.create(sb.toString());
     }
 
-    static String encodeIndexPath(String indexName)
+    private static String encodeIndexPath(String indexName)
     {
         return URLEncoder.encode(indexName, StandardCharsets.UTF_8).replace("+", "%20");
     }
@@ -589,7 +583,7 @@ public class ESClient
         return result;
     }
 
-    static String resolveAuthHeader(String username, String password, String apiKey, String bearerToken)
+    private static String resolveAuthHeader(String username, String password, String apiKey, String bearerToken)
     {
         boolean hasUser = StringUtils.isNotEmpty(username);
         boolean hasPass = StringUtils.isNotEmpty(password);

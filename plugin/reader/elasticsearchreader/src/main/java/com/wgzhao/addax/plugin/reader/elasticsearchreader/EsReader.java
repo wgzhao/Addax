@@ -472,7 +472,7 @@ public class EsReader
          * upgrades {@code _doc} to {@code _shard_doc} (avoiding redundant/conflicting doc-order sorts)
          * and appends {@code {"_shard_doc": "asc"}} if {@code _shard_doc} is not already present.
          */
-        static JsonObject preparePitQueryBody(String rawQuery, boolean useShardDocTiebreaker)
+        private static JsonObject preparePitQueryBody(String rawQuery, boolean useShardDocTiebreaker)
         {
             JsonObject body;
             if (StringUtils.isBlank(rawQuery)) {

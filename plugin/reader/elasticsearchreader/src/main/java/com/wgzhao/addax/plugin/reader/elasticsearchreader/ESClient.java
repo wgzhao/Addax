@@ -329,12 +329,6 @@ public class ESClient
         }
     }
 
-    /** Returns the currently active endpoint list (for diagnostics and testing). */
-    List<URI> getEndpoints()
-    {
-        return endpoints.get();
-    }
-
     @Override
     public void close()
     {
@@ -509,7 +503,7 @@ public class ESClient
         return String.join("&", params);
     }
 
-    static List<URI> parseEndpoints(String rawEndpoints)
+    private static List<URI> parseEndpoints(String rawEndpoints)
     {
         if (StringUtils.isBlank(rawEndpoints)) {
             throw AddaxException.asAddaxException(CONFIG_ERROR, "endpoint must not be empty");
@@ -599,7 +593,7 @@ public class ESClient
      * Encodes an index path segment while preserving characters meaningful to Elasticsearch and
      * OpenSearch index expressions ({@code ,} multi-index, {@code *} wildcards, {@code :} CCS).
      */
-    static String encodeIndexPath(String indexName)
+    private static String encodeIndexPath(String indexName)
     {
         String encoded = URLEncoder.encode(indexName, StandardCharsets.UTF_8);
         return encoded
@@ -634,7 +628,7 @@ public class ESClient
         return result;
     }
 
-    static String resolveAuthHeader(String username,
+    private static String resolveAuthHeader(String username,
             String password,
             String apiKey,
             String bearerToken)
