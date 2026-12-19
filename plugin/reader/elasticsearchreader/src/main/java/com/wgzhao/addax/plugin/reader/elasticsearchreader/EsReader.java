@@ -458,8 +458,10 @@ public class EsReader
             if (!pitSession.openSearch() || page.getStatusCode() != 400) {
                 return false;
             }
-            String err = page.getErrorMessage();
-            return err != null && err.contains("_shard_doc");
+            // OpenSearch wraps shard sort failures under error.root_cause / failed_shards while
+            // the top-level reason is "all shards failed", so inspect the full body as well.
+            String body = page.getBody();
+            return body != null && body.contains("_shard_doc");
         }
 
         /**

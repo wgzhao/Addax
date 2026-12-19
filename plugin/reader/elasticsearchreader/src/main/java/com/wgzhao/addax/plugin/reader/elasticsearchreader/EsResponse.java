@@ -82,16 +82,44 @@ public class EsResponse
             JsonElement err = obj.get("error");
             if (err.isJsonObject()) {
                 JsonObject errObj = err.getAsJsonObject();
+                String rootCause = firstRootCause(errObj);
                 JsonElement reason = errObj.get("reason");
                 JsonElement type = errObj.get("type");
                 if (reason != null && !reason.isJsonNull()) {
-                    return type != null && !type.isJsonNull()
+                    String summary = type != null && !type.isJsonNull()
                             ? type.getAsString() + ": " + reason.getAsString()
                             : reason.getAsString();
+                    return rootCause != null && !summary.contains(rootCause)
+                            ? summary + " (" + rootCause + ")"
+                            : summary;
+                }
+                if (rootCause != null) {
+                    return rootCause;
                 }
             }
             return err.toString();
         }
         return body.isBlank() ? "HTTP " + statusCode : body;
+    }
+
+    private static String firstRootCause(JsonObject errObj)
+    {
+        JsonElement rcEl = errObj.get("root_cause");
+        if (rcEl == null || !rcEl.isJsonArray() || rcEl.getAsJsonArray().isEmpty()) {
+            return null;
+        }
+        JsonElement first = rcEl.getAsJsonArray().get(0);
+        if (!first.isJsonObject()) {
+            return null;
+        }
+        JsonObject rc = first.getAsJsonObject();
+        JsonElement rcType = rc.get("type");
+        JsonElement rcReason = rc.get("reason");
+        if (rcReason != null && !rcReason.isJsonNull()) {
+            return rcType != null && !rcType.isJsonNull()
+                    ? rcType.getAsString() + ": " + rcReason.getAsString()
+                    : rcReason.getAsString();
+        }
+        return null;
     }
 }

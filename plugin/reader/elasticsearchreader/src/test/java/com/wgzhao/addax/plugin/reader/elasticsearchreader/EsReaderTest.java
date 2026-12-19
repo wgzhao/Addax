@@ -414,7 +414,14 @@ class EsReaderTest
             String body = readBody(ex);
             capturedBodies.add(body);
             if (body.contains("_shard_doc")) {
-                sendJson(ex, 400, "{\"error\":{\"type\":\"search_phase_execution_exception\",\"reason\":\"No mapping found for [_shard_doc] in order to sort on\"}}");
+                // Match real OpenSearch 2.x response where _shard_doc appears in root_cause while
+                // top-level reason is "all shards failed".
+                sendJson(ex, 400, "{"
+                        + "\"error\":{"
+                        + "\"root_cause\":[{\"type\":\"query_shard_exception\",\"reason\":\"No mapping found for [_shard_doc] in order to sort on\"}],"
+                        + "\"type\":\"search_phase_execution_exception\","
+                        + "\"reason\":\"all shards failed\""
+                        + "}}");
             }
             else {
                 JsonObject req = JsonParser.parseString(body).getAsJsonObject();
