@@ -37,6 +37,7 @@ import org.apache.commons.lang3.StringUtils;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -71,7 +72,7 @@ public final class BigQueryClientFactory
     {
         String projectId = conf.getNecessaryValue(BigQueryWriterKey.PROJECT_ID, REQUIRED_VALUE);
         String location = conf.getString(BigQueryWriterKey.LOCATION);
-        String endpoint = conf.getString(BigQueryWriterKey.ENDPOINT);
+        String endpoint = normalizeEndpoint(conf.getString(BigQueryWriterKey.ENDPOINT));
 
         BigQueryOptions.Builder builder = BigQueryOptions.newBuilder()
                 .setProjectId(projectId)
@@ -80,18 +81,68 @@ public final class BigQueryClientFactory
         if (StringUtils.isNotBlank(location)) {
             builder.setLocation(location.trim());
         }
-        if (StringUtils.isNotBlank(endpoint)) {
-            String trimmed = endpoint.trim();
-            builder.setHost(trimmed);
-            builder.setTransportOptions(transportOptionsForEndpoint(trimmed));
+        if (endpoint != null) {
+            builder.setHost(endpoint);
+            builder.setTransportOptions(transportOptionsForEndpoint(endpoint));
         }
         return builder.build().getService();
     }
 
+    /**
+     * Normalize and validate an optional BigQuery endpoint URL.
+     * Prepends {@code http://} when no scheme is provided and verifies scheme, host, and port.
+     *
+     * @param rawEndpoint raw endpoint string from configuration
+     * @return normalized endpoint URL, or {@code null} when blank
+     */
+    static String normalizeEndpoint(String rawEndpoint)
+    {
+        if (StringUtils.isBlank(rawEndpoint)) {
+            return null;
+        }
+        String trimmed = rawEndpoint.trim();
+        String candidate = trimmed.contains("://") ? trimmed : "http://" + trimmed;
+        URI uri;
+        try {
+            uri = URI.create(candidate);
+        }
+        catch (IllegalArgumentException e) {
+            throw AddaxException.asAddaxException(CONFIG_ERROR,
+                    "Invalid BigQuery endpoint '" + rawEndpoint + "': " + e.getMessage(), e);
+        }
+        String scheme = uri.getScheme();
+        if (scheme == null
+                || (!"http".equals(scheme.toLowerCase(Locale.ROOT))
+                && !"https".equals(scheme.toLowerCase(Locale.ROOT)))) {
+            throw AddaxException.asAddaxException(CONFIG_ERROR,
+                    "Invalid BigQuery endpoint '" + rawEndpoint + "': scheme must be http or https.");
+        }
+        if (StringUtils.isBlank(uri.getHost())) {
+            throw AddaxException.asAddaxException(CONFIG_ERROR,
+                    "Invalid BigQuery endpoint '" + rawEndpoint + "': host must not be empty.");
+        }
+        int port = uri.getPort();
+        if (port != -1 && (port < 1 || port > 65535)) {
+            throw AddaxException.asAddaxException(CONFIG_ERROR,
+                    "Invalid BigQuery endpoint '" + rawEndpoint + "': port must be between 1 and 65535.");
+        }
+        try {
+            new GenericUrl(candidate);
+        }
+        catch (IllegalArgumentException e) {
+            throw AddaxException.asAddaxException(CONFIG_ERROR,
+                    "Invalid BigQuery endpoint '" + rawEndpoint + "': " + e.getMessage(), e);
+        }
+        return candidate;
+    }
+
     static HttpTransportOptions transportOptionsForEndpoint(String endpoint)
     {
-        String withScheme = endpoint.contains("://") ? endpoint : "http://" + endpoint;
-        GenericUrl endpointUrl = new GenericUrl(withScheme);
+        String normalized = normalizeEndpoint(endpoint);
+        if (normalized == null) {
+            return HttpTransportOptions.newBuilder().build();
+        }
+        GenericUrl endpointUrl = new GenericUrl(normalized);
         String endpointHost = endpointUrl.getHost();
         int endpointPort = endpointUrl.getPort();
         if (StringUtils.isBlank(endpointHost)) {

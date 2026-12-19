@@ -26,11 +26,17 @@ import com.google.cloud.bigquery.FieldValueList;
 import com.google.cloud.bigquery.LegacySQLTypeName;
 import com.google.cloud.bigquery.StandardSQLTypeName;
 import com.wgzhao.addax.core.element.Column;
+import com.wgzhao.addax.core.element.DateColumn;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.util.Configuration;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.ZoneId;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -73,11 +79,26 @@ class BigQueryReaderTest
     @Test
     void resolveCredentialsUsesNoCredentialsWhenEndpointConfigured()
     {
-        String localEndpoint = "localhost:9050";
+        String localEndpoint = BigQueryClientFactory.normalizeEndpoint("localhost:9050");
         Configuration conf = Configuration.newDefault();
         conf.set(BigQueryKey.PROJECT_ID, "p1");
         conf.set(BigQueryKey.ENDPOINT, localEndpoint);
         assertInstanceOf(NoCredentials.class, BigQueryClientFactory.resolveCredentials(conf, localEndpoint));
+    }
+
+    @Test
+    void normalizeEndpointAddsDefaultHttpSchemeAndRejectsInvalidValues()
+    {
+        assertNull(BigQueryClientFactory.normalizeEndpoint(null));
+        assertNull(BigQueryClientFactory.normalizeEndpoint("   "));
+        assertEquals("http://localhost:9050", BigQueryClientFactory.normalizeEndpoint("localhost:9050"));
+        assertEquals("https://bigquery.googleapis.com",
+                BigQueryClientFactory.normalizeEndpoint("  https://bigquery.googleapis.com  "));
+
+        assertThrows(AddaxException.class, () -> BigQueryClientFactory.normalizeEndpoint("ftp://localhost:9050"));
+        assertThrows(AddaxException.class, () -> BigQueryClientFactory.normalizeEndpoint("http://:9050"));
+        assertThrows(AddaxException.class, () -> BigQueryClientFactory.normalizeEndpoint("http://localhost:99999"));
+        assertThrows(AddaxException.class, () -> BigQueryClientFactory.normalizeEndpoint("://bad"));
     }
 
     @Test
@@ -114,6 +135,37 @@ class BigQueryReaderTest
         Column boolCol = BigQueryReader.convertFieldValue(boolField,
                 FieldValue.of(FieldValue.Attribute.PRIMITIVE, "true"));
         assertTrue(boolCol.asBoolean());
+    }
+
+    @Test
+    void convertFieldValueUsesConfiguredTimeZoneAndPreservesSubSecondNanos()
+    {
+        ZoneId shanghai = ZoneId.of("Asia/Shanghai");
+
+        Field dateField = Field.of("dt", StandardSQLTypeName.DATE);
+        DateColumn dateCol = assertInstanceOf(DateColumn.class, BigQueryReader.convertFieldValue(
+                dateField, FieldValue.of(FieldValue.Attribute.PRIMITIVE, "2024-02-29"), shanghai));
+        assertEquals(DateColumn.DateType.DATE, dateCol.getSubType());
+        assertEquals(LocalDate.of(2024, 2, 29),
+                Instant.ofEpochMilli(dateCol.asLong()).atZone(shanghai).toLocalDate());
+
+        Field timeField = Field.of("tm", StandardSQLTypeName.TIME);
+        DateColumn timeCol = assertInstanceOf(DateColumn.class, BigQueryReader.convertFieldValue(
+                timeField, FieldValue.of(FieldValue.Attribute.PRIMITIVE, "12:34:56.123456"), shanghai));
+        assertEquals(DateColumn.DateType.TIME, timeCol.getSubType());
+        assertEquals(123_456_000L, timeCol.getNanos());
+        assertEquals(6, timeCol.getPrecision());
+        assertEquals(LocalTime.of(12, 34, 56, 123_000_000),
+                Instant.ofEpochMilli(timeCol.asLong()).atZone(shanghai).toLocalTime());
+
+        Field dtField = Field.of("dttm", StandardSQLTypeName.DATETIME);
+        DateColumn dtCol = assertInstanceOf(DateColumn.class, BigQueryReader.convertFieldValue(
+                dtField, FieldValue.of(FieldValue.Attribute.PRIMITIVE, "2024-02-29T12:34:56.654321"), shanghai));
+        assertEquals(DateColumn.DateType.DATETIME, dtCol.getSubType());
+        assertEquals(654_321_000L, dtCol.getNanos());
+        assertEquals(6, dtCol.getPrecision());
+        assertEquals(LocalDateTime.of(2024, 2, 29, 12, 34, 56, 654_000_000),
+                Instant.ofEpochMilli(dtCol.asLong()).atZone(shanghai).toLocalDateTime());
     }
 
     @Test

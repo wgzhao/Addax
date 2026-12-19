@@ -37,6 +37,7 @@ import com.google.cloud.bigquery.TableResult;
 import com.wgzhao.addax.core.element.BoolColumn;
 import com.wgzhao.addax.core.element.BytesColumn;
 import com.wgzhao.addax.core.element.Column;
+import com.wgzhao.addax.core.element.ColumnCast;
 import com.wgzhao.addax.core.element.DateColumn;
 import com.wgzhao.addax.core.element.DoubleColumn;
 import com.wgzhao.addax.core.element.LongColumn;
@@ -54,15 +55,18 @@ import org.slf4j.LoggerFactory;
 import java.sql.Date;
 import java.sql.Time;
 import java.sql.Timestamp;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.TimeZone;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.EXECUTE_FAIL;
@@ -129,6 +133,7 @@ public class BigQueryReader
         private Long maximumBytesBilled;
         private String projectId;
         private String dataset;
+        private ZoneId columnZoneId;
 
         @Override
         public void init()
@@ -144,6 +149,7 @@ public class BigQueryReader
             }
             this.useLegacySql = taskConfig.getBool(BigQueryKey.USE_LEGACY_SQL, false);
             this.maximumBytesBilled = taskConfig.getLong(BigQueryKey.MAXIMUM_BYTES_BILLED);
+            this.columnZoneId = resolveColumnZoneId(taskConfig);
             this.bigQuery = BigQueryClientFactory.createClient(taskConfig);
         }
 
@@ -204,7 +210,7 @@ public class BigQueryReader
                 for (int i = 0; i < fields.size(); i++) {
                     Field field = fields.get(i);
                     FieldValue value = row.get(i);
-                    record.addColumn(convertFieldValue(field, value));
+                    record.addColumn(convertFieldValue(field, value, columnZoneId));
                 }
                 recordSender.sendToWriter(record);
                 rowCount++;
@@ -333,7 +339,23 @@ public class BigQueryReader
         };
     }
 
+    static ZoneId resolveColumnZoneId(Configuration conf)
+    {
+        if (conf != null) {
+            String tz = conf.getString("common.column.timeZone");
+            if (StringUtils.isNotBlank(tz)) {
+                return TimeZone.getTimeZone(tz.trim()).toZoneId();
+            }
+        }
+        return ColumnCast.getTimeZone();
+    }
+
     static Column convertFieldValue(Field field, FieldValue value)
+    {
+        return convertFieldValue(field, value, ColumnCast.getTimeZone());
+    }
+
+    static Column convertFieldValue(Field field, FieldValue value, ZoneId zoneId)
     {
         StandardSQLTypeName type = resolveStandardType(field);
         if (value == null || value.isNull()) {
@@ -343,16 +365,35 @@ public class BigQueryReader
             return new StringColumn(JSON.toJSONString(toPlainJavaObject(field, value)));
         }
 
+        ZoneId effectiveZone = zoneId != null ? zoneId : ColumnCast.getTimeZone();
         return switch (type) {
             case BOOL -> new BoolColumn(value.getBooleanValue());
             case INT64 -> new LongColumn(value.getLongValue());
             case FLOAT64 -> new DoubleColumn(value.getDoubleValue());
             case NUMERIC, BIGNUMERIC -> new DoubleColumn(value.getNumericValue());
             case BYTES -> new BytesColumn(value.getBytesValue());
-            case DATE -> new DateColumn(Date.valueOf(LocalDate.parse(value.getStringValue())));
-            case TIME -> new DateColumn(Time.valueOf(LocalTime.parse(value.getStringValue())));
-            case DATETIME -> new DateColumn(
-                    Timestamp.valueOf(LocalDateTime.parse(value.getStringValue().replace(' ', 'T'))));
+            case DATE -> {
+                LocalDate ld = LocalDate.parse(value.getStringValue());
+                long epochMilli = ld.atStartOfDay(effectiveZone).toInstant().toEpochMilli();
+                yield new DateColumn(new Date(epochMilli));
+            }
+            case TIME -> {
+                LocalTime lt = LocalTime.parse(value.getStringValue());
+                long epochMilli = LocalDate.of(1970, 1, 1).atTime(lt).atZone(effectiveZone).toInstant().toEpochMilli();
+                int nanos = lt.getNano();
+                int jdbcPrecision = nanos > 0 ? 17 : 10;
+                yield new DateColumn(new Time(epochMilli), nanos, jdbcPrecision);
+            }
+            case DATETIME -> {
+                LocalDateTime ldt = LocalDateTime.parse(value.getStringValue().replace(' ', 'T'));
+                Instant instant = ldt.atZone(effectiveZone).toInstant();
+                DateColumn col = new DateColumn(new Timestamp(instant.toEpochMilli()));
+                if (ldt.getNano() > 0) {
+                    col.setNanos(ldt.getNano());
+                    col.setPrecision(6);
+                }
+                yield col;
+            }
             case TIMESTAMP -> new TimestampColumn(Timestamp.from(value.getTimestampInstant()));
             default -> new StringColumn(value.getStringValue());
         };

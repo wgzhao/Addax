@@ -65,6 +65,19 @@ public final class ColumnCast
     {
         return BytesCast.asString(column);
     }
+
+    /**
+     * Returns the configured Addax column timezone (from {@code common.column.timeZone}),
+     * defaulting to {@code GMT+8} when {@link #bind(Configuration)} has not been invoked.
+     *
+     * @return the active column {@link ZoneId}
+     */
+    public static ZoneId getTimeZone()
+    {
+        return DateCast.timeZoner != null
+                ? DateCast.timeZoner
+                : TimeZone.getTimeZone("GMT+8").toZoneId();
+    }
 }
 
 class StringCast

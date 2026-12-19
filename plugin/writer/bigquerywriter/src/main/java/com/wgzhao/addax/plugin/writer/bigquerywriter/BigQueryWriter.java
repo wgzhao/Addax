@@ -29,6 +29,7 @@ import com.google.cloud.bigquery.FieldList;
 import com.google.cloud.bigquery.FormatOptions;
 import com.google.cloud.bigquery.JobId;
 import com.google.cloud.bigquery.JobInfo;
+import com.google.cloud.bigquery.JobStatus;
 import com.google.cloud.bigquery.QueryJobConfiguration;
 import com.google.cloud.bigquery.Schema;
 import com.google.cloud.bigquery.StandardSQLTypeName;
@@ -36,14 +37,19 @@ import com.google.cloud.bigquery.Table;
 import com.google.cloud.bigquery.TableDataWriteChannel;
 import com.google.cloud.bigquery.TableDefinition;
 import com.google.cloud.bigquery.TableId;
+import com.google.cloud.bigquery.TableResult;
 import com.google.cloud.bigquery.WriteChannelConfiguration;
 import com.wgzhao.addax.core.element.Column;
+import com.wgzhao.addax.core.element.ColumnCast;
 import com.wgzhao.addax.core.element.DateColumn;
 import com.wgzhao.addax.core.element.Record;
+import com.wgzhao.addax.core.element.StringColumn;
 import com.wgzhao.addax.core.element.TimestampColumn;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordReceiver;
+import com.wgzhao.addax.core.plugin.TaskPluginCollector;
 import com.wgzhao.addax.core.spi.Writer;
+import com.wgzhao.addax.core.transport.record.DefaultRecord;
 import com.wgzhao.addax.core.util.Configuration;
 import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
@@ -55,7 +61,9 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.time.Instant;
-import java.time.ZoneOffset;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -64,6 +72,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.TimeZone;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.EXECUTE_FAIL;
@@ -77,12 +86,11 @@ import static com.wgzhao.addax.core.spi.ErrorCode.REQUIRED_VALUE;
 public class BigQueryWriter
         extends Writer
 {
-    private static final DateTimeFormatter DATE_FMT =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd").withZone(ZoneOffset.UTC);
-    private static final DateTimeFormatter TIME_FMT =
-            DateTimeFormatter.ofPattern("HH:mm:ss.SSSSSS").withZone(ZoneOffset.UTC);
-    private static final DateTimeFormatter DATETIME_FMT =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSSSSS").withZone(ZoneOffset.UTC);
+    private static final Logger LOG = LoggerFactory.getLogger(BigQueryWriter.class);
+
+    private static final DateTimeFormatter DATE_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd");
+    private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm:ss.SSSSSS");
+    private static final DateTimeFormatter DATETIME_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSSSSS");
 
     /**
      * Job lifecycle implementation for BigQueryWriter.
@@ -127,6 +135,10 @@ public class BigQueryWriter
                 LOG.info("writeMode=truncate: executing {}", truncateSql);
                 executeSql(bigQuery, originalConfig, projectId, dataset, truncateSql);
             }
+            else if ("empty".equals(writeMode)) {
+                LOG.info("writeMode=empty: verifying target table `{}.{}.{}` is empty", projectId, dataset, table);
+                assertTableEmpty(bigQuery, originalConfig, projectId, dataset, table);
+            }
         }
 
         @Override
@@ -166,7 +178,7 @@ public class BigQueryWriter
         private TableId tableId;
         private List<String> columns;
         private List<Field> targetFields;
-        private String writeMode;
+        private ZoneId columnZoneId;
         private int batchSize;
         private long batchByteSize;
         private int maxBadRecords;
@@ -186,7 +198,8 @@ public class BigQueryWriter
             String table = taskConfig.getNecessaryValue(BigQueryWriterKey.TABLE, REQUIRED_VALUE).trim();
 
             this.tableId = TableId.of(projectId, dataset, table);
-            this.writeMode = normalizeWriteMode(taskConfig.getString(BigQueryWriterKey.WRITE_MODE, "append"));
+            normalizeWriteMode(taskConfig.getString(BigQueryWriterKey.WRITE_MODE, "append"));
+            this.columnZoneId = resolveColumnZoneId(taskConfig);
             this.batchSize = taskConfig.getInt(BigQueryWriterKey.BATCH_SIZE, BigQueryWriterKey.DEFAULT_BATCH_SIZE);
             this.batchByteSize = taskConfig.getLong(BigQueryWriterKey.BATCH_BYTE_SIZE,
                     BigQueryWriterKey.DEFAULT_BATCH_BYTE_SIZE);
@@ -274,7 +287,14 @@ public class BigQueryWriter
                                     "The number of columns(%d) in the record does not match the number of columns(%d) in the configuration",
                                     record.getColumnNumber(), columns.size()));
                 }
-                byte[] line = encodeRecordToNdjson(record, columns, targetFields);
+                byte[] line;
+                try {
+                    line = encodeRecordToNdjson(record, columns, targetFields, columnZoneId);
+                }
+                catch (Exception e) {
+                    getTaskPluginCollector().collectDirtyRecord(record, e);
+                    continue;
+                }
                 buffer.writeBytes(line);
                 buffer.write('\n');
                 bufferedRows++;
@@ -305,13 +325,11 @@ public class BigQueryWriter
             byte[] payload = buffer.toByteArray();
             int rowsInBatch = bufferedRows;
 
-            JobInfo.WriteDisposition disposition = ("empty".equals(writeMode) && batchesFlushed == 0)
-                    ? JobInfo.WriteDisposition.WRITE_EMPTY
-                    : JobInfo.WriteDisposition.WRITE_APPEND;
-
+            // Preconditions for writeMode=truncate and writeMode=empty are enforced once in
+            // Job.prepare() so concurrent task channels never race on WRITE_EMPTY.
             WriteChannelConfiguration writeConfig = WriteChannelConfiguration.newBuilder(tableId)
                     .setFormatOptions(FormatOptions.json())
-                    .setWriteDisposition(disposition)
+                    .setWriteDisposition(JobInfo.WriteDisposition.WRITE_APPEND)
                     .setMaxBadRecords(maxBadRecords)
                     .setIgnoreUnknownValues(ignoreUnknownValues)
                     .build();
@@ -348,11 +366,7 @@ public class BigQueryWriter
                 throw AddaxException.asAddaxException(EXECUTE_FAIL,
                         "BigQuery Load Job disappeared before completion for " + tableId);
             }
-            BigQueryError error = loadJob.getStatus() != null ? loadJob.getStatus().getError() : null;
-            if (error != null) {
-                throw AddaxException.asAddaxException(EXECUTE_FAIL,
-                        "BigQuery Load Job failed: " + error.getMessage());
-            }
+            handleLoadJobStatus(loadJob.getStatus(), getTaskPluginCollector(), tableId);
 
             totalRowsWritten += rowsInBatch;
             batchesFlushed++;
@@ -379,13 +393,119 @@ public class BigQueryWriter
         };
     }
 
+    static ZoneId resolveColumnZoneId(Configuration conf)
+    {
+        if (conf != null) {
+            String tz = conf.getString("common.column.timeZone");
+            if (StringUtils.isNotBlank(tz)) {
+                return TimeZone.getTimeZone(tz.trim()).toZoneId();
+            }
+        }
+        return ColumnCast.getTimeZone();
+    }
+
+    static void handleLoadJobStatus(JobStatus status, TaskPluginCollector collector, TableId tableId)
+    {
+        if (status == null) {
+            return;
+        }
+        handleLoadJobErrors(status.getError(), status.getExecutionErrors(), collector, tableId);
+    }
+
+    static void handleLoadJobErrors(BigQueryError error, List<BigQueryError> rowErrors,
+            TaskPluginCollector collector, TableId tableId)
+    {
+        if (error != null) {
+            throw AddaxException.asAddaxException(EXECUTE_FAIL,
+                    "BigQuery Load Job failed for " + tableId + ": " + formatBigQueryError(error));
+        }
+        // When maxBadRecords > 0, BigQuery may complete the Load Job while reporting skipped
+        // bad rows in status.errors. Surface each error via TaskPluginCollector so Addax's
+        // setting.errorLimit tracks server-side bad rows consistently with client-side ones.
+        if (rowErrors != null && !rowErrors.isEmpty()) {
+            for (BigQueryError rowError : rowErrors) {
+                String message = formatBigQueryError(rowError);
+                LOG.warn("BigQuery Load Job reported bad row for {}: {}", tableId, message);
+                if (collector != null) {
+                    Record dirty = new DefaultRecord();
+                    dirty.addColumn(new StringColumn(message));
+                    collector.collectDirtyRecord(dirty, message);
+                }
+            }
+        }
+    }
+
+    private static String formatBigQueryError(BigQueryError error)
+    {
+        if (error == null) {
+            return "unknown error";
+        }
+        StringBuilder sb = new StringBuilder();
+        if (StringUtils.isNotBlank(error.getReason())) {
+            sb.append('[').append(error.getReason()).append("] ");
+        }
+        if (StringUtils.isNotBlank(error.getLocation())) {
+            sb.append('(').append(error.getLocation()).append(") ");
+        }
+        sb.append(StringUtils.defaultIfBlank(error.getMessage(), "unknown error"));
+        return sb.toString();
+    }
+
+    static void assertTableEmpty(BigQuery bigQuery, Configuration conf,
+            String projectId, String dataset, String table)
+    {
+        String checkSql = String.format("SELECT 1 FROM `%s.%s.%s` LIMIT 1", projectId, dataset, table);
+        QueryJobConfiguration queryConfig = QueryJobConfiguration.newBuilder(checkSql)
+                .setUseLegacySql(false)
+                .setDefaultDataset(DatasetId.of(projectId, dataset))
+                .build();
+        JobId jobId = BigQueryClientFactory.buildJobId(conf);
+        com.google.cloud.bigquery.Job job = bigQuery.create(JobInfo.of(jobId, queryConfig));
+        try {
+            job = job.waitFor();
+        }
+        catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw AddaxException.asAddaxException(EXECUTE_FAIL,
+                    "Interrupted while checking emptiness of BigQuery table: " + checkSql, e);
+        }
+        if (job == null) {
+            throw AddaxException.asAddaxException(EXECUTE_FAIL,
+                    "BigQuery emptiness check job disappeared: " + checkSql);
+        }
+        BigQueryError error = job.getStatus() != null ? job.getStatus().getError() : null;
+        if (error != null) {
+            throw AddaxException.asAddaxException(EXECUTE_FAIL,
+                    "BigQuery emptiness check failed (" + checkSql + "): " + error.getMessage());
+        }
+        TableResult result;
+        try {
+            result = job.getQueryResults(BigQuery.QueryResultsOption.pageSize(1));
+        }
+        catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw AddaxException.asAddaxException(EXECUTE_FAIL,
+                    "Interrupted while reading emptiness check results for " + table, e);
+        }
+        if (result != null && result.iterateAll().iterator().hasNext()) {
+            throw AddaxException.asAddaxException(EXECUTE_FAIL,
+                    String.format("writeMode=empty requires target BigQuery table `%s.%s.%s` to be empty, "
+                            + "but it already contains rows.", projectId, dataset, table));
+        }
+    }
+
     static byte[] encodeRecordToNdjson(Record record, List<String> columns, List<Field> targetFields)
+    {
+        return encodeRecordToNdjson(record, columns, targetFields, ColumnCast.getTimeZone());
+    }
+
+    static byte[] encodeRecordToNdjson(Record record, List<String> columns, List<Field> targetFields, ZoneId zoneId)
     {
         Map<String, Object> row = new LinkedHashMap<>(columns.size() * 2);
         for (int i = 0; i < columns.size(); i++) {
             Column col = record.getColumn(i);
             Field field = targetFields.get(i);
-            row.put(columns.get(i), convertColumnValue(col, field));
+            row.put(columns.get(i), convertColumnValue(col, field, zoneId));
         }
         return JSON.toJSONString(row, JSONWriter.Feature.WriteMapNullValue).getBytes(StandardCharsets.UTF_8);
     }
@@ -424,9 +544,15 @@ public class BigQueryWriter
 
     static Object convertColumnValue(Column col, Field field)
     {
+        return convertColumnValue(col, field, ColumnCast.getTimeZone());
+    }
+
+    static Object convertColumnValue(Column col, Field field, ZoneId zoneId)
+    {
         if (col == null || col.getRawData() == null) {
             return null;
         }
+        ZoneId effectiveZone = zoneId != null ? zoneId : ColumnCast.getTimeZone();
         StandardSQLTypeName type = resolveStandardType(field);
         if (field.getMode() == Field.Mode.REPEATED || type == StandardSQLTypeName.STRUCT) {
             String raw = col.asString();
@@ -442,41 +568,65 @@ public class BigQueryWriter
             case FLOAT64 -> col.asDouble();
             case NUMERIC, BIGNUMERIC -> col.asBigDecimal().toPlainString();
             case BYTES -> Base64.getEncoder().encodeToString(col.asBytes());
-            case DATE -> formatDateColumn(col);
-            case TIME -> formatTimeColumn(col);
-            case DATETIME -> formatDateTimeColumn(col);
+            case DATE -> formatDateColumn(col, effectiveZone);
+            case TIME -> formatTimeColumn(col, effectiveZone);
+            case DATETIME -> formatDateTimeColumn(col, effectiveZone);
             case TIMESTAMP -> formatTimestampColumn(col);
             default -> col.asString();
         };
     }
 
-    private static String formatDateColumn(Column col)
-    {
-        if (col instanceof DateColumn || col instanceof TimestampColumn) {
-            Date date = col.asDate();
-            return date == null ? null : DATE_FMT.format(date.toInstant());
-        }
-        return col.asString();
-    }
-
-    private static String formatTimeColumn(Column col)
-    {
-        if (col instanceof DateColumn || col instanceof TimestampColumn) {
-            Date date = col.asDate();
-            return date == null ? null : TIME_FMT.format(date.toInstant());
-        }
-        return col.asString();
-    }
-
-    private static String formatDateTimeColumn(Column col)
+    private static String formatDateColumn(Column col, ZoneId zoneId)
     {
         if (col instanceof TimestampColumn tsCol) {
             Timestamp ts = tsCol.asTimestamp();
-            return ts == null ? null : DATETIME_FMT.format(ts.toInstant());
+            return ts == null ? null : DATE_FMT.format(ts.toInstant().atZone(zoneId).toLocalDate());
         }
         if (col instanceof DateColumn) {
             Date date = col.asDate();
-            return date == null ? null : DATETIME_FMT.format(date.toInstant());
+            return date == null ? null : DATE_FMT.format(date.toInstant().atZone(zoneId).toLocalDate());
+        }
+        return col.asString();
+    }
+
+    private static String formatTimeColumn(Column col, ZoneId zoneId)
+    {
+        if (col instanceof TimestampColumn tsCol) {
+            Timestamp ts = tsCol.asTimestamp();
+            return ts == null ? null : TIME_FMT.format(ts.toInstant().atZone(zoneId).toLocalTime());
+        }
+        if (col instanceof DateColumn dateCol) {
+            Long millis = dateCol.asLong();
+            if (millis == null) {
+                return null;
+            }
+            LocalTime lt = Instant.ofEpochMilli(millis).atZone(zoneId).toLocalTime();
+            long nanos = dateCol.getNanos();
+            if (nanos > 0) {
+                lt = lt.withNano((int) nanos);
+            }
+            return TIME_FMT.format(lt);
+        }
+        return col.asString();
+    }
+
+    private static String formatDateTimeColumn(Column col, ZoneId zoneId)
+    {
+        if (col instanceof TimestampColumn tsCol) {
+            Timestamp ts = tsCol.asTimestamp();
+            return ts == null ? null : DATETIME_FMT.format(ts.toInstant().atZone(zoneId).toLocalDateTime());
+        }
+        if (col instanceof DateColumn dateCol) {
+            Long millis = dateCol.asLong();
+            if (millis == null) {
+                return null;
+            }
+            LocalDateTime ldt = Instant.ofEpochMilli(millis).atZone(zoneId).toLocalDateTime();
+            long nanos = dateCol.getNanos();
+            if (nanos > 0) {
+                ldt = ldt.withNano((int) nanos);
+            }
+            return DATETIME_FMT.format(ldt);
         }
         return col.asString();
     }
