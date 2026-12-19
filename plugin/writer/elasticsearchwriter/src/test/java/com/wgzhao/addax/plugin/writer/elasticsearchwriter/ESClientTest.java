@@ -82,6 +82,52 @@ class ESClientTest
 
         assertThrows(AddaxException.class, () -> ESClient.resolveAuthHeader("u", "", "", ""));
         assertThrows(AddaxException.class, () -> ESClient.resolveAuthHeader("u", "p", "id:k", ""));
+
+        // Embedded userinfo must be rejected with credentials redacted from the error message.
+        AddaxException userInfoErr = assertThrows(AddaxException.class,
+                () -> ESClient.parseEndpoints("https://bob:top-secret@os.example.com:9200/os"));
+        assertFalse(userInfoErr.getMessage().contains("top-secret"), userInfoErr.getMessage());
+        assertFalse(userInfoErr.getMessage().contains("bob"), userInfoErr.getMessage());
+        assertTrue(userInfoErr.getMessage().contains("username"), userInfoErr.getMessage());
+    }
+
+    @Test
+    void testEsResponseBulkValidationAndConciseErrorSummary()
+    {
+        // 2xx non-JSON / HTML proxy page must NOT be treated as bulk success
+        EsResponse htmlResp = new EsResponse(200, "<html><body>SSO Login Required</body></html>");
+        assertFalse(htmlResp.isBulkSucceeded());
+        assertFalse(htmlResp.isBulkResult());
+        assertTrue(htmlResp.getErrorMessage().contains("unexpected non-bulk response"));
+
+        EsResponse empty200 = new EsResponse(200, "");
+        assertFalse(empty200.isBulkSucceeded());
+        assertTrue(empty200.getErrorMessage().contains("unexpected empty non-bulk response"));
+
+        // Partial bulk failure error message must be a concise summary, not the full raw payload
+        StringBuilder hugeBulk = new StringBuilder("{\"took\":12,\"errors\":true,\"items\":[");
+        for (int i = 0; i < 50; i++) {
+            if (i > 0) {
+                hugeBulk.append(',');
+            }
+            if (i == 5 || i == 25) {
+                hugeBulk.append("{\"index\":{\"_index\":\"orders\",\"_id\":\"doc-").append(i)
+                        .append("\",\"status\":400,\"error\":{\"type\":\"mapper_parsing_exception\",\"reason\":\"bad field\"}}}");
+            }
+            else {
+                hugeBulk.append("{\"index\":{\"_index\":\"orders\",\"_id\":\"doc-").append(i)
+                        .append("\",\"status\":201,\"result\":\"created\"}}");
+            }
+        }
+        hugeBulk.append("]}");
+        EsResponse partial = new EsResponse(200, hugeBulk.toString());
+        assertFalse(partial.isBulkSucceeded());
+        assertTrue(partial.isBulkResult());
+        String summary = partial.getErrorMessage();
+        assertTrue(summary.contains("2/50 item(s) failed"), summary);
+        assertTrue(summary.contains("doc-5"), summary);
+        assertTrue(summary.contains("mapper_parsing_exception"), summary);
+        assertFalse(summary.contains("doc-49"), "summary must not dump the full bulk response body");
     }
 
     @Test

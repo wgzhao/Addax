@@ -41,6 +41,8 @@ public class EsResponse
         }
     }
 
+    private static final int MAX_RAW_ERROR_LENGTH = 512;
+
     private final int statusCode;
     private final String body;
     private boolean jsonParsed;
@@ -67,14 +69,18 @@ public class EsResponse
         return statusCode >= 200 && statusCode < 300;
     }
 
-    /** Returns true when a {@code /_bulk} HTTP response is 2xx and reports {@code errors: false}. */
+    /**
+     * Returns true only when a {@code /_bulk} HTTP response is 2xx, parses as a bulk JSON body
+     * containing {@code items}, and reports {@code errors: false}. Non-JSON 2xx responses (such as
+     * reverse-proxy HTML pages) are rejected so they cannot be mistaken for successful writes.
+     */
     public boolean isBulkSucceeded()
     {
-        if (!isSucceeded()) {
+        if (!isSucceeded() || !isBulkResult()) {
             return false;
         }
         JSONObject obj = getJsonObject();
-        return obj == null || !Boolean.TRUE.equals(obj.getBoolean("errors"));
+        return !Boolean.TRUE.equals(obj.getBoolean("errors"));
     }
 
     public boolean isBulkResult()
@@ -150,14 +156,50 @@ public class EsResponse
 
     public String getErrorMessage()
     {
-        if (isSucceeded() && !isBulkResult()) {
-            return null;
+        if (isSucceeded()) {
+            if (!isBulkResult()) {
+                return body.isBlank()
+                        ? "unexpected empty non-bulk response (HTTP " + statusCode + ")"
+                        : "unexpected non-bulk response (HTTP " + statusCode + "): " + truncate(body);
+            }
+            if (isBulkSucceeded()) {
+                return null;
+            }
+            return summarizeBulkFailure();
         }
         JSONObject obj = getJsonObject();
         if (obj != null && obj.containsKey("error")) {
             return formatError(obj.get("error"));
         }
-        return body.isBlank() ? "HTTP " + statusCode : body;
+        return body.isBlank() ? "HTTP " + statusCode : truncate(body);
+    }
+
+    private String summarizeBulkFailure()
+    {
+        List<BulkItem> items = getBulkItems();
+        int failedCount = 0;
+        BulkItem firstFailed = null;
+        for (BulkItem item : items) {
+            if (item.isFailed()) {
+                failedCount++;
+                if (firstFailed == null) {
+                    firstFailed = item;
+                }
+            }
+        }
+        if (firstFailed == null) {
+            return String.format("bulk reported errors=true with %d item(s)", items.size());
+        }
+        return String.format("bulk partial failure: %d/%d item(s) failed; first error [index=%s, id=%s, status=%d, error=%s]",
+                failedCount, items.size(), firstFailed.index(), firstFailed.id(), firstFailed.status(), firstFailed.error());
+    }
+
+    private static String truncate(String text)
+    {
+        if (text.length() <= MAX_RAW_ERROR_LENGTH) {
+            return text;
+        }
+        return text.substring(0, MAX_RAW_ERROR_LENGTH) + "...(truncated)";
     }
 
     public int getStatus()

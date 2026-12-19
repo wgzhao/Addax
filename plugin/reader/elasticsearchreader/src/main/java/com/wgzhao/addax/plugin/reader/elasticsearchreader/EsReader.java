@@ -378,20 +378,13 @@ public class EsReader
                 throw AddaxException.asAddaxException(EXECUTE_FAIL, e);
             }
 
-            JsonObject baseBody = parsePitQueryBody(this.query);
+            JsonObject baseBody = preparePitQueryBody(this.query, true);
             long total = 0;
             long pages = 0;
             JsonArray searchAfter = null;
             try {
                 while (true) {
-                    JsonObject pageBody = baseBody.deepCopy();
-                    JsonObject pitObj = new JsonObject();
-                    pitObj.addProperty("id", pitSession.id());
-                    pitObj.addProperty("keep_alive", this.pit);
-                    pageBody.add("pit", pitObj);
-                    if (searchAfter != null) {
-                        pageBody.add("search_after", searchAfter);
-                    }
+                    JsonObject pageBody = buildPitPageBody(baseBody, pitSession.id(), this.pit, searchAfter);
 
                     queryPerfRecord.start();
                     EsResponse page;
@@ -402,6 +395,24 @@ public class EsReader
                         throw AddaxException.asAddaxException(EXECUTE_FAIL, e);
                     }
                     queryPerfRecord.end();
+
+                    // OpenSearch < 3.3 does not support explicit _shard_doc sorting and returns
+                    // HTTP 400 "No mapping found for [_shard_doc]"; fall back once on page 1.
+                    if (pages == 0 && !page.isSucceeded() && isUnsupportedShardDocError(pitSession, page)) {
+                        log.warn("OpenSearch cluster rejected _shard_doc sort (expected on OpenSearch < 3.3); "
+                                + "retrying PIT query without _shard_doc tiebreaker");
+                        baseBody = preparePitQueryBody(this.query, false);
+                        pageBody = buildPitPageBody(baseBody, pitSession.id(), this.pit, null);
+                        queryPerfRecord.start();
+                        try {
+                            page = esClient.searchWithPit(pageBody.toString(), searchType, headers, column);
+                        }
+                        catch (Exception e) {
+                            throw AddaxException.asAddaxException(EXECUTE_FAIL, e);
+                        }
+                        queryPerfRecord.end();
+                    }
+
                     checkSucceeded(page, "pit search");
 
                     String updatedPitId = pitIdOf(page);
@@ -429,7 +440,37 @@ public class EsReader
             log.info("index[{}] read finished: {} records in {} pit pages", index, total, pages);
         }
 
-        private static JsonObject parsePitQueryBody(String rawQuery)
+        private static JsonObject buildPitPageBody(JsonObject baseBody, String pitId, String keepAlive, JsonArray searchAfter)
+        {
+            JsonObject pageBody = baseBody.deepCopy();
+            JsonObject pitObj = new JsonObject();
+            pitObj.addProperty("id", pitId);
+            pitObj.addProperty("keep_alive", keepAlive);
+            pageBody.add("pit", pitObj);
+            if (searchAfter != null) {
+                pageBody.add("search_after", searchAfter);
+            }
+            return pageBody;
+        }
+
+        private static boolean isUnsupportedShardDocError(ESClient.PitSession pitSession, EsResponse page)
+        {
+            if (!pitSession.openSearch() || page.getStatusCode() != 400) {
+                return false;
+            }
+            String err = page.getErrorMessage();
+            return err != null && err.contains("_shard_doc");
+        }
+
+        /**
+         * Prepares a PIT search body with a deterministic sort order for {@code search_after}.
+         *
+         * <p>Normalizes user-supplied {@code sort} (string, single object, or array) into a JSON array.
+         * When {@code useShardDocTiebreaker} is true (Elasticsearch 7.10+/8/9 and OpenSearch 3.3+),
+         * upgrades {@code _doc} to {@code _shard_doc} (avoiding redundant/conflicting doc-order sorts)
+         * and appends {@code {"_shard_doc": "asc"}} if {@code _shard_doc} is not already present.
+         */
+        static JsonObject preparePitQueryBody(String rawQuery, boolean useShardDocTiebreaker)
         {
             JsonObject body;
             if (StringUtils.isBlank(rawQuery)) {
@@ -449,16 +490,88 @@ public class EsReader
                             "search query body must be valid JSON when pit is enabled: " + e.getMessage(), e);
                 }
             }
-            // PIT pagination with search_after requires a deterministic sort order; default to
-            // _shard_doc ascending when the user did not specify one.
-            if (!body.has("sort") || body.get("sort").isJsonNull()) {
+
+            JsonElement rawSort = body.get("sort");
+            if (rawSort == null || rawSort.isJsonNull()) {
                 JsonArray defaultSort = new JsonArray();
-                JsonObject shardDoc = new JsonObject();
-                shardDoc.addProperty("_shard_doc", "asc");
-                defaultSort.add(shardDoc);
+                JsonObject tiebreaker = new JsonObject();
+                tiebreaker.addProperty(useShardDocTiebreaker ? "_shard_doc" : "_doc", "asc");
+                defaultSort.add(tiebreaker);
                 body.add("sort", defaultSort);
+                return body;
             }
+
+            JsonArray normalized = normalizeSortArray(rawSort);
+            if (!useShardDocTiebreaker) {
+                body.add("sort", normalized);
+                return body;
+            }
+
+            boolean hasShardDoc = containsSortField(normalized, "_shard_doc");
+            JsonElement upgradedShardDocSpec = null;
+            JsonArray rewritten = new JsonArray();
+            for (JsonElement item : normalized) {
+                if (item.isJsonPrimitive() && item.getAsJsonPrimitive().isString()
+                        && "_doc".equals(item.getAsString())) {
+                    // _shard_doc is the PIT-safe cross-shard replacement for _doc and must be last.
+                    if (!hasShardDoc && upgradedShardDocSpec == null) {
+                        upgradedShardDocSpec = new JsonPrimitive("asc");
+                    }
+                }
+                else if (item.isJsonObject() && item.getAsJsonObject().has("_doc")) {
+                    JsonObject obj = item.getAsJsonObject().deepCopy();
+                    JsonElement docSpec = obj.remove("_doc");
+                    if (!obj.isEmpty()) {
+                        rewritten.add(obj);
+                    }
+                    if (!hasShardDoc && upgradedShardDocSpec == null) {
+                        upgradedShardDocSpec = docSpec.isJsonNull() ? new JsonPrimitive("asc") : docSpec;
+                    }
+                }
+                else {
+                    rewritten.add(item);
+                }
+            }
+
+            if (!hasShardDoc) {
+                JsonObject shardDoc = new JsonObject();
+                shardDoc.add("_shard_doc", upgradedShardDocSpec != null ? upgradedShardDocSpec : new JsonPrimitive("asc"));
+                rewritten.add(shardDoc);
+            }
+            body.add("sort", rewritten);
             return body;
+        }
+
+        private static JsonArray normalizeSortArray(JsonElement rawSort)
+        {
+            JsonArray result = new JsonArray();
+            if (rawSort.isJsonArray()) {
+                for (JsonElement elem : rawSort.getAsJsonArray()) {
+                    result.add(elem.deepCopy());
+                }
+            }
+            else if (rawSort.isJsonObject() || (rawSort.isJsonPrimitive() && rawSort.getAsJsonPrimitive().isString())) {
+                result.add(rawSort.deepCopy());
+            }
+            else {
+                throw AddaxException.asAddaxException(ILLEGAL_VALUE,
+                        "sort in search body must be a string, object, or array when pit is enabled");
+            }
+            return result;
+        }
+
+        private static boolean containsSortField(JsonArray sortArray, String fieldName)
+        {
+            for (JsonElement elem : sortArray) {
+                if (elem.isJsonPrimitive() && elem.getAsJsonPrimitive().isString()
+                        && fieldName.equals(elem.getAsString())) {
+                    return true;
+                }
+                if (elem.isJsonObject() && elem.getAsJsonObject().has(fieldName)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private static String pitIdOf(EsResponse result)

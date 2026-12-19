@@ -312,6 +312,8 @@ Each Tier 1 case runs in an isolated CI matrix leg with its own modular service 
 | 400_clickhouse_roundtrip | clickhouse | txtfilereader + clickhousereader | clickhousewriter + txtfilewriter | `Int64` (>32-bit), `Decimal(10,2)`, `Date`/`DateTime`, `splitPk`, `where` |
 | 410_mongodb_roundtrip | mongodb | txtfilereader + mongodbreader | mongodbwriter + txtfilewriter | `preSql` drop, `insert`, `update(id)`, arrays, nested JSON, date, constant column |
 | 420_elasticsearch_roundtrip | elasticsearch | txtfilereader + elasticsearchreader | elasticsearchwriter + txtfilewriter | `_id` + typed mappings, array/object, `batchSize` scroll pagination, filtered search |
+| 421_opensearch_roundtrip | opensearch | txtfilereader + elasticsearchreader | elasticsearchwriter + txtfilewriter | OpenSearch 2.x typeless mappings, exclusive alias, scroll pagination, OpenSearch PIT (`/_search/point_in_time`) + `search_after` |
+| 422_elasticsearch8_roundtrip | elasticsearch8 | txtfilereader + elasticsearchreader | elasticsearchwriter + txtfilewriter | Elasticsearch 8.x typeless mappings, `_source_includes`, exclusive alias, scroll pagination, ES PIT (`/_pit`) + `_shard_doc` tiebreaker + `search_after` |
 | 430_sftp_roundtrip | sftp | txtfilereader + ftpreader | ftpwriter + txtfilewriter | SFTP plain CSV (`header`/`skipHeader`) and `gzip` compressed round-trip (`column: ["*"]`) |
 | 440_s3_roundtrip | s3 | txtfilereader + s3reader | s3writer + txtfilewriter | path-style S3 API (RustFS), multi-channel write (`part_<uuid>.csv`), wildcard read (`part_*.csv`) |
 

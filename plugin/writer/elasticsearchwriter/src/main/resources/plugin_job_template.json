@@ -2,6 +2,12 @@
   "name": "elasticsearchwriter",
   "parameter": {
     "endpoint": "http://localhost:9200",
+    "username": "",
+    "password": "",
+    "apiKey": "",
+    "bearerToken": "",
+    "headers": {},
+    "sslVerify": true,
     "index": "test-1",
     "cleanup": true,
     "settings": {
@@ -67,9 +73,7 @@
       },
       {
         "name": "col_geo_shape",
-        "type": "geo_shape",
-        "tree": "quadtree",
-        "precision": "10m"
+        "type": "geo_shape"
       }
     ]
   }

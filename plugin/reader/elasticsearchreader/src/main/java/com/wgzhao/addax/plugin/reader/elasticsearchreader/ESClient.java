@@ -475,6 +475,9 @@ public class ESClient
                 endpoints.set(List.copyOf(discovered));
                 log.info("node discovery updated endpoints to {}", discovered);
             }
+            else {
+                log.warn("node discovery via /_nodes/http returned no usable addresses, keeping existing endpoints");
+            }
         }
         catch (Exception e) {
             log.warn("node discovery failed, keeping existing endpoints: {}", e.getMessage());
@@ -535,6 +538,11 @@ public class ESClient
             throw AddaxException.asAddaxException(ILLEGAL_VALUE,
                     String.format("Invalid endpoint URI [%s]: %s", raw, e.getMessage()));
         }
+        if (uri.getRawUserInfo() != null) {
+            throw AddaxException.asAddaxException(CONFIG_ERROR,
+                    String.format("Endpoint [%s] must not contain embedded credentials (userinfo); configure [username]/[password] (or [accessId]/[accessKey]) instead",
+                            redactUserInfo(uri)));
+        }
         if (uri.getHost() == null || (!"http".equalsIgnoreCase(uri.getScheme()) && !"https".equalsIgnoreCase(uri.getScheme()))) {
             throw AddaxException.asAddaxException(ILLEGAL_VALUE,
                     String.format("Endpoint must be an absolute http(s) URL, but got [%s]", raw));
@@ -553,6 +561,25 @@ public class ESClient
             }
         }
         return uri;
+    }
+
+    private static String redactUserInfo(URI uri)
+    {
+        StringBuilder sb = new StringBuilder();
+        if (uri.getScheme() != null) {
+            sb.append(uri.getScheme()).append("://");
+        }
+        sb.append("***@");
+        if (uri.getHost() != null) {
+            sb.append(uri.getHost());
+        }
+        if (uri.getPort() >= 0) {
+            sb.append(':').append(uri.getPort());
+        }
+        if (uri.getRawPath() != null) {
+            sb.append(uri.getRawPath());
+        }
+        return sb.toString();
     }
 
     private static URI buildRequestUri(URI base, String path, String queryParams)

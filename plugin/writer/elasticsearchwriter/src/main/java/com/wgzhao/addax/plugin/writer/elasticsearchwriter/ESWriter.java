@@ -523,6 +523,13 @@ public class ESWriter
                         throw new RetryableBulkException(firstRetryableError);
                     }
 
+                    if (resp.isSucceeded()) {
+                        // A 2xx response without a valid bulk JSON body (e.g. proxy HTML page)
+                        // must not be mistaken for a successful write.
+                        throw new RetryableBulkException(String.format(
+                                "status:[%d], error: %s", resp.getStatusCode(), resp.getErrorMessage()));
+                    }
+
                     int status = resp.getStatus();
                     if (status == 429) {
                         log.warn("elasticsearch/opensearch is overloaded ({}), the batch is sent again", status);

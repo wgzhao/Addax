@@ -72,6 +72,13 @@ class ESClientTest
         assertThrows(AddaxException.class, () -> ESClient.parseEndpoints(""));
         assertThrows(AddaxException.class, () -> ESClient.parseEndpoints("ftp://host:9200"));
         assertThrows(AddaxException.class, () -> ESClient.parseEndpoints("http://invalid host:9200"));
+
+        // Embedded userinfo must be rejected with credentials redacted from the error message.
+        AddaxException userInfoErr = assertThrows(AddaxException.class,
+                () -> ESClient.parseEndpoints("https://alice:s3cr3t-pass@es.example.com:9200/prefix"));
+        assertFalse(userInfoErr.getMessage().contains("s3cr3t-pass"), userInfoErr.getMessage());
+        assertFalse(userInfoErr.getMessage().contains("alice"), userInfoErr.getMessage());
+        assertTrue(userInfoErr.getMessage().contains("username"), userInfoErr.getMessage());
     }
 
     @Test
@@ -392,6 +399,28 @@ class ESClientTest
             ));
             try (ESClient client = ESClient.fromConfig(restrictedConf, true)) {
                 assertEquals(List.of(URI.create(seedUrl)), client.getEndpoints());
+            }
+
+            // Empty nodes map should also keep the original seed endpoint.
+            HttpServer emptyNodesServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            emptyNodesServer.createContext("/_nodes/http", ex -> {
+                sendJson(ex, 200, "{\"nodes\":{}}");
+                ex.close();
+            });
+            emptyNodesServer.start();
+            try {
+                String emptySeedUrl = "http://127.0.0.1:" + emptyNodesServer.getAddress().getPort();
+                Configuration emptyConf = Configuration.from(Map.of(
+                        "endpoint", emptySeedUrl,
+                        "index", "idx",
+                        "discovery", true
+                ));
+                try (ESClient client = ESClient.fromConfig(emptyConf, true)) {
+                    assertEquals(List.of(URI.create(emptySeedUrl)), client.getEndpoints());
+                }
+            }
+            finally {
+                emptyNodesServer.stop(0);
             }
         }
         finally {

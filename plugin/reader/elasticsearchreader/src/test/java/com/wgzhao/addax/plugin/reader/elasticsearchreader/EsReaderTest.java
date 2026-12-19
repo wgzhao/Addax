@@ -338,6 +338,129 @@ class EsReaderTest
     }
 
     @Test
+    void testPitSortNormalizationAndTiebreakerHandling()
+    {
+        // 1. Omitted sort defaults to _shard_doc (ES) or _doc (OpenSearch < 3.3 fallback)
+        JsonObject esDefault = EsReader.Task.preparePitQueryBody("{\"query\":{\"match_all\":{}}}", true);
+        assertEquals("[{\"_shard_doc\":\"asc\"}]", esDefault.get("sort").toString());
+
+        JsonObject osFallbackDefault = EsReader.Task.preparePitQueryBody("{\"query\":{\"match_all\":{}}}", false);
+        assertEquals("[{\"_doc\":\"asc\"}]", osFallbackDefault.get("sort").toString());
+
+        // 2. Custom sort as array without _shard_doc -> appends _shard_doc
+        JsonObject arraySort = EsReader.Task.preparePitQueryBody(
+                "{\"sort\":[{\"id\":\"asc\"}]}", true);
+        assertEquals("[{\"id\":\"asc\"},{\"_shard_doc\":\"asc\"}]", arraySort.get("sort").toString());
+
+        // 3. Custom sort as single object -> normalized to array + _shard_doc
+        JsonObject objectSort = EsReader.Task.preparePitQueryBody(
+                "{\"sort\":{\"ts\":\"desc\"}}", true);
+        assertEquals("[{\"ts\":\"desc\"},{\"_shard_doc\":\"asc\"}]", objectSort.get("sort").toString());
+
+        // 4. Custom sort as string (including _score) -> normalized to array + _shard_doc
+        JsonObject stringSort = EsReader.Task.preparePitQueryBody(
+                "{\"sort\":\"_score\"}", true);
+        assertEquals("[\"_score\",{\"_shard_doc\":\"asc\"}]", stringSort.get("sort").toString());
+
+        // 5. Already contains _shard_doc (object or string) -> never duplicated
+        JsonObject alreadyObj = EsReader.Task.preparePitQueryBody(
+                "{\"sort\":[{\"id\":\"asc\"},{\"_shard_doc\":\"desc\"}]}", true);
+        assertEquals("[{\"id\":\"asc\"},{\"_shard_doc\":\"desc\"}]", alreadyObj.get("sort").toString());
+
+        JsonObject alreadyStr = EsReader.Task.preparePitQueryBody(
+                "{\"sort\":[\"_score\",\"_shard_doc\"]}", true);
+        assertEquals("[\"_score\",\"_shard_doc\"]", alreadyStr.get("sort").toString());
+
+        // 6. _doc sort upgraded to _shard_doc at the end (no conflict / redundancy, always last)
+        JsonObject docStrSort = EsReader.Task.preparePitQueryBody(
+                "{\"sort\":\"_doc\"}", true);
+        assertEquals("[{\"_shard_doc\":\"asc\"}]", docStrSort.get("sort").toString());
+
+        JsonObject docDescFirst = EsReader.Task.preparePitQueryBody(
+                "{\"sort\":[{\"_doc\":\"desc\"},{\"id\":\"asc\"}]}", true);
+        assertEquals("[{\"id\":\"asc\"},{\"_shard_doc\":\"desc\"}]", docDescFirst.get("sort").toString());
+
+        // 7. OpenSearch < 3.3 fallback keeps user sort without injecting _shard_doc
+        JsonObject osFallbackCustom = EsReader.Task.preparePitQueryBody(
+                "{\"sort\":{\"id\":\"asc\"}}", false);
+        assertEquals("[{\"id\":\"asc\"}]", osFallbackCustom.get("sort").toString());
+    }
+
+    @Test
+    void testPitPaginationOpenSearchFallbackWhenShardDocUnsupported()
+            throws Exception
+    {
+        List<String> capturedBodies = new CopyOnWriteArrayList<>();
+        AtomicInteger closePitCalls = new AtomicInteger();
+
+        // Emulate OpenSearch 2.x: PIT at /_search/point_in_time AND rejects _shard_doc with 400
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/os2_idx/_pit", ex -> {
+            sendJson(ex, 405, "{\"error\":\"method not allowed\"}");
+            ex.close();
+        });
+        server.createContext("/os2_idx/_search/point_in_time", ex -> {
+            sendJson(ex, 200, "{\"pit_id\":\"os2-pit-1\"}");
+            ex.close();
+        });
+        server.createContext("/_search/point_in_time", ex -> {
+            if ("DELETE".equals(ex.getRequestMethod())) {
+                closePitCalls.incrementAndGet();
+                sendJson(ex, 200, "{\"pits\":[{\"successful\":true}]}");
+            }
+            ex.close();
+        });
+        server.createContext("/_search", ex -> {
+            String body = readBody(ex);
+            capturedBodies.add(body);
+            if (body.contains("_shard_doc")) {
+                sendJson(ex, 400, "{\"error\":{\"type\":\"search_phase_execution_exception\",\"reason\":\"No mapping found for [_shard_doc] in order to sort on\"}}");
+            }
+            else {
+                JsonObject req = JsonParser.parseString(body).getAsJsonObject();
+                if (!req.has("search_after")) {
+                    sendJson(ex, 200, "{\"pit_id\":\"os2-pit-1\",\"hits\":{\"hits\":["
+                            + "{\"_source\":{\"id\":1,\"name\":\"a\"},\"sort\":[1,0]}"
+                            + "]}}");
+                }
+                else {
+                    sendJson(ex, 200, "{\"pit_id\":\"os2-pit-1\",\"hits\":{\"hits\":[]}}");
+                }
+            }
+            ex.close();
+        });
+        server.start();
+
+        try {
+            Configuration conf = Configuration.from(Map.of(
+                    "endpoint", "http://127.0.0.1:" + server.getAddress().getPort(),
+                    "index", "os2_idx",
+                    "pit", "1m",
+                    "batchSize", 1,
+                    "compression", false,
+                    "search", Map.of("query", Map.of("match_all", Map.of()), "sort", List.of(Map.of("id", "asc"))),
+                    "column", List.of("id", "name")
+            ));
+            CollectingRecordSender sender = new CollectingRecordSender();
+            EsReader.Task task = createTask(conf);
+            task.startRead(sender);
+            task.destroy();
+
+            assertEquals(1, sender.records.size());
+            assertEquals(1L, sender.records.get(0).getColumn(0).asLong());
+            assertEquals(1, closePitCalls.get());
+            // Attempt 1 tried _shard_doc, attempt 2 retried without _shard_doc, attempt 3 fetched empty end page
+            assertEquals(3, capturedBodies.size());
+            assertTrue(capturedBodies.get(0).contains("_shard_doc"));
+            assertTrue(!capturedBodies.get(1).contains("_shard_doc"));
+            assertTrue(!capturedBodies.get(2).contains("_shard_doc"));
+        }
+        finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void testTaskConfigValidation()
     {
         // scroll and pit together

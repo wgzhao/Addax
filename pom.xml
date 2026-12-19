@@ -86,6 +86,7 @@
         <javacsv.version>2.0</javacsv.version>
         <javadbf.version>1.14.2</javadbf.version>
         <junit.version>5.10.2</junit.version>
+        <junit.platform.version>1.10.2</junit.platform.version>
         <joda.time.version>2.15.2</joda.time.version>
         <jackson.version>2.23.1</jackson.version>
         <!-- jackson-annotations stopped publishing patch releases at 2.20, so it tracks the minor line of
@@ -1236,14 +1237,14 @@
             <dependency>
                 <groupId>org.junit.platform</groupId>
                 <artifactId>junit-platform-commons</artifactId>
-                <version>1.10.2</version>
+                <version>${junit.platform.version}</version>
                 <scope>test</scope>
             </dependency>
 
             <dependency>
                 <groupId>org.junit.platform</groupId>
                 <artifactId>junit-platform-engine</artifactId>
-                <version>1.10.2</version>
+                <version>${junit.platform.version}</version>
                 <scope>test</scope>
             </dependency>
 

@@ -413,6 +413,76 @@ class ESWriterTest
     }
 
     @Test
+    void testHttp200NonJsonProxyResponseRejectedAndRetried()
+            throws Exception
+    {
+        AtomicInteger bulkAttempts = new AtomicInteger();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/proxy_recover", ex -> {
+            if ("HEAD".equals(ex.getRequestMethod()) || "PUT".equals(ex.getRequestMethod())) {
+                sendJson(ex, 200, "{\"acknowledged\":true}");
+            }
+            else {
+                int n = bulkAttempts.incrementAndGet();
+                if (n == 1) {
+                    byte[] html = "<html><body>Proxy Gateway Warmup</body></html>".getBytes(StandardCharsets.UTF_8);
+                    ex.getResponseHeaders().set("Content-Type", "text/html");
+                    ex.sendResponseHeaders(200, html.length);
+                    try (OutputStream os = ex.getResponseBody()) {
+                        os.write(html);
+                    }
+                }
+                else {
+                    sendJson(ex, 200, successBulkResponse(1));
+                }
+            }
+            ex.close();
+        });
+        server.createContext("/proxy_always_html", ex -> {
+            if ("HEAD".equals(ex.getRequestMethod()) || "PUT".equals(ex.getRequestMethod())) {
+                sendJson(ex, 200, "{\"acknowledged\":true}");
+            }
+            else {
+                byte[] html = "<html><body>Login Page</body></html>".getBytes(StandardCharsets.UTF_8);
+                ex.getResponseHeaders().set("Content-Type", "text/html");
+                ex.sendResponseHeaders(200, html.length);
+                try (OutputStream os = ex.getResponseBody()) {
+                    os.write(html);
+                }
+            }
+            ex.close();
+        });
+        server.start();
+
+        try {
+            // Transient 200 HTML response must be retried and succeed on valid bulk JSON
+            Configuration recoverConf = buildSimpleWriterConf(server.getAddress().getPort(), "proxy_recover", Map.of(
+                    "trySize", 3,
+                    "retryIntervalMs", 10L
+            ));
+            RecordingCollector collector = new RecordingCollector();
+            ESWriter.Task recoverTask = prepareWriterTask(recoverConf, collector);
+            recoverTask.startWrite(new ListRecordReceiver(List.of(simpleRecord("1", "v"))));
+            recoverTask.destroy();
+            assertEquals(2, bulkAttempts.get());
+            assertEquals("1", collector.messages.get("writeSize"));
+
+            // Persistent 200 HTML response must fail the task instead of silently reporting success
+            Configuration failConf = buildSimpleWriterConf(server.getAddress().getPort(), "proxy_always_html", Map.of(
+                    "trySize", 2,
+                    "retryIntervalMs", 10L
+            ));
+            ESWriter.Task failTask = prepareWriterTask(failConf, new RecordingCollector());
+            assertThrows(AddaxException.class,
+                    () -> failTask.startWrite(new ListRecordReceiver(List.of(simpleRecord("1", "v")))));
+            failTask.destroy();
+        }
+        finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void testParallelBulkAndRecordShapeMismatch()
             throws Exception
     {
