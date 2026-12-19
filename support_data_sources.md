@@ -8,6 +8,7 @@
 | Databend            | :white_check_mark: | :white_check_mark: | databendreader/databendwriter           | support [Databend][8]           |
 | DB2                 | :white_check_mark: | :white_check_mark: | rbdmsreader/rdbmswriter                 | not fully tested                |
 | DBF                 | :white_check_mark: | :white_check_mark: | dbfreader/dbfwriter                     |                                 |
+| Delta Lake          | :white_check_mark: | :white_check_mark: | deltalakereader/deltalakewriter         | direct table path (`file://`/`hdfs://`/`s3a://`); Time Travel (`version`/`timestamp`), schema evolution & deletion vectors |
 | Doris               | :white_check_mark: | :white_check_mark: | dorisreader/doriswriter                 |                                 |
 | DuckDB              | :white_check_mark: | :white_check_mark: | duckdbreader/duckdbwriter               | embedded file/in-memory only    |
 | ElasticSearch / OpenSearch | :white_check_mark: | :white_check_mark: | elasticsearchreader/elasticsearchwriter | supports Elasticsearch 7.x/8.x/9.x and OpenSearch (originally from [@Kestrong][1]) |

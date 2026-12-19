@@ -88,6 +88,9 @@ Addax 支持超过 30 种[关系型和非关系型数据库](support_data_source
 <td><img src="./images/logos/iotdb.svg" height="50px" alt="Apache IoTDB" style="border: 1px solid #ddd;"></td>
 <td><img src="./images/logos/opensearch.svg" height="50px" alt="OpenSearch" style="border: 1px solid #ddd;"></td>
 </tr>
+<tr>
+<td><img src="./images/logos/deltalake.svg" height="50px" alt="Delta Lake" style="border: 1px solid #ddd;"></td>
+</tr>
 </table>
 
 ## 快速开始
