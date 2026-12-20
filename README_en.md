@@ -63,59 +63,56 @@ For maintainers, the release process is documented in [RELEASING.md](RELEASING.m
 Addax supports a wide range of database systems and file sources. Below is a selection of supported platforms:
 
 <p align="center">
-  <img src="./images/logos/cassandra.svg" height="40" alt="Cassandra">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/clickhouse.svg" height="40" alt="ClickHouse">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/databend.svg" height="40" alt="DataBend">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/db2.svg" height="40" alt="IBM DB2">
+  <img src="./images/logos/cassandra.svg" height="30" alt="Cassandra">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/clickhouse.svg" height="26" alt="ClickHouse">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/databend.svg" height="26" alt="DataBend">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/db2.svg" height="32" alt="IBM DB2">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/dbase.svg" height="26" alt="dBase">
 </p>
 <p align="center">
-  <img src="./images/logos/dbase.svg" height="40" alt="dBase">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/doris.svg" height="40" alt="Doris">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/elasticsearch.svg" height="40" alt="Elasticsearch">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/excel.svg" height="40" alt="Excel">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/greenplum.svg" height="40" alt="Greenplum">
+  <img src="./images/logos/doris.svg" height="34" alt="Doris">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/elasticsearch.svg" height="28" alt="Elasticsearch">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/excel.svg" height="34" alt="Excel">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/greenplum.svg" height="32" alt="Greenplum">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/hbase.svg" height="28" alt="Apache HBase">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/hive.svg" height="36" alt="Hive">
 </p>
 <p align="center">
-  <img src="./images/logos/hbase.svg" height="40" alt="Apache HBase">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/hive.svg" height="40" alt="Hive">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/influxdata.svg" height="40" alt="InfluxDB">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/kafka.svg" height="40" alt="Kafka">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/kudu.svg" height="40" alt="Kudu">
+  <img src="./images/logos/influxdata.svg" height="22" alt="InfluxDB">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/kafka.svg" height="34" alt="Kafka">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/kudu.svg" height="38" alt="Kudu">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/minio.svg" height="36" alt="MinIO">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/mongodb.svg" height="32" alt="MongoDB">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/mysql.svg" height="32" alt="MySQL">
 </p>
 <p align="center">
-  <img src="./images/logos/minio.svg" height="40" alt="MinIO">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/mongodb.svg" height="40" alt="MongoDB">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/mysql.svg" height="40" alt="MySQL">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/oracle.svg" height="40" alt="Oracle">
+  <img src="./images/logos/oracle.svg" height="22" alt="Oracle">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/phoenix.svg" height="30" alt="Phoenix">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/postgresql.svg" height="26" alt="PostgreSQL">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/presto.svg" height="34" alt="Presto">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/redis.svg" height="34" alt="Redis">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/s3.svg" height="36" alt="Amazon S3">
 </p>
 <p align="center">
-  <img src="./images/logos/phoenix.svg" height="40" alt="Phoenix">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/postgresql.svg" height="40" alt="PostgreSQL">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/presto.svg" height="40" alt="Presto">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/redis.svg" height="40" alt="Redis">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/s3.svg" height="40" alt="Amazon S3">
+  <img src="./images/logos/sqlite.svg" height="34" alt="SQLite">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/sqlserver.svg" height="28" alt="SQL Server">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/starrocks.svg" height="32" alt="StarRocks">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/sybase.svg" height="26" alt="Sybase">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/tdengine.svg" height="22" alt="TDengine">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/trino.svg" height="36" alt="Trino">
 </p>
 <p align="center">
-  <img src="./images/logos/sqlite.svg" height="40" alt="SQLite">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/sqlserver.svg" height="40" alt="SQL Server">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/starrocks.svg" height="40" alt="StarRocks">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/sybase.svg" height="40" alt="Sybase">
+  <img src="./images/logos/access.svg" height="34" alt="Access">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/sap.svg" height="32" alt="SAP HANA">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/paimon.svg" height="26" alt="Apache Paimon">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/iceberg.svg" height="30" alt="Apache Iceberg">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/duckdb.svg" height="32" alt="DuckDB">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/iotdb.svg" height="32" alt="Apache IoTDB">
 </p>
 <p align="center">
-  <img src="./images/logos/tdengine.svg" height="40" alt="TDengine">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/trino.svg" height="40" alt="Trino">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/access.svg" height="40" alt="Access">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/sap.svg" height="40" alt="SAP HANA">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/paimon.svg" height="40" alt="Apache Paimon">
-</p>
-<p align="center">
-  <img src="./images/logos/iceberg.svg" height="40" alt="Apache Iceberg">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/duckdb.svg" height="40" alt="DuckDB">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/iotdb.svg" height="40" alt="Apache IoTDB">
-</p>
-<p align="center">
-  <img src="./images/logos/opensearch.svg" height="40" alt="OpenSearch">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/deltalake.svg" height="40" alt="Delta Lake">
+  <img src="./images/logos/opensearch.svg" height="22" alt="OpenSearch">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/deltalake.svg" height="26" alt="Delta Lake">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./images/logos/bigquery.svg" height="30" alt="Google BigQuery">
 </p>
 
 > **See the [full list](support_data_sources.md) of supported data sources**.
