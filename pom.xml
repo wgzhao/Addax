@@ -22,7 +22,7 @@
 
     <groupId>com.wgzhao.addax</groupId>
     <artifactId>addax-all</artifactId>
-    <version>6.4.2-SNAPSHOT</version>
+    <version>6.5.1-SNAPSHOT</version>
     <name>addax-all</name>
     <description>Actively maintained successor to Alibaba DataX — a fast, versatile, open-source ETL tool for 30+ RDBMS and NoSQL data sources.</description>
     <packaging>pom</packaging>
