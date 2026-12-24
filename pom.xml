@@ -85,7 +85,7 @@
         <log4j.version>2.26.1</log4j.version>
         <jansi.version>2.4.3</jansi.version>
         <javacsv.version>2.0</javacsv.version>
-        <javadbf.version>1.14.2</javadbf.version>
+        <javadbf.version>1.14.3</javadbf.version>
         <junit.version>5.10.2</junit.version>
         <joda.time.version>2.15.2</joda.time.version>
         <jackson.version>2.23.1</jackson.version>
