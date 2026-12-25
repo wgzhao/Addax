@@ -20,6 +20,19 @@ INSERT INTO e2e_probe_time_mid_src (id, t) VALUES
     (2, '03:04:05.123456'),
     (3, '25:00:00.000000'),
     (4, '23:59:59.654321');
+
+SET SESSION sql_mode = '';
+DROP TABLE IF EXISTS e2e_probe_date_src;
+CREATE TABLE e2e_probe_date_src (
+    id INT PRIMARY KEY,
+    d  DATE
+);
+INSERT INTO e2e_probe_date_src (id, d) VALUES
+    (1, '2020-02-00'),
+    (2, '1582-10-10'),
+    (3, '1582-10-04'),
+    (4, '2024-02-29'),
+    (5, NULL);
 "
 
 db_exec postgres "
@@ -53,5 +66,11 @@ CREATE TABLE e2e_probe_pg_timetz_dst (
     t_before TIME(6),
     t_tz     VARCHAR(32),
     t_after  TIME(6)
+);
+
+DROP TABLE IF EXISTS e2e_probe_date_dst;
+CREATE TABLE e2e_probe_date_dst (
+    id INT PRIMARY KEY,
+    d  DATE
 );
 "

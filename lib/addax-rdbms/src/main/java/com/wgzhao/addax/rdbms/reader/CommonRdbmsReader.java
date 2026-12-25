@@ -212,7 +212,6 @@ public class CommonRdbmsReader
         // fails (UNSUPPORTED), so a single dirty cell never downgrades later valid rows
         private TemporalProbeState[] localDateProbes;
         private TemporalProbeState[] localTimeProbes;
-        private boolean localTimeFallbackWarned;
         private int[] cachedColTypes;
         private int[] cachedScales;
         private int[] cachedPrecisions;
@@ -454,11 +453,11 @@ public class CommonRdbmsReader
                             // the cell is dirty and must not disable LocalTime for later rows
                             java.sql.Time fallbackTime = rs.getTime(i);
                             localTimeProbes[i] = TemporalProbeState.UNSUPPORTED;
-                            if (!localTimeFallbackWarned) {
-                                localTimeFallbackWarned = true;
-                                LOG.warn("The JDBC driver cannot return java.time.LocalTime for TIME columns; "
-                                        + "sub-second digits will be lost: {}", e.getMessage());
-                            }
+                            String colLabel = cachedColumnNames[i] != null ? cachedColumnNames[i] : "#" + i;
+                            String typeLabel = cachedTypeNames[i] != null ? cachedTypeNames[i] : "TIME";
+                            LOG.warn("The JDBC driver cannot return java.time.LocalTime for column {} ({}); "
+                                    + "falling back to java.sql.Time and sub-second digits will be lost: {}",
+                                    colLabel, typeLabel, e.getMessage());
                             return new DateColumn(fallbackTime, 0, cachedScales[i]);
                         }
                     }

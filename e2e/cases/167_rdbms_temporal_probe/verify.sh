@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 
-fallback_warn="The JDBC driver cannot return java.time.LocalTime for TIME columns"
+fallback_warn="The JDBC driver cannot return java.time.LocalTime for column"
 
 assert_not_contains() { # file, pattern, what
     if LC_ALL=C grep -q -- "$2" "$1"; then
@@ -47,5 +47,17 @@ FROM e2e_probe_pg_timetz_dst
 ORDER BY id;
 " >"$actual_timetz"
 assert_file_matches "$actual_timetz" "$CASE_DIR/expect.timetz.txt"
-assert_contains "$E2E_CASE_WORK/logs/job.03.console.log" "$fallback_warn" \
-    "job.03 should exercise the legacy fallback path on the timetz column"
+assert_contains "$E2E_CASE_WORK/logs/job.03.console.log" \
+    "The JDBC driver cannot return java.time.LocalTime for column t_tz (timetz)" \
+    "job.03 should log the column-specific legacy fallback warning for timetz"
+
+# 4. Dirty MySQL DATE '2020-02-00' on row 1 (not intercepted by zeroDateTimeBehavior) must
+#    not disable LocalDate for subsequent rows; otherwise rs.getDate(i) shifts '1582-10-10'
+#    across the Gregorian cutover to '1582-10-20'.
+actual_date="$E2E_CASE_WORK/actual/date.txt"
+db_query_normalized postgres "
+SELECT concat_ws('|', id, coalesce(to_char(d, 'YYYY-MM-DD'), '<null>'))
+FROM e2e_probe_date_dst
+ORDER BY id;
+" >"$actual_date"
+assert_file_matches "$actual_date" "$CASE_DIR/expect.date.txt"
