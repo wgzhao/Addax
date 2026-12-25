@@ -52,6 +52,7 @@ import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -571,6 +572,9 @@ public class ParquetWriter
     {
         if (column instanceof DateColumn dateCol && dateCol.getRawData() instanceof LocalDate ld) {
             return (int) ld.toEpochDay();
+        }
+        if (column instanceof DateColumn dateCol && dateCol.getRawData() instanceof LocalDateTime ldt) {
+            return (int) ldt.toLocalDate().toEpochDay();
         }
         return (int) millisToEpochDay(column.asLong(), defaultTimeZone);
     }

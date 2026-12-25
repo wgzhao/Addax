@@ -27,9 +27,15 @@ import java.text.ParseException;
 import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.time.temporal.ChronoField;
+import java.time.temporal.TemporalAccessor;
+import java.time.temporal.TemporalQueries;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.TimeZone;
@@ -94,8 +100,13 @@ class StringCast
     static FastDateFormat dateFormatter;
     static FastDateFormat timeFormatter;
     static FastDateFormat datetimeFormatter;
+    static DateTimeFormatter isoDatetimeFormatter;
+    static DateTimeFormatter isoDateFormatter;
+    static DateTimeFormatter isoTimeFormatter;
+    static List<DateTimeFormatter> isoExtraFormatters;
     static TimeZone timeZoner;
-    static String encoding ;
+    static ZoneId zoneId;
+    static String encoding;
 
     private StringCast() {}
 
@@ -109,27 +120,95 @@ class StringCast
         StringCast.encoding = configuration.getString("common.column.encoding", "UTF-8");
 
         StringCast.timeZoner = TimeZone.getTimeZone(StringCast.timeZone);
+        StringCast.zoneId = StringCast.timeZoner.toZoneId();
         StringCast.datetimeFormatter = FastDateFormat.getInstance(StringCast.datetimeFormat, StringCast.timeZoner);
         StringCast.dateFormatter = FastDateFormat.getInstance(StringCast.dateFormat, StringCast.timeZoner);
         StringCast.timeFormatter = FastDateFormat.getInstance(StringCast.timeFormat, StringCast.timeZoner);
+
+        // Parse with java.time first so pre-1582 strings stay on the ISO proleptic Gregorian
+        // calendar and ZoneId rules that DateCast uses when formatting instants
+        StringCast.isoDatetimeFormatter = tryBuildFormatter(StringCast.datetimeFormat);
+        StringCast.isoDateFormatter = tryBuildFormatter(StringCast.dateFormat);
+        StringCast.isoTimeFormatter = tryBuildFormatter(StringCast.timeFormat);
+        List<DateTimeFormatter> extras = new ArrayList<>(StringCast.extraFormats.size());
+        for (String format : StringCast.extraFormats) {
+            extras.add(tryBuildFormatter(format));
+        }
+        StringCast.isoExtraFormatters = extras;
+    }
+
+    private static DateTimeFormatter tryBuildFormatter(String pattern)
+    {
+        try {
+            return DateTimeFormatter.ofPattern(pattern);
+        }
+        catch (IllegalArgumentException ignored) {
+            return null;
+        }
+    }
+
+    private static Date tryParseIso(DateTimeFormatter formatter, String text)
+    {
+        if (formatter == null) {
+            return null;
+        }
+        try {
+            TemporalAccessor parsed = formatter.parse(text);
+            if (parsed.isSupported(ChronoField.INSTANT_SECONDS)) {
+                return Date.from(ZonedDateTime.from(parsed).toInstant());
+            }
+            LocalDate date = parsed.query(TemporalQueries.localDate());
+            LocalTime time = parsed.query(TemporalQueries.localTime());
+            if (date == null && time == null) {
+                return null;
+            }
+            LocalDateTime ldt = LocalDateTime.of(
+                    date != null ? date : LocalDate.ofEpochDay(0),
+                    time != null ? time : LocalTime.MIDNIGHT);
+            return Date.from(ldt.atZone(StringCast.zoneId).toInstant());
+        }
+        catch (DateTimeException ignored) {
+            return null;
+        }
     }
 
     static Date asDate(final StringColumn column)
             throws ParseException
     {
-        if (null == column.asString()) {
+        String text = column.asString();
+        if (null == text) {
             return null;
         }
 
+        Date parsed = tryParseIso(StringCast.isoDatetimeFormatter, text);
+        if (parsed != null) {
+            return parsed;
+        }
+        parsed = tryParseIso(StringCast.isoDateFormatter, text);
+        if (parsed != null) {
+            return parsed;
+        }
+        parsed = tryParseIso(StringCast.isoTimeFormatter, text);
+        if (parsed != null) {
+            return parsed;
+        }
+        for (DateTimeFormatter extra : StringCast.isoExtraFormatters) {
+            parsed = tryParseIso(extra, text);
+            if (parsed != null) {
+                return parsed;
+            }
+        }
+
+        // Fall back to FastDateFormat for legacy lenient inputs (e.g. single-digit month/day)
         try {
-            return StringCast.datetimeFormatter.parse(column.asString());
+            return StringCast.datetimeFormatter.parse(text);
         }
         catch (ParseException ignored) {
             //
         }
 
         try {
-            return StringCast.dateFormatter.parse(column.asString());
+            return StringCast.dateFormatter.parse(text);
         }
         catch (ParseException ignored) {
             //
@@ -137,7 +216,7 @@ class StringCast
 
         ParseException e;
         try {
-            return StringCast.timeFormatter.parse(column.asString());
+            return StringCast.timeFormatter.parse(text);
         }
         catch (ParseException pe) {
             e = pe;
@@ -145,7 +224,7 @@ class StringCast
 
         for (String format : StringCast.extraFormats) {
             try {
-                return FastDateFormat.getInstance(format, StringCast.timeZoner).parse(column.asString());
+                return FastDateFormat.getInstance(format, StringCast.timeZoner).parse(text);
             }
             catch (ParseException pe) {
                 e = pe;
@@ -167,24 +246,17 @@ class StringCast
 
 class DateCast
 {
-    // Epoch millis of 1582-10-16T00:00:00Z (one day after the Gregorian cutover so any timezone
-    // offset stays on the Gregorian side). Legacy Date/Timestamp/FastDateFormat millis before this
-    // boundary use the hybrid Julian/Gregorian calendar instead of java.time's proleptic Gregorian.
-    private static final long GREGORIAN_CUTOVER_SAFE_MILLIS = -12_219_206_400_000L;
-
     static String datetimeFormat;
     static String dateFormat;
     static String timeFormat;
     static String timeZone;
     static ZoneId timeZoner;
-    static TimeZone legacyTimeZoner;
     static DateTimeFormatter datetimeFormatter;
     static DateTimeFormatter dateFormatter;
     static DateTimeFormatter timeFormatter;
+    static DateTimeFormatter localDatetimeFormatter;
     static DateTimeFormatter localDateFormatter;
     static DateTimeFormatter localTimeFormatter;
-    static FastDateFormat legacyDatetimeFormatter;
-    static FastDateFormat legacyDateFormatter;
 
     private DateCast() {}
 
@@ -194,17 +266,15 @@ class DateCast
         DateCast.timeFormat = configuration.getString("common.column.timeFormat", "HH:mm:ss");
         DateCast.dateFormat = configuration.getString("common.column.dateFormat", "yyyy-MM-dd");
         DateCast.timeZone = configuration.getString("common.column.timeZone", "GMT+8");
-        DateCast.legacyTimeZoner = TimeZone.getTimeZone(DateCast.timeZone);
         // java.time formats an Instant directly from the epoch millis, without the
         // GregorianCalendar/ZoneInfo objects that DateFormatUtils allocates per call
-        DateCast.timeZoner = DateCast.legacyTimeZoner.toZoneId();
-        DateCast.datetimeFormatter = DateTimeFormatter.ofPattern(DateCast.datetimeFormat).withZone(DateCast.timeZoner);
+        DateCast.timeZoner = TimeZone.getTimeZone(DateCast.timeZone).toZoneId();
+        DateCast.localDatetimeFormatter = DateTimeFormatter.ofPattern(DateCast.datetimeFormat);
         DateCast.localDateFormatter = DateTimeFormatter.ofPattern(DateCast.dateFormat);
         DateCast.localTimeFormatter = DateTimeFormatter.ofPattern(DateCast.timeFormat);
+        DateCast.datetimeFormatter = DateCast.localDatetimeFormatter.withZone(DateCast.timeZoner);
         DateCast.dateFormatter = DateCast.localDateFormatter.withZone(DateCast.timeZoner);
         DateCast.timeFormatter = DateCast.localTimeFormatter.withZone(DateCast.timeZoner);
-        DateCast.legacyDatetimeFormatter = FastDateFormat.getInstance(DateCast.datetimeFormat, DateCast.legacyTimeZoner);
-        DateCast.legacyDateFormatter = FastDateFormat.getInstance(DateCast.dateFormat, DateCast.legacyTimeZoner);
     }
 
     static String asString(final DateColumn column)
@@ -217,7 +287,7 @@ class DateCast
         return switch (column.getSubType()) {
             case DATE -> formatDate(raw);
             case TIME -> formatTime(raw);
-            case DATETIME -> formatDateTime(column);
+            case DATETIME -> formatDateTime(raw, column);
             default -> throw AddaxException
                     .asAddaxException(ErrorCode.CONVERT_NOT_SUPPORT,
                             "An unsupported type occurred for the date type. Currently, only DATE/TIME/DATETIME are supported.");
@@ -237,11 +307,7 @@ class DateCast
                 return DateCast.dateFormatter.format(ld.atStartOfDay(DateCast.timeZoner));
             }
         }
-        long millis = (Long) raw;
-        if (millis < GREGORIAN_CUTOVER_SAFE_MILLIS) {
-            return DateCast.legacyDateFormatter.format(millis);
-        }
-        return DateCast.dateFormatter.format(Instant.ofEpochMilli(millis));
+        return DateCast.dateFormatter.format(Instant.ofEpochMilli((Long) raw));
     }
 
     private static String formatTime(Object raw)
@@ -259,16 +325,21 @@ class DateCast
         return DateCast.timeFormatter.format(Instant.ofEpochMilli((Long) raw));
     }
 
-    private static String formatDateTime(DateColumn column)
+    private static String formatDateTime(Object raw, DateColumn column)
     {
+        if (raw instanceof LocalDateTime ldt) {
+            try {
+                // Civil LocalDateTime has no timezone; format directly without zone/LMT shifts
+                return DateCast.localDatetimeFormatter.format(ldt);
+            }
+            catch (DateTimeException e) {
+                // Fallback for custom datetimeFormat patterns that include zone or offset fields
+                return DateCast.datetimeFormatter.format(ldt.atZone(DateCast.timeZoner));
+            }
+        }
         Long millis = column.asLong();
         if (null == millis) {
             return null;
-        }
-        if (millis < GREGORIAN_CUTOVER_SAFE_MILLIS) {
-            // Legacy Date/Timestamp/FastDateFormat millis before 1582-10-15 follow the hybrid
-            // Julian/Gregorian calendar; format them with the same calendar to avoid day drift
-            return DateCast.legacyDatetimeFormatter.format(millis);
         }
         return DateCast.datetimeFormatter.format(Instant.ofEpochMilli(millis));
     }

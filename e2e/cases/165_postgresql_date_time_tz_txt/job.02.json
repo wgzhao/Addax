@@ -1,0 +1,41 @@
+{
+  "job": {
+    "setting": {
+      "speed": {
+        "channel": 1
+      },
+      "errorLimit": {
+        "record": 0
+      }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "postgresqlreader",
+          "parameter": {
+            "username": "${postgres_user}",
+            "password": "${postgres_password}",
+            "connection": {
+              "jdbcUrl": "${postgres_jdbc_url}",
+              "querySql": [
+                "SELECT 1 AS id, DATE '2024-02-29' AS d UNION ALL SELECT 2, DATE '1582-10-15' UNION ALL SELECT 3, DATE '1582-10-10' UNION ALL SELECT 4, DATE '1582-10-04' UNION ALL SELECT 5, DATE '1500-02-28' UNION ALL SELECT 6, DATE '0001-01-01' UNION ALL SELECT 7, NULL ORDER BY id"
+              ]
+            }
+          }
+        },
+        "writer": {
+          "name": "txtfilewriter",
+          "parameter": {
+            "path": "${e2e_out_dir}",
+            "fileName": "e2e_date_fmt",
+            "fileFormat": "text",
+            "writeMode": "truncate",
+            "fieldDelimiter": ",",
+            "nullFormat": "<null>",
+            "dateFormat": "yyyy-MM-dd"
+          }
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,42 @@
+{
+  "job": {
+    "setting": {
+      "speed": {
+        "channel": 1
+      },
+      "errorLimit": {
+        "record": 0
+      }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "mysqlreader",
+          "parameter": {
+            "username": "${mysql_user}",
+            "password": "${mysql_password}",
+            "column": ["id", "d", "t"],
+            "connection": {
+              "table": ["e2e_dt_src"],
+              "jdbcUrl": "${mysql_jdbc_url}"
+            }
+          }
+        },
+        "writer": {
+          "name": "postgresqlwriter",
+          "parameter": {
+            "username": "${postgres_user}",
+            "password": "${postgres_password}",
+            "writeMode": "insert",
+            "column": ["id", "d", "t"],
+            "preSql": ["delete from @table"],
+            "connection": {
+              "table": ["e2e_dt_dst"],
+              "jdbcUrl": "${postgres_jdbc_url}"
+            }
+          }
+        }
+      }
+    ]
+  }
+}

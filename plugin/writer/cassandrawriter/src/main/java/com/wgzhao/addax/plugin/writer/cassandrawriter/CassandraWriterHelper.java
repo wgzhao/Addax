@@ -20,6 +20,7 @@
 package com.wgzhao.addax.plugin.writer.cassandrawriter;
 
 import com.wgzhao.addax.core.element.Column;
+import com.wgzhao.addax.core.element.DateColumn;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.alibaba.fastjson2.JSON;
 import com.alibaba.fastjson2.JSONArray;
@@ -40,6 +41,9 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.net.InetAddress;
 import java.nio.ByteBuffer;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
@@ -315,15 +319,37 @@ public class CassandraWriterHelper
                     break;
 
                 case DATE:
-                    ps.setDate(pos, LocalDate.fromMillisSinceEpoch(col.asDate().getTime()));
+                    if (col instanceof DateColumn dateCol && dateCol.getRawData() instanceof java.time.LocalDate ld) {
+                        ps.setDate(pos, LocalDate.fromYearMonthDay(ld.getYear(), ld.getMonthValue(), ld.getDayOfMonth()));
+                    }
+                    else if (col instanceof DateColumn dateCol && dateCol.getRawData() instanceof LocalDateTime ldt) {
+                        java.time.LocalDate ld = ldt.toLocalDate();
+                        ps.setDate(pos, LocalDate.fromYearMonthDay(ld.getYear(), ld.getMonthValue(), ld.getDayOfMonth()));
+                    }
+                    else {
+                        ps.setDate(pos, LocalDate.fromMillisSinceEpoch(col.asDate().getTime()));
+                    }
                     break;
 
                 case TIME:
-                    ps.setTime(pos, col.asLong());
+                    if (col instanceof DateColumn dateCol && dateCol.getRawData() instanceof LocalTime lt) {
+                        ps.setTime(pos, lt.toNanoOfDay());
+                    }
+                    else {
+                        ps.setTime(pos, col.asLong());
+                    }
                     break;
 
                 case TIMESTAMP:
-                    ps.setTimestamp(pos, col.asDate());
+                    if (col instanceof DateColumn dateCol && dateCol.getRawData() instanceof java.time.LocalDate ld) {
+                        ps.setTimestamp(pos, Date.from(ld.atStartOfDay(ZoneId.systemDefault()).toInstant()));
+                    }
+                    else if (col instanceof DateColumn dateCol && dateCol.getRawData() instanceof LocalTime lt) {
+                        ps.setTimestamp(pos, Date.from(java.time.LocalDate.ofEpochDay(0).atTime(lt).atZone(ZoneId.systemDefault()).toInstant()));
+                    }
+                    else {
+                        ps.setTimestamp(pos, col.asDate());
+                    }
                     break;
 
                 case UUID:

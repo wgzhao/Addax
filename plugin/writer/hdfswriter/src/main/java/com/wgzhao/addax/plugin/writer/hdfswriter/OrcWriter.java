@@ -53,6 +53,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
@@ -176,6 +177,9 @@ public class OrcWriter
                 if (recordColumn instanceof DateColumn dateCol && dateCol.getRawData() instanceof LocalDate ld) {
                     // Civil LocalDate already carries the exact ISO proleptic epoch day
                     ((LongColumnVector) col).vector[row] = ld.toEpochDay();
+                }
+                else if (recordColumn instanceof DateColumn dateCol && dateCol.getRawData() instanceof LocalDateTime ldt) {
+                    ((LongColumnVector) col).vector[row] = ldt.toLocalDate().toEpochDay();
                 }
                 else {
                     long millis = recordColumn.getType() == Column.Type.DATE

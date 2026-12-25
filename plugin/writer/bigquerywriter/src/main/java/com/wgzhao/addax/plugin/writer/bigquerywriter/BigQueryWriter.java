@@ -624,6 +624,9 @@ public class BigQueryWriter
             return ts == null ? null : DATETIME_FMT.format(ts.toInstant().atZone(zoneId).toLocalDateTime());
         }
         if (col instanceof DateColumn dateCol) {
+            if (dateCol.getRawData() instanceof LocalDateTime ldt) {
+                return DATETIME_FMT.format(ldt);
+            }
             if (dateCol.getRawData() instanceof LocalDate ld) {
                 return DATETIME_FMT.format(ld.atStartOfDay());
             }

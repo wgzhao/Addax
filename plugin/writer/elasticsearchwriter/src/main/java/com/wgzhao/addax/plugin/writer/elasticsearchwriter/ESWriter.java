@@ -23,6 +23,7 @@ import com.alibaba.fastjson2.JSON;
 import com.alibaba.fastjson2.JSONObject;
 import com.alibaba.fastjson2.TypeReference;
 import com.wgzhao.addax.core.element.Column;
+import com.wgzhao.addax.core.element.DateColumn;
 import com.wgzhao.addax.core.element.Record;
 import com.wgzhao.addax.core.element.StringColumn;
 import com.wgzhao.addax.core.exception.AddaxException;
@@ -445,6 +446,23 @@ public class ESWriter
                     date = LocalDateTime.of(day, time).atZone(zone);
                 }
                 return date.format(ISO_DATE_TIME);
+            }
+            else if (column instanceof DateColumn dateCol) {
+                Object raw = dateCol.getRawData();
+                if (raw == null) {
+                    return null;
+                }
+                if (raw instanceof LocalDate ld) {
+                    return ld.atStartOfDay(zone).format(ISO_DATE_TIME);
+                }
+                if (raw instanceof LocalTime lt) {
+                    return LocalDate.ofEpochDay(0).atTime(lt).atZone(zone).format(ISO_DATE_TIME);
+                }
+                if (raw instanceof LocalDateTime ldt) {
+                    return ldt.atZone(zone).format(ISO_DATE_TIME);
+                }
+                Long epochMillis = dateCol.asLong();
+                return epochMillis == null ? null : Instant.ofEpochMilli(epochMillis).atZone(zone).format(ISO_DATE_TIME);
             }
             else if (column.getType() == Column.Type.DATE) {
                 Long epochMillis = column.asLong();

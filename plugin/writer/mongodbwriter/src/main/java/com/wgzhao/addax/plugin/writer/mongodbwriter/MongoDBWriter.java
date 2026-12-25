@@ -33,6 +33,7 @@ import com.mongodb.client.model.ReplaceOptions;
 import com.mongodb.client.model.WriteModel;
 import com.wgzhao.addax.core.base.Constant;
 import com.wgzhao.addax.core.element.Column;
+import com.wgzhao.addax.core.element.DateColumn;
 import com.wgzhao.addax.core.element.Record;
 import com.wgzhao.addax.core.element.StringColumn;
 import com.wgzhao.addax.core.exception.AddaxException;
@@ -49,8 +50,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -726,12 +732,29 @@ public class MongoDBWriter
             switch (plan.type()) {
                 case INT -> setNestedField(data, plan.path(), Math.toIntExact(column.asLong()));
                 case LONG -> setNestedField(data, plan.path(), column.asLong());
-                case DATE -> setNestedField(data, plan.path(), column.asDate());
+                case DATE -> setNestedField(data, plan.path(), toBsonDate(column));
                 case DOUBLE -> setNestedField(data, plan.path(), column.asDouble());
                 case BOOL -> setNestedField(data, plan.path(), column.asBoolean());
                 case BYTES -> setNestedField(data, plan.path(), column.asBytes());
                 default -> setNestedField(data, plan.path(), column.asString());
             }
+        }
+
+        private static Date toBsonDate(Column column)
+        {
+            if (column instanceof DateColumn dateCol) {
+                Object raw = dateCol.getRawData();
+                if (raw instanceof LocalDate ld) {
+                    return Date.from(ld.atStartOfDay(ZoneId.systemDefault()).toInstant());
+                }
+                if (raw instanceof LocalTime lt) {
+                    return Date.from(LocalDate.ofEpochDay(0).atTime(lt).atZone(ZoneId.systemDefault()).toInstant());
+                }
+                if (raw instanceof LocalDateTime ldt) {
+                    return Date.from(ldt.atZone(ZoneId.systemDefault()).toInstant());
+                }
+            }
+            return column.asDate();
         }
 
         /**

@@ -22,6 +22,7 @@ package com.wgzhao.addax.plugin.writer.s3writer.writer;
 import com.wgzhao.addax.core.base.Constant;
 import com.wgzhao.addax.core.base.Key;
 import com.wgzhao.addax.core.element.Column;
+import com.wgzhao.addax.core.element.DateColumn;
 import com.wgzhao.addax.core.element.Record;
 import com.wgzhao.addax.core.plugin.RecordReceiver;
 import com.wgzhao.addax.core.plugin.TaskPluginCollector;
@@ -51,6 +52,8 @@ import java.math.RoundingMode;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.sql.Timestamp;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.HashMap;
 import java.util.List;
@@ -332,7 +335,15 @@ public class ParquetWriter
                     group.append(colName, tsToBinary(column.asTimestamp()));
                     break;
                 case DATE:
-                    group.append(colName, (int) Math.round(column.asLong() * 1.0 / 86400000));
+                    if (column instanceof DateColumn dateCol && dateCol.getRawData() instanceof LocalDate ld) {
+                        group.append(colName, (int) ld.toEpochDay());
+                    }
+                    else if (column instanceof DateColumn dateCol && dateCol.getRawData() instanceof LocalDateTime ldt) {
+                        group.append(colName, (int) ldt.toLocalDate().toEpochDay());
+                    }
+                    else {
+                        group.append(colName, (int) Math.round(column.asLong() * 1.0 / 86400000));
+                    }
                     break;
                 default:
                     logger.debug("convert type[{}] into string", column.getType());

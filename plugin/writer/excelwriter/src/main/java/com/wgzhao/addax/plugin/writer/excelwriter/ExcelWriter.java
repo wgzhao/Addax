@@ -20,6 +20,7 @@
 package com.wgzhao.addax.plugin.writer.excelwriter;
 
 import com.wgzhao.addax.core.element.Column;
+import com.wgzhao.addax.core.element.DateColumn;
 import com.wgzhao.addax.core.element.Record;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordReceiver;
@@ -48,6 +49,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.Calendar;
 import java.util.Collections;
 import java.util.Enumeration;
@@ -323,7 +327,7 @@ public class ExcelWriter
                         case DOUBLE -> writeDouble(sw, i, column);
                         case BOOL -> sw.createCell(i, Boolean.TRUE.equals(column.asBoolean()));
                         case DATE, TIMESTAMP -> {
-                            calendar.setTime(column.asDate());
+                            populateCalendar(calendar, column);
                             sw.createCell(i, calendar, dateStyleIndex);
                         }
                         case NULL -> sw.createCell(i, "");
@@ -333,6 +337,32 @@ public class ExcelWriter
                 sw.endRow();
             }
             sw.endSheet();
+        }
+
+        private static void populateCalendar(Calendar calendar, Column column)
+        {
+            if (column instanceof DateColumn dateCol) {
+                Object raw = dateCol.getRawData();
+                if (raw instanceof LocalDate ld) {
+                    calendar.clear();
+                    calendar.set(ld.getYear(), ld.getMonthValue() - 1, ld.getDayOfMonth(), 0, 0, 0);
+                    return;
+                }
+                if (raw instanceof LocalTime lt) {
+                    calendar.clear();
+                    calendar.set(1970, Calendar.JANUARY, 1, lt.getHour(), lt.getMinute(), lt.getSecond());
+                    calendar.set(Calendar.MILLISECOND, lt.getNano() / 1_000_000);
+                    return;
+                }
+                if (raw instanceof LocalDateTime ldt) {
+                    calendar.clear();
+                    calendar.set(ldt.getYear(), ldt.getMonthValue() - 1, ldt.getDayOfMonth(),
+                            ldt.getHour(), ldt.getMinute(), ldt.getSecond());
+                    calendar.set(Calendar.MILLISECOND, ldt.getNano() / 1_000_000);
+                    return;
+                }
+            }
+            calendar.setTime(column.asDate());
         }
 
         private void writeDouble(SpreadsheetWriter sw, int columnIndex, Column column)

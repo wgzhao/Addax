@@ -24,8 +24,11 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.sql.Time;
 import java.sql.Timestamp;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.ZoneId;
 import java.util.Date;
 
 /**
@@ -124,6 +127,21 @@ public class DateColumn
     }
 
     /**
+     * Creates a DateColumn from a civil {@link LocalDateTime} (no timezone, proleptic Gregorian).
+     * Sets the subtype to DATETIME and records its nanoseconds component.
+     *
+     * @param dateTime The LocalDateTime object to store
+     */
+    public DateColumn(LocalDateTime dateTime)
+    {
+        super(dateTime, Column.Type.DATE, (null == dateTime ? 0 : 8));
+        this.setSubType(DateType.DATETIME);
+        if (dateTime != null) {
+            this.nanos = dateTime.getNano();
+        }
+    }
+
+    /**
      * Creates a DateColumn from a java.sql.Date object.
      * Extracts the civil calendar date so JVM timezone and the 1582 Julian cutover do not leak.
      * Sets the subtype to DATE.
@@ -207,8 +225,14 @@ public class DateColumn
     public void setNanos(int nanos)
     {
         this.nanos = nanos;
-        if (this.getRawData() instanceof LocalTime lt && nanos >= 0 && nanos < 1_000_000_000) {
-            this.setRawData(lt.withNano(nanos));
+        if (nanos >= 0 && nanos < 1_000_000_000) {
+            Object raw = this.getRawData();
+            if (raw instanceof LocalTime lt) {
+                this.setRawData(lt.withNano(nanos));
+            }
+            else if (raw instanceof LocalDateTime ldt) {
+                this.setRawData(ldt.withNano(nanos));
+            }
         }
     }
 
@@ -246,6 +270,9 @@ public class DateColumn
         if (raw instanceof LocalDate ld) {
             return ld;
         }
+        if (raw instanceof LocalDateTime ldt) {
+            return ldt.toLocalDate();
+        }
         if (raw instanceof LocalTime) {
             return LocalDate.ofEpochDay(0);
         }
@@ -266,6 +293,9 @@ public class DateColumn
         if (raw instanceof LocalTime lt) {
             return lt;
         }
+        if (raw instanceof LocalDateTime ldt) {
+            return ldt.toLocalTime();
+        }
         if (raw instanceof LocalDate) {
             return LocalTime.MIDNIGHT;
         }
@@ -274,6 +304,31 @@ public class DateColumn
                 ? this.nanos
                 : (int) (Math.floorMod(millis, 1000L) * 1_000_000L);
         return new Time(millis).toLocalTime().withNano(effectiveNanos);
+    }
+
+    /**
+     * Returns this column as a civil {@link LocalDateTime}, or {@code null} when the value is null.
+     *
+     * @return civil LocalDateTime representation
+     */
+    public LocalDateTime asLocalDateTime()
+    {
+        Object raw = this.getRawData();
+        if (null == raw) {
+            return null;
+        }
+        if (raw instanceof LocalDateTime ldt) {
+            return ldt;
+        }
+        if (raw instanceof LocalDate ld) {
+            return ld.atStartOfDay();
+        }
+        if (raw instanceof LocalTime lt) {
+            return LocalDate.ofEpochDay(0).atTime(lt);
+        }
+        long millis = (Long) raw;
+        LocalDateTime ldt = Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()).toLocalDateTime();
+        return this.nanos > 0 ? ldt.withNano(this.nanos) : ldt;
     }
 
     /**
@@ -296,6 +351,9 @@ public class DateColumn
         }
         if (raw instanceof LocalTime lt) {
             return Time.valueOf(lt).getTime() + (lt.getNano() / 1_000_000L);
+        }
+        if (raw instanceof LocalDateTime ldt) {
+            return ldt.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
         }
         return (Long) raw;
     }
@@ -336,6 +394,9 @@ public class DateColumn
         }
         if (raw instanceof LocalTime lt) {
             return new Time(Time.valueOf(lt).getTime() + (lt.getNano() / 1_000_000L));
+        }
+        if (raw instanceof LocalDateTime ldt) {
+            return Date.from(ldt.atZone(ZoneId.systemDefault()).toInstant());
         }
         return new Date((Long) raw);
     }
@@ -405,6 +466,9 @@ public class DateColumn
         }
         if (raw instanceof LocalTime lt) {
             return Timestamp.valueOf(LocalDate.ofEpochDay(0).atTime(lt));
+        }
+        if (raw instanceof LocalDateTime ldt) {
+            return Timestamp.valueOf(ldt);
         }
         return new Timestamp((Long) raw);
     }

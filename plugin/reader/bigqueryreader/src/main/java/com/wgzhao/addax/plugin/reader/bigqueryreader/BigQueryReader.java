@@ -53,7 +53,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.sql.Timestamp;
-import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -363,7 +362,6 @@ public class BigQueryReader
             return new StringColumn(JSON.toJSONString(toPlainJavaObject(field, value)));
         }
 
-        ZoneId effectiveZone = zoneId != null ? zoneId : ColumnCast.getTimeZone();
         return switch (type) {
             case BOOL -> new BoolColumn(value.getBooleanValue());
             case INT64 -> new LongColumn(value.getLongValue());
@@ -378,10 +376,8 @@ public class BigQueryReader
             }
             case DATETIME -> {
                 LocalDateTime ldt = LocalDateTime.parse(value.getStringValue().replace(' ', 'T'));
-                Instant instant = ldt.atZone(effectiveZone).toInstant();
-                DateColumn col = new DateColumn(new Timestamp(instant.toEpochMilli()));
+                DateColumn col = new DateColumn(ldt);
                 if (ldt.getNano() > 0) {
-                    col.setNanos(ldt.getNano());
                     col.setPrecision(6);
                 }
                 yield col;

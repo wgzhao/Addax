@@ -20,6 +20,7 @@
 package com.wgzhao.addax.plugin.writer.iotdbwriter;
 
 import com.wgzhao.addax.core.element.Column;
+import com.wgzhao.addax.core.element.DateColumn;
 import com.wgzhao.addax.core.element.Record;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordReceiver;
@@ -36,6 +37,8 @@ import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
+import java.time.LocalDate;
+import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -50,6 +53,8 @@ final class IotdbTableWriter
     private final IotdbWriterConfig config;
     private final String insertSql;
     private int[] targetTypes;
+    private boolean localDateBindFailed;
+    private boolean localTimeBindFailed;
 
     IotdbTableWriter(IotdbWriterConfig config)
     {
@@ -194,9 +199,29 @@ final class IotdbTableWriter
                     statement.setDouble(i + 1, column.asDouble());
                     break;
                 case Types.DATE:
+                    if (column instanceof DateColumn dateCol && dateCol.getRawData() instanceof LocalDate ld
+                            && !localDateBindFailed) {
+                        try {
+                            statement.setObject(i + 1, ld);
+                            break;
+                        }
+                        catch (SQLException | AbstractMethodError e) {
+                            localDateBindFailed = true;
+                        }
+                    }
                     statement.setDate(i + 1, new java.sql.Date(column.asDate().getTime()));
                     break;
                 case Types.TIME:
+                    if (column instanceof DateColumn dateCol && dateCol.getRawData() instanceof LocalTime lt
+                            && !localTimeBindFailed) {
+                        try {
+                            statement.setObject(i + 1, lt);
+                            break;
+                        }
+                        catch (SQLException | AbstractMethodError e) {
+                            localTimeBindFailed = true;
+                        }
+                    }
                     statement.setTime(i + 1, new java.sql.Time(column.asDate().getTime()));
                     break;
                 case Types.TIMESTAMP:
