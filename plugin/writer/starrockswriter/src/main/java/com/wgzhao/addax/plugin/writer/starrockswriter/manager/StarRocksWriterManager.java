@@ -52,8 +52,9 @@ public class StarRocksWriterManager
     private long batchSize = 0;
     private volatile boolean closed = false;
     private volatile Exception flushException;
-    private ScheduledExecutorService scheduler;
-    private ScheduledFuture<?> scheduledFuture;
+    private volatile ScheduledExecutorService scheduler;
+    private volatile ScheduledFuture<?> scheduledFuture;
+    private Thread flushThread;
 
     /** Starrockswritermanager. */
     public StarRocksWriterManager(StarRocksWriterOptions writerOptions)
@@ -68,12 +69,15 @@ public class StarRocksWriterManager
     /** Startscheduler. */
     public void startScheduler()
     {
+        if (closed || flushException != null) {
+            return;
+        }
         stopScheduler();
         BasicThreadFactory basicThreadFactory = BasicThreadFactory.builder().namingPattern("starrocks-interval-flush").daemon(true).build();
         this.scheduler = Executors.newScheduledThreadPool(1, basicThreadFactory);
         this.scheduledFuture = this.scheduler.schedule(() -> {
             synchronized (StarRocksWriterManager.this) {
-                if (!closed) {
+                if (!closed && flushException == null) {
                     try {
                         String label = createBatchLabel();
                         LOG.info("StarRocks interval Sinking triggered: label[{}].", label);
@@ -93,9 +97,13 @@ public class StarRocksWriterManager
     /** Stopscheduler. */
     public void stopScheduler()
     {
-        if (this.scheduledFuture != null) {
-            scheduledFuture.cancel(false);
-            this.scheduler.shutdown();
+        ScheduledFuture<?> future = this.scheduledFuture;
+        if (future != null) {
+            future.cancel(false);
+        }
+        ScheduledExecutorService executor = this.scheduler;
+        if (executor != null) {
+            executor.shutdownNow();
         }
     }
 
@@ -131,7 +139,14 @@ public class StarRocksWriterManager
             }
             return;
         }
-        flushQueue.put(new StarRocksFlushTuple(label, batchSize, new ArrayList<>(buffer)));
+        StarRocksFlushTuple tuple = new StarRocksFlushTuple(label, batchSize, new ArrayList<>(buffer));
+        // Poll with timeout so a dead flush worker cannot block callers holding this monitor.
+        while (!flushQueue.offer(tuple, 100, TimeUnit.MILLISECONDS)) {
+            checkFlushException();
+            if (flushThread != null && !flushThread.isAlive()) {
+                return;
+            }
+        }
         if (waitUtilDone) {
             // wait the last flush
             waitAsyncFlushingDone();
@@ -146,18 +161,54 @@ public class StarRocksWriterManager
     {
         if (!closed) {
             closed = true;
+            stopScheduler();
             try {
-                String label = createBatchLabel();
-                if (batchCount > 0) {
-                    LOG.debug("StarRocks Sink is about to close: label[{}].", label);
+                if (flushException == null) {
+                    String label = createBatchLabel();
+                    if (batchCount > 0) {
+                        LOG.debug("StarRocks Sink is about to close: label[{}].", label);
+                    }
+                    flush(label, true);
                 }
-                flush(label, true);
             }
             catch (Exception e) {
-                throw new RuntimeException("Writing records to StarRocks failed.", e);
+                if (flushException == null) {
+                    flushException = e;
+                }
+                throw new RuntimeException("Writing records to StarRocks failed.", flushException);
+            }
+            finally {
+                drainQueue();
+                if (flushThread != null) {
+                    flushThread.interrupt();
+                }
             }
         }
         checkFlushException();
+    }
+
+    /**
+     * Stops background workers without flushing remaining buffered records.
+     * Intentionally unsynchronized so task destruction can interrupt a blocked caller.
+     */
+    public void abort()
+    {
+        closed = true;
+        stopScheduler();
+        drainQueue();
+        if (flushThread != null) {
+            flushThread.interrupt();
+        }
+    }
+
+    private void drainQueue()
+    {
+        StarRocksFlushTuple item;
+        while ((item = flushQueue.poll()) != null) {
+            if (item.getLatch() != null) {
+                item.getLatch().countDown();
+            }
+        }
     }
 
     /** Createbatchlabel. */
@@ -169,14 +220,27 @@ public class StarRocksWriterManager
     private void startAsyncFlushing()
     {
         // start flush thread
-        Thread flushThread = new Thread(() -> {
-            while (true) {
-                try {
-                    asyncFlush();
+        flushThread = new Thread(() -> {
+            try {
+                while (!Thread.currentThread().isInterrupted()) {
+                    try {
+                        if (!asyncFlush()) {
+                            return;
+                        }
+                    }
+                    catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    catch (Exception e) {
+                        flushException = e;
+                        // Stop immediately so queued batches after a failed batch are not loaded.
+                        return;
+                    }
                 }
-                catch (Exception e) {
-                    flushException = e;
-                }
+            }
+            finally {
+                drainQueue();
             }
         });
         flushThread.setDaemon(true);
@@ -189,12 +253,23 @@ public class StarRocksWriterManager
         // enqueue a barrier and block until it is consumed: due to FIFO ordering,
         // all real batches enqueued before the barrier have been stream-loaded
         CountDownLatch latch = new CountDownLatch(1);
-        flushQueue.put(new StarRocksFlushTuple("", 0L, null, latch));
-        latch.await();
+        StarRocksFlushTuple barrier = new StarRocksFlushTuple("", 0L, null, latch);
+        while (!flushQueue.offer(barrier, 100, TimeUnit.MILLISECONDS)) {
+            checkFlushException();
+            if (flushThread != null && !flushThread.isAlive()) {
+                return;
+            }
+        }
+        while (!latch.await(100, TimeUnit.MILLISECONDS)) {
+            checkFlushException();
+            if (flushThread != null && !flushThread.isAlive()) {
+                break;
+            }
+        }
         checkFlushException();
     }
 
-    private void asyncFlush()
+    private boolean asyncFlush()
             throws Exception
     {
         StarRocksFlushTuple flushData = flushQueue.take();
@@ -203,10 +278,16 @@ public class StarRocksWriterManager
             if (flushData.getLatch() != null) {
                 flushData.getLatch().countDown();
             }
-            return;
+            return !closed;
+        }
+        if (flushException != null) {
+            return false;
         }
         stopScheduler();
         for (int i = 0; i <= writerOptions.getMaxRetries(); i++) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException("StarRocks flush thread interrupted before stream load.");
+            }
             try {
                 // flush to StarRocks with a stream load
                 starrocksStreamLoadVisitor.doStreamLoad(flushData);
@@ -215,6 +296,9 @@ public class StarRocksWriterManager
                 break;
             }
             catch (Exception e) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new InterruptedException("StarRocks flush thread interrupted during stream load.");
+                }
                 LOG.warn("Failed to flush batch data to StarRocks, retry times = {}", i, e);
                 if (i >= writerOptions.getMaxRetries()) {
                     throw new IOException(e);
@@ -233,6 +317,7 @@ public class StarRocksWriterManager
                 }
             }
         }
+        return true;
     }
 
     private void checkFlushException()

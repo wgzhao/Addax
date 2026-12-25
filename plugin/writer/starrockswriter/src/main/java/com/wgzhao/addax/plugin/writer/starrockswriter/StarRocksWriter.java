@@ -173,7 +173,13 @@ public class StarRocksWriter
         }
 
         @Override
-        public void destroy() {}
+        public void destroy()
+        {
+            // Abort background workers when the task fails or is cancelled and post() is skipped.
+            if (writerManager != null) {
+                writerManager.abort();
+            }
+        }
 
         @Override
         public boolean supportFailOver()
