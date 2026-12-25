@@ -32,13 +32,12 @@ import org.apache.commons.lang3.Validate;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
-import java.util.function.LongSupplier;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.RUNTIME_ERROR;
 
@@ -149,23 +148,13 @@ public class StandAloneScheduler
 
     private void startAllTaskGroup(List<JobConfig> configurations, ErrorRecordChecker errorLimit)
     {
-        List<TaskGroupContainer> taskGroups = new ArrayList<>(configurations.size());
-        LongSupplier jobErrorRecordCountSupplier = () -> {
-            long total = 0L;
-            for (TaskGroupContainer group : taskGroups) {
-                total += group.getTotalErrorRecords();
-            }
-            return total;
-        };
-
-        for (JobConfig taskGroupConfiguration : configurations) {
-            taskGroups.add(new TaskGroupContainer(taskGroupConfiguration, errorLimit, jobErrorRecordCountSupplier));
-        }
-
+        AtomicLong jobErrorRecordCounter = new AtomicLong(0L);
         this.taskGroupContainerExecutorService = Executors
                 .newFixedThreadPool(configurations.size());
 
-        for (TaskGroupContainer taskGroupContainer : taskGroups) {
+        for (JobConfig taskGroupConfiguration : configurations) {
+            TaskGroupContainer taskGroupContainer = new TaskGroupContainer(
+                    taskGroupConfiguration, errorLimit, jobErrorRecordCounter);
             TaskGroupContainerRunner taskGroupContainerRunner = new TaskGroupContainerRunner(taskGroupContainer);
             this.taskGroupContainerExecutorService.execute(() -> {
                 try {

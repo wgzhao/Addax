@@ -31,7 +31,7 @@ import com.wgzhao.addax.core.statistics.communication.CommunicationTool;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.function.LongSupplier;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.RUNTIME_ERROR;
 
@@ -51,7 +51,7 @@ public abstract class AbstractTaskPluginCollector
 
     private ErrorRecordChecker errorRecordChecker;
 
-    private LongSupplier errorRecordCountSupplier;
+    private AtomicLong errorRecordCounter;
 
     /** Abstracttaskplugincollector. */
     public AbstractTaskPluginCollector(Configuration conf, Communication communication, PluginType type)
@@ -62,20 +62,18 @@ public abstract class AbstractTaskPluginCollector
 
         Long recordLimit = conf == null ? null : conf.getLong(CoreConstant.JOB_SETTING_ERROR_LIMIT_RECORD);
         this.errorRecordChecker = recordLimit == null ? null : new ErrorRecordChecker(recordLimit, null);
-        this.errorRecordCountSupplier = () -> CommunicationTool.getTotalErrorRecords(this.communication);
+        this.errorRecordCounter = new AtomicLong(0L);
     }
 
     /**
-     * Attach a job-wide error-record checker and live counter so a dirty record exceeding
+     * Attach a shared error-record checker and atomic counter so a dirty record exceeding
      * {@code job.setting.errorLimit.record} aborts synchronously rather than waiting for
      * asynchronous container reporting and scheduler polling.
      */
-    public void setErrorRecordLimitCheck(ErrorRecordChecker errorRecordChecker, LongSupplier errorRecordCountSupplier)
+    public void setErrorRecordLimitCheck(ErrorRecordChecker errorRecordChecker, AtomicLong errorRecordCounter)
     {
         this.errorRecordChecker = errorRecordChecker;
-        this.errorRecordCountSupplier = errorRecordCountSupplier != null
-                ? errorRecordCountSupplier
-                : () -> CommunicationTool.getTotalErrorRecords(this.communication);
+        this.errorRecordCounter = errorRecordCounter != null ? errorRecordCounter : new AtomicLong(0L);
     }
 
     /** Returns the communication. */
@@ -124,7 +122,8 @@ public abstract class AbstractTaskPluginCollector
         }
 
         if (this.errorRecordChecker != null && this.errorRecordChecker.hasRecordLimit()) {
-            this.errorRecordChecker.checkRecordLimit(this.errorRecordCountSupplier.getAsLong());
+            long currentErrors = this.errorRecordCounter.incrementAndGet();
+            this.errorRecordChecker.checkRecordLimit(currentErrors);
         }
     }
 }
