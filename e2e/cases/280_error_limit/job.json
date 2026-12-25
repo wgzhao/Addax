@@ -1,0 +1,35 @@
+{
+  "job": {
+    "setting": {
+      "speed": { "channel": 1 },
+      "errorLimit": { "record": 1 }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "txtfilereader",
+          "parameter": {
+            "path": ["${e2e_case_work}/in/boundary_1dirty.csv"],
+            "encoding": "UTF-8",
+            "fieldDelimiter": ",",
+            "column": [
+              { "index": 0, "type": "long" },
+              { "index": 1, "type": "string" }
+            ]
+          }
+        },
+        "writer": {
+          "name": "txtfilewriter",
+          "parameter": {
+            "path": "${e2e_out_dir}",
+            "fileName": "record_1_ok",
+            "fileFormat": "csv",
+            "writeMode": "truncate",
+            "fieldDelimiter": "|",
+            "encoding": "UTF-8"
+          }
+        }
+      }
+    ]
+  }
+}

@@ -61,15 +61,28 @@ public final class ErrorRecordChecker
         }
     }
 
+    public boolean hasRecordLimit()
+    {
+        return recordLimit != null;
+    }
+
     public void checkRecordLimit(Communication communication)
     {
         if (recordLimit == null) {
             return;
         }
 
-        long errorNumber = CommunicationTool.getTotalErrorRecords(communication);
+        checkRecordLimit(CommunicationTool.getTotalErrorRecords(communication));
+    }
+
+    public void checkRecordLimit(long errorNumber)
+    {
+        if (recordLimit == null) {
+            return;
+        }
+
         if (recordLimit < errorNumber) {
-            LOG.debug("The error limit is set to {}%. The error counter was checked.", recordLimit);
+            LOG.debug("The error limit is set to {} records. The error counter was checked.", recordLimit);
             throw AddaxException.asAddaxException(
                     OVER_LIMIT_ERROR,
                     String.format("The number of dirty data records did not pass the check. " +

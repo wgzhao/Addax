@@ -24,7 +24,6 @@ import com.wgzhao.addax.core.constant.PluginType;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.spi.ErrorCode;
 import com.wgzhao.addax.core.plugin.RecordSender;
-import com.wgzhao.addax.core.plugin.TaskPluginCollector;
 import com.wgzhao.addax.core.AbstractContainer;
 import com.wgzhao.addax.core.config.JobConfig;
 import com.wgzhao.addax.core.config.TaskConfig;
@@ -41,6 +40,7 @@ import com.wgzhao.addax.core.transport.exchanger.BufferedRecordExchanger;
 import com.wgzhao.addax.core.transport.exchanger.BufferedRecordTransformerExchanger;
 import com.wgzhao.addax.core.transport.transformer.TransformerExecution;
 import com.wgzhao.addax.core.util.ClassUtil;
+import com.wgzhao.addax.core.util.ErrorRecordChecker;
 import com.wgzhao.addax.core.util.TransformerUtil;
 import com.wgzhao.addax.core.util.container.LoadUtil;
 import org.apache.commons.lang3.Validate;
@@ -56,6 +56,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.RUNTIME_ERROR;
@@ -91,12 +92,34 @@ public class TaskGroupContainer
     // field in AbstractContainer keeps pointing to the same instance
     private final JobConfig jobConfig;
 
+    // job-wide (or group-wide when constructed standalone) dirty-record limit checker and atomic counter
+    private final ErrorRecordChecker errorRecordChecker;
+    private final AtomicLong errorRecordCounter;
+
     /**
-     * Construct a TaskGroupContainer with the given typed configuration view.
+     * Construct a standalone TaskGroupContainer with group-scoped dirty-record limit enforcement.
+     * Callers running multiple task groups under one job should use
+     * {@link #TaskGroupContainer(JobConfig, ErrorRecordChecker, AtomicLong)} so the limit is
+     * enforced across the whole job.
      *
      * @param jobConfig task group configuration view
      */
     public TaskGroupContainer(JobConfig jobConfig)
+    {
+        this(jobConfig,
+                new ErrorRecordChecker(jobConfig.getErrorLimitRecord(), jobConfig.getErrorLimitPercentage()),
+                new AtomicLong(0L));
+    }
+
+    /**
+     * Construct a TaskGroupContainer with a shared dirty-record limit checker and atomic counter.
+     *
+     * @param jobConfig task group configuration view
+     * @param errorRecordChecker shared error record checker, or null to derive a group-scoped checker
+     * @param errorRecordCounter shared atomic dirty-record counter, or null for a group-scoped counter
+     */
+    public TaskGroupContainer(JobConfig jobConfig, ErrorRecordChecker errorRecordChecker,
+            AtomicLong errorRecordCounter)
     {
         super(jobConfig.getConfiguration());
 
@@ -107,6 +130,10 @@ public class TaskGroupContainer
         this.taskGroupId = jobConfig.getTaskGroupId();
         this.channelClazz = jobConfig.getChannelClass();
         this.taskCollectorClass = jobConfig.getTaskCollectorClass();
+        this.errorRecordChecker = errorRecordChecker != null
+                ? errorRecordChecker
+                : new ErrorRecordChecker(jobConfig.getErrorLimitRecord(), jobConfig.getErrorLimitPercentage());
+        this.errorRecordCounter = errorRecordCounter != null ? errorRecordCounter : new AtomicLong(0L);
     }
 
     public int getTaskGroupId()
@@ -184,7 +211,12 @@ public class TaskGroupContainer
                 if (taskCommunication.getState() == State.FAILED) {
                     taskFailedExecutorMap.put(taskId, taskExecutor);
                     assert taskExecutor != null;
-                    if (taskExecutor.supportFailOver() && taskExecutor.getAttemptCount() < taskMaxRetryTimes) {
+                    // OVER_LIMIT_ERROR covers deterministic breaches (dirty-record limit and records
+                    // exceeding channel byteCapacity); retrying would re-read and risk duplicating
+                    // rows before failing again
+                    if (!isOverLimitError(taskCommunication.getThrowable())
+                            && taskExecutor.supportFailOver()
+                            && taskExecutor.getAttemptCount() < taskMaxRetryTimes) {
                         taskExecutor.shutdown();
                         // reset the task status
                         taskGroupCommunicator.resetCommunication(taskId);
@@ -213,6 +245,15 @@ public class TaskGroupContainer
                 lastTaskGroupContainerCommunication = reportTaskGroupCommunication(lastTaskGroupContainerCommunication, taskCountInThisTaskGroup);
 
                 throw AddaxException.asAddaxException(RUNTIME_ERROR, lastTaskGroupContainerCommunication.getThrowable());
+            }
+
+            // Release dirty counts of failed attempts slated for retry as soon as their workers
+            // have terminated, independent of retryIntervalInMs or channel availability, so
+            // sibling tasks do not breach errorLimit.record against stale discarded counts.
+            if (!taskFailedExecutorMap.isEmpty()) {
+                for (TaskExecutor failedExecutor : taskFailedExecutorMap.values()) {
+                    failedExecutor.releaseDiscardedErrorCountIfShutdown();
+                }
             }
 
             // the task that has not been executed, and the number of running tasks is less than the channel number
@@ -248,6 +289,8 @@ public class TaskGroupContainer
                     else {
                         LOG.debug("TaskGroup[{}] TaskId[{}] AttemptCount[{}] has already shutdown",
                                 this.taskGroupId, taskId, lastExecutor.getAttemptCount());
+                        // idempotent guard in case termination completed right after the loop check above
+                        lastExecutor.releaseDiscardedErrorCountIfShutdown();
                     }
                 }
                 TaskConfig taskConfigForRun = taskMaxRetryTimes > 1 ? taskConfig.copy() : taskConfig;
@@ -398,6 +441,17 @@ public class TaskGroupContainer
         communication.markFailure(cause);
     }
 
+    private static boolean isOverLimitError(Throwable throwable)
+    {
+        for (Throwable current = throwable; current != null; current = current.getCause()) {
+            if (current instanceof AddaxException addaxException
+                    && addaxException.getErrorCode() == ErrorCode.OVER_LIMIT_ERROR) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Execute one attempt of a task: a paired reader/writer worker over a shared channel.
      */
@@ -428,6 +482,9 @@ public class TaskGroupContainer
         // the taskCommunication for the taskExecutor will be invoked by channel, readerRunner, writerRunner
         // and the taskPluginCollector of reader and writer
         private final Communication taskCommunication;
+
+        // ensures a failed attempt's discarded dirty count is subtracted from errorRecordCounter at most once
+        private boolean errorCountReleased;
 
         public TaskExecutor(TaskConfig taskConf, int attemptCount)
         {
@@ -496,7 +553,7 @@ public class TaskGroupContainer
         private AbstractRunner generateRunner(PluginType pluginType, List<TransformerExecution> transformerInfoExecs)
         {
             AbstractRunner newRunner;
-            TaskPluginCollector pluginCollector;
+            AbstractTaskPluginCollector pluginCollector;
 
             switch (pluginType) {
                 case READER -> {
@@ -504,6 +561,7 @@ public class TaskGroupContainer
                     newRunner.setJobConf(this.taskConfig.getReaderParameter());
 
                     pluginCollector = ClassUtil.instantiate(taskCollectorClass, AbstractTaskPluginCollector.class, configuration, this.taskCommunication, PluginType.READER);
+                    pluginCollector.setErrorRecordLimitCheck(errorRecordChecker, errorRecordCounter);
 
                     RecordSender recordSender;
                     if (transformerInfoExecs != null && !transformerInfoExecs.isEmpty()) {
@@ -523,6 +581,7 @@ public class TaskGroupContainer
                     newRunner.setJobConf(this.taskConfig.getWriterParameter());
 
                     pluginCollector = ClassUtil.instantiate(taskCollectorClass, AbstractTaskPluginCollector.class, configuration, this.taskCommunication, PluginType.WRITER);
+                    pluginCollector.setErrorRecordLimitCheck(errorRecordChecker, errorRecordCounter);
                     ((WriterRunner) newRunner).setRecordReceiver(new BufferedRecordExchanger(this.channel, pluginCollector));
 
                     // set the taskPlugin's collector to handle dirty data and job/task communication
@@ -602,6 +661,25 @@ public class TaskGroupContainer
         private boolean isShutdown()
         {
             return this.workerExecutor.isTerminated();
+        }
+
+        private long getRecordedErrorCount()
+        {
+            return CommunicationTool.getTotalErrorRecords(this.taskCommunication);
+        }
+
+        private void releaseDiscardedErrorCountIfShutdown()
+        {
+            if (this.errorCountReleased || !isShutdown()) {
+                return;
+            }
+            this.errorCountReleased = true;
+            if (errorRecordChecker.hasRecordLimit()) {
+                long discardedErrors = getRecordedErrorCount();
+                if (discardedErrors > 0) {
+                    errorRecordCounter.updateAndGet(current -> Math.max(0L, current - discardedErrors));
+                }
+            }
         }
     }
 }

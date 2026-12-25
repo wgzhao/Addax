@@ -62,6 +62,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.EXECUTE_FAIL;
 import static com.wgzhao.addax.core.spi.ErrorCode.NOT_SUPPORT_TYPE;
+import static com.wgzhao.addax.core.spi.ErrorCode.OVER_LIMIT_ERROR;
 
 /** ESWriter. */
 public class ESWriter
@@ -561,6 +562,11 @@ public class ESWriter
                 }, trySize, retryIntervalMs, true, List.of(RetryableBulkException.class, IOException.class));
             }
             catch (Exception e) {
+                if (e instanceof AddaxException addaxException
+                        && addaxException.getErrorCode() == OVER_LIMIT_ERROR) {
+                    // dirty-record limit breaches are fatal even when batch write errors are ignored
+                    throw addaxException;
+                }
                 if (ESKey.isIgnoreWriteError(this.conf)) {
                     log.warn("failed to write after {} attempts, ignoring batch error: {}", trySize, e.getMessage());
                     return succeededCount.get();
