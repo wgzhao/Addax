@@ -29,6 +29,7 @@ import com.wgzhao.addax.core.compress.ZipCycleInputStream;
 import com.wgzhao.addax.core.constant.Type;
 import com.wgzhao.addax.core.element.BoolColumn;
 import com.wgzhao.addax.core.element.Column;
+import com.wgzhao.addax.core.element.ColumnCast;
 import com.wgzhao.addax.core.element.ColumnEntry;
 import com.wgzhao.addax.core.element.DateColumn;
 import com.wgzhao.addax.core.element.DoubleColumn;
@@ -57,7 +58,6 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.UnsupportedEncodingException;
 import java.nio.charset.UnsupportedCharsetException;
-import java.text.DateFormat;
 import java.text.ParseException;
 import java.util.ArrayList;
 import java.util.List;
@@ -521,14 +521,11 @@ public final class StorageReaderUtil
     private static DateColumn createDateColumn(String columnValue, ColumnEntry columnConfig)
             throws ParseException
     {
-        String formatString = columnConfig.getFormat();
-        if (StringUtils.isNotBlank(formatString)) {
-            DateFormat format = columnConfig.getDateFormat();
-            return new DateColumn(format.parse(columnValue));
+        if (StringUtils.isNotBlank(columnConfig.getFormat())) {
+            return ColumnCast.parseDateColumn(
+                    columnValue, columnConfig.getIsoDateFormatter(), columnConfig.getDateFormat());
         }
-        else {
-            return new DateColumn(new StringColumn(columnValue).asDate());
-        }
+        return ColumnCast.parseDateColumn(columnValue);
     }
 
     /**

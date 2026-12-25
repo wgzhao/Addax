@@ -471,10 +471,13 @@ public class HdfsHelper
      */
     protected static String formatTimeWithNanos(Column column, TimeZone timeZone)
     {
-        if (column.getType() == Column.Type.DATE && ((DateColumn) column).getSubType() == DateColumn.DateType.TIME) {
-            long nanos = ((DateColumn) column).getNanos();
+        if (column instanceof DateColumn dateColumn && dateColumn.getSubType() == DateColumn.DateType.TIME) {
+            if (dateColumn.getRawData() instanceof LocalTime lt) {
+                return lt.getNano() > 0 ? lt.toString() : column.asString();
+            }
+            long nanos = dateColumn.getNanos();
             if (nanos > 0) {
-                long timeMs = (Long) column.getRawData();
+                long timeMs = dateColumn.asLong();
                 // The raw value is an instant, not a wall clock reading: apply the same zone the
                 // default asString() path uses, and floorMod so pre-1970 values stay in range
                 long millisOfDay = Math.floorMod(timeMs + timeZone.getOffset(timeMs), MILLIS_PER_DAY);

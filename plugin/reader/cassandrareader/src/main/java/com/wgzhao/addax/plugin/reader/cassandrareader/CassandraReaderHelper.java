@@ -244,8 +244,7 @@ public class CassandraReaderHelper
                         case DECIMAL -> record.addColumn(new DoubleColumn(rs.getDecimal(i)));
                         case DATE -> {
                             LocalDate d = rs.getDate(i);
-                            record.addColumn(new DateColumn(
-                                    java.sql.Date.valueOf(java.time.LocalDate.of(d.getYear(), d.getMonth(), d.getDay()))));
+                            record.addColumn(new DateColumn(java.time.LocalDate.of(d.getYear(), d.getMonth(), d.getDay())));
                         }
                         case TIME -> record.addColumn(new LongColumn(rs.getTime(i)));
                         case TIMESTAMP -> record.addColumn(new DateColumn(rs.getTimestamp(i)));

@@ -175,10 +175,18 @@ Two quirks are recorded in the goldens rather than worked around:
   date/time column through one pattern, including `TIME` -- whose value is
   millis-of-day, so it comes out anchored at the epoch:
   `08:30:45` renders as `1970-01-01 08:30:45` (`160_mysql_datetime_to_txt`).
-- Without a `dateFormat`, the column's Java class decides the zone: `DATE`/`TIME` become
-  a `DateColumn` and render through `common.column.timeZone` (PRC/`GMT+8` by default),
-  while `TIMESTAMP` becomes a `TimestampColumn` and renders through the JVM zone. Two
-  columns of the same row can therefore be rendered in different zones.
+- Without a `dateFormat`, `DATE` and `TIME` (`DateColumn`) are timezone-free civil values
+  rendered directly in the proleptic Gregorian calendar without applying
+  `common.column.timeZone` (`165_postgresql_date_time_tz_txt`), whereas an epoch-millis
+  `DATETIME` `DateColumn` renders through `common.column.timeZone` (PRC/`GMT+8` by default)
+  and a `TIMESTAMP` (`TimestampColumn`) renders through the JVM zone.
+- Known upstream library/driver limitations on the `1582-10-05`..`1582-10-14` Gregorian
+  cutover gap dates (tracked upstream rather than worked around in Addax):
+  - `javadbf` (`dbfwriter`) requires `java.util.Date` for `DBFDataType.DATE` and formats it
+    with a hybrid `GregorianCalendar`, mapping `1582-10-05`..`1582-10-14` to `1582-10-15`..`1582-10-24`
+    (non-gap pre-1582 dates such as `1500-02-28` and `0001-01-01` round-trip intact).
+  - DuckDB JDBC maps `1582-10-05`..`1582-10-14` to `1582-10-20` in both `getObject(LocalDate.class)`
+    reads and `LocalDateTime` `TIMESTAMP` writes (`append(LocalDateTime)` / `setObject(LocalDateTime)`).
 
 Also worth knowing when writing job files: `connection.jdbcUrl` is read with
 `getString()`, so it must be a **plain string**. The list form (`["jdbc:..."]`) is

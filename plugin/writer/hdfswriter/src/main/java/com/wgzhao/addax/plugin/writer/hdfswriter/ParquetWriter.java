@@ -24,6 +24,7 @@ import com.alibaba.fastjson2.JSONObject;
 import com.wgzhao.addax.core.base.Constant;
 import com.wgzhao.addax.core.base.Key;
 import com.wgzhao.addax.core.element.Column;
+import com.wgzhao.addax.core.element.DateColumn;
 import com.wgzhao.addax.core.element.Record;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordReceiver;
@@ -50,6 +51,9 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -405,7 +409,7 @@ public class ParquetWriter
             case DOUBLE -> row.doubleValues[index] = column.asDouble();
             case BOOLEAN -> row.longValues[index] = column.asBoolean() ? 1L : 0L;
             case DECIMAL -> row.objectValues[index] = decimalToBinary(column.asBigDecimal(), plan.scale());
-            case TIMESTAMP -> row.objectValues[index] = tsToBinary(column.asTimestamp());
+            case TIMESTAMP -> row.objectValues[index] = columnToInt96(column);
             case DATE -> row.longValues[index] = dateToEpochDay(column);
             case BINARY -> row.objectValues[index] = Binary.fromConstantByteArray(column.asBytes());
             default -> {
@@ -465,7 +469,7 @@ public class ParquetWriter
             case BOOLEAN -> raw instanceof Boolean b ? b : Boolean.parseBoolean(raw.toString());
             case DECIMAL -> decimalToBinary(
                     raw instanceof BigDecimal bd ? bd : new BigDecimal(raw.toString()), scale);
-            case DATE -> (int) millisToEpochDay(java.sql.Date.valueOf(raw.toString()).getTime(), defaultTimeZone);
+            case DATE -> (int) LocalDate.parse(raw.toString()).toEpochDay();
             case TIMESTAMP -> tsToBinary(Timestamp.valueOf(raw.toString()));
             case BINARY -> Binary.fromConstantByteArray(
                     raw instanceof byte[] b ? b : raw.toString().getBytes(StandardCharsets.UTF_8));
@@ -567,10 +571,13 @@ public class ParquetWriter
      */
     private int dateToEpochDay(Column column)
     {
-        long millis = column.getType() == Column.Type.DATE
-                ? (Long) column.getRawData()
-                : column.asLong();
-        return (int) millisToEpochDay(millis, defaultTimeZone);
+        if (column instanceof DateColumn dateCol && dateCol.getRawData() instanceof LocalDate ld) {
+            return (int) ld.toEpochDay();
+        }
+        if (column instanceof DateColumn dateCol && dateCol.getRawData() instanceof LocalDateTime ldt) {
+            return (int) ldt.toLocalDate().toEpochDay();
+        }
+        return (int) millisToEpochDay(column.asLong(), defaultTimeZone);
     }
 
     /**
@@ -584,14 +591,27 @@ public class ParquetWriter
      * @param ts the {@link Timestamp} to convert
      * @return {@link Binary}
      */
+    private Binary columnToInt96(Column column)
+    {
+        if (column instanceof DateColumn dateCol && !(dateCol.getRawData() instanceof Long)) {
+            Instant instant = dateCol.asLocalDateTime().atZone(defaultTimeZone.toZoneId()).toInstant();
+            return tsToBinary(instant.toEpochMilli(), instant.getNano());
+        }
+        return tsToBinary(column.asTimestamp());
+    }
+
     private Binary tsToBinary(Timestamp ts)
     {
-        long millis = ts.getTime();
+        return tsToBinary(ts.getTime(), ts.getNanos());
+    }
+
+    private Binary tsToBinary(long millis, int nanos)
+    {
         // floorDiv/floorMod rather than plain division: truncation rounds towards zero, so any
         // pre-1970 value would leave a negative time-of-day inside the 12-byte INT96 buffer
         int julianDays = (int) Math.floorDiv(millis, MILLIS_PER_DAY) + JULIAN_EPOCH_OFFSET_DAYS;
         long nanosOfDay = Math.floorMod(millis, MILLIS_PER_DAY) * NANOS_PER_MILLISECOND
-                + ts.getNanos() % NANOS_PER_MILLISECOND;
+                + nanos % NANOS_PER_MILLISECOND;
 
         // Write INT96 timestamp directly in little-endian without allocating a ByteBuffer
         byte[] buf = new byte[12];

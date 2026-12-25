@@ -20,6 +20,7 @@
 package com.wgzhao.addax.plugin.writer.sqlitewriter;
 
 import com.wgzhao.addax.core.element.Column;
+import com.wgzhao.addax.core.element.DateColumn;
 import com.wgzhao.addax.core.plugin.RecordReceiver;
 import com.wgzhao.addax.core.spi.Writer;
 import com.wgzhao.addax.core.util.Configuration;
@@ -30,6 +31,7 @@ import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Types;
 import java.text.SimpleDateFormat;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
 
 import static com.wgzhao.addax.core.base.Constant.DEFAULT_DATE_FORMAT;
@@ -45,6 +47,8 @@ public class SqliteWriter
     // milliseconds are part of the value the reader can produce from a TEXT DATETIME,
     // so the text form has to carry them too
     private static final String TIMESTAMP_FORMAT = "yyyy-MM-dd HH:mm:ss.SSS";
+    private static final DateTimeFormatter ISO_DATE_FORMATTER = DateTimeFormatter.ofPattern(DEFAULT_DATE_FORMAT);
+    private static final DateTimeFormatter ISO_TIMESTAMP_FORMATTER = DateTimeFormatter.ofPattern(TIMESTAMP_FORMAT);
 
     /** Job. */
     public static class Job
@@ -122,16 +126,26 @@ public class SqliteWriter
                         // SQLite does not have a storage class set aside for storing dates and/or times.
                         // Instead, the built-in Date And Time Functions of SQLite are capable of storing dates and times as
                         // TEXT, REAL, or INTEGER values: https://www.sqlite.org/datatype3.html
-                        SimpleDateFormat sdf = new SimpleDateFormat(DEFAULT_DATE_FORMAT);
-                        preparedStatement.setString(columnIndex, sdf.format(column.asDate()));
+                        if (column instanceof DateColumn dateCol) {
+                            preparedStatement.setString(columnIndex, ISO_DATE_FORMATTER.format(dateCol.asLocalDateTime()));
+                        }
+                        else {
+                            SimpleDateFormat sdf = new SimpleDateFormat(DEFAULT_DATE_FORMAT);
+                            preparedStatement.setString(columnIndex, sdf.format(column.asDate()));
+                        }
                         return preparedStatement;
                     }
                     if (columnSqlType == Types.TIMESTAMP) {
                         // the driver binds a Timestamp as epoch milliseconds, which turns a DATETIME
                         // column into INTEGER data and mixes it with the TEXT values written by
                         // earlier driver versions; keep TEXT and preserve the milliseconds
-                        SimpleDateFormat sdf = new SimpleDateFormat(TIMESTAMP_FORMAT);
-                        preparedStatement.setString(columnIndex, sdf.format(column.asTimestamp()));
+                        if (column instanceof DateColumn dateCol) {
+                            preparedStatement.setString(columnIndex, ISO_TIMESTAMP_FORMATTER.format(dateCol.asLocalDateTime()));
+                        }
+                        else {
+                            SimpleDateFormat sdf = new SimpleDateFormat(TIMESTAMP_FORMAT);
+                            preparedStatement.setString(columnIndex, sdf.format(column.asTimestamp()));
+                        }
                         return preparedStatement;
                     }
                     if (columnSqlType == Types.DECIMAL || columnSqlType == Types.NUMERIC) {

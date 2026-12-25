@@ -21,6 +21,7 @@ package com.wgzhao.addax.plugin.writer.icebergwriter;
 
 import com.alibaba.fastjson2.JSON;
 import com.wgzhao.addax.core.element.Column;
+import com.wgzhao.addax.core.element.DateColumn;
 import com.wgzhao.addax.core.element.Record;
 import com.wgzhao.addax.core.element.StringColumn;
 import com.wgzhao.addax.core.exception.AddaxException;
@@ -409,16 +410,25 @@ public class IcebergWriter
 
         private static LocalDate toDate(Column column)
         {
+            if (column instanceof DateColumn dateCol) {
+                return dateCol.asLocalDate();
+            }
             return column.asLong() == null ? null : column.asTimestamp().toLocalDateTime().toLocalDate();
         }
 
         private static LocalTime toTime(Column column)
         {
+            if (column instanceof DateColumn dateCol) {
+                return dateCol.asLocalTime();
+            }
             return column.asLong() == null ? null : column.asTimestamp().toLocalDateTime().toLocalTime();
         }
 
         private static LocalDateTime toTimestamp(Column column)
         {
+            if (column instanceof DateColumn dateCol) {
+                return dateCol.asLocalDateTime();
+            }
             return column.asLong() == null ? null : column.asTimestamp().toLocalDateTime();
         }
 

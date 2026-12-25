@@ -61,8 +61,6 @@ import org.apache.paimon.types.TimestampType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.sql.Date;
-import java.sql.Time;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.util.ArrayList;
@@ -520,7 +518,7 @@ public class PaimonReader
             }
             case CHAR, VARCHAR -> new StringColumn(row.getString(pos).toString());
             case BINARY, VARBINARY -> new BytesColumn(row.getBinary(pos));
-            case DATE -> new DateColumn(Date.valueOf(LocalDate.ofEpochDay(row.getInt(pos))));
+            case DATE -> new DateColumn(LocalDate.ofEpochDay(row.getInt(pos)));
             case TIME_WITHOUT_TIME_ZONE -> toTimeColumn(row.getInt(pos));
             case TIMESTAMP_WITHOUT_TIME_ZONE -> {
                 int precision = ((TimestampType) type).getPrecision();
@@ -571,10 +569,7 @@ public class PaimonReader
 
     private static Column toTimeColumn(int millisOfDay)
     {
-        LocalTime lt = LocalTime.ofNanoOfDay(millisOfDay * 1_000_000L);
-        DateColumn column = new DateColumn(Time.valueOf(lt));
-        column.setNanos(lt.getNano());
-        return column;
+        return new DateColumn(LocalTime.ofNanoOfDay(millisOfDay * 1_000_000L));
     }
 
     private static List<Object> toJavaArray(InternalArray array, DataType elementType)

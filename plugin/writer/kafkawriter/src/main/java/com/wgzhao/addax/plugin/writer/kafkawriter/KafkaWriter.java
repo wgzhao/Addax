@@ -21,6 +21,7 @@ package com.wgzhao.addax.plugin.writer.kafkawriter;
 
 import com.alibaba.fastjson2.JSON;
 import com.wgzhao.addax.core.element.Column;
+import com.wgzhao.addax.core.element.DateColumn;
 import com.wgzhao.addax.core.element.Record;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordReceiver;
@@ -31,7 +32,12 @@ import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.serialization.StringSerializer;
 
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.ZoneId;
 import java.util.Collections;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -160,7 +166,7 @@ public class KafkaWriter
                             message.put(key, column.asBoolean());
                             break;
                         case DATE:
-                            message.put(key, column.asDate());
+                            message.put(key, toJsonDate(column));
                             break;
                         case BYTES:
                             message.put(key, column.asBytes());
@@ -184,6 +190,23 @@ public class KafkaWriter
                     }
                 });
             }
+        }
+
+        private static Object toJsonDate(Column column)
+        {
+            if (column instanceof DateColumn dateCol) {
+                Object raw = dateCol.getRawData();
+                if (raw instanceof LocalDate ld) {
+                    return Date.from(ld.atStartOfDay(ZoneId.systemDefault()).toInstant());
+                }
+                if (raw instanceof LocalTime lt) {
+                    return Date.from(LocalDate.ofEpochDay(0).atTime(lt).atZone(ZoneId.systemDefault()).toInstant());
+                }
+                if (raw instanceof LocalDateTime ldt) {
+                    return Date.from(ldt.atZone(ZoneId.systemDefault()).toInstant());
+                }
+            }
+            return column.asDate();
         }
     }
 }

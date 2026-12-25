@@ -52,6 +52,10 @@ import java.io.OutputStreamWriter;
 import java.io.UnsupportedEncodingException;
 import java.text.DateFormat;
 import java.text.SimpleDateFormat;
+import java.time.DateTimeException;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashSet;
@@ -449,6 +453,15 @@ public final class StorageWriterUtil
         String nullFormat = config.getString(Key.NULL_FORMAT);
         String dateFormat = config.getString(Key.DATE_FORMAT);
         DateFormat dateParse = StringUtils.isNotBlank(dateFormat) ? new SimpleDateFormat(dateFormat) : null;
+        DateTimeFormatter isoDateFormatter = null;
+        if (StringUtils.isNotBlank(dateFormat)) {
+            try {
+                isoDateFormatter = DateTimeFormatter.ofPattern(dateFormat);
+            }
+            catch (IllegalArgumentException ignored) {
+                // Fall back to SimpleDateFormat for legacy patterns not accepted by DateTimeFormatter
+            }
+        }
 
         // Validate and set field delimiter
         String delimiterInStr = config.getString(Key.FIELD_DELIMITER);
@@ -461,7 +474,7 @@ public final class StorageWriterUtil
         // field per physical line). commons-csv rejects line-break delimiters, so those records
         // are emitted manually instead of going through CSVPrinter.
         if (fieldDelimiter == '\n' || fieldDelimiter == '\r') {
-            writePlainRecords(lineReceiver, writer, nullFormat, dateParse, fieldDelimiter, taskPluginCollector);
+            writePlainRecords(lineReceiver, writer, nullFormat, dateParse, isoDateFormatter, fieldDelimiter, taskPluginCollector);
             return;
         }
 
@@ -479,7 +492,7 @@ public final class StorageWriterUtil
         Record record;
         try (CSVPrinter csvPrinter = new CSVPrinter(writer, csvBuilder.get())) {
             while ((record = lineReceiver.getFromReader()) != null) {
-                List<String> result = recordToList(record, nullFormat, dateParse, taskPluginCollector);
+                List<String> result = recordToList(record, nullFormat, dateParse, isoDateFormatter, taskPluginCollector);
                 if (result != null) {
                     csvPrinter.printRecord(result);
                 }
@@ -494,13 +507,14 @@ public final class StorageWriterUtil
      * puts every field of one record on its own physical line.
      */
     private static void writePlainRecords(RecordReceiver lineReceiver, BufferedWriter writer, String nullFormat,
-            DateFormat dateParse, char fieldDelimiter, TaskPluginCollector taskPluginCollector)
+            DateFormat dateParse, DateTimeFormatter isoDateFormatter, char fieldDelimiter,
+            TaskPluginCollector taskPluginCollector)
             throws IOException
     {
         String separator = String.valueOf(fieldDelimiter);
         Record record;
         while ((record = lineReceiver.getFromReader()) != null) {
-            List<String> result = recordToList(record, nullFormat, dateParse, taskPluginCollector);
+            List<String> result = recordToList(record, nullFormat, dateParse, isoDateFormatter, taskPluginCollector);
             if (result != null) {
                 writer.write(String.join(separator, result));
                 writer.write('\n');
@@ -514,10 +528,12 @@ public final class StorageWriterUtil
      * @param record the record to convert
      * @param nullFormat format for null values
      * @param dateParse date formatter (can be null)
+     * @param isoDateFormatter ISO proleptic formatter matching dateFormat (can be null)
      * @param taskPluginCollector collector for error handling
      * @return list of string values, or null if conversion fails
      */
-    private static List<String> recordToList(Record record, String nullFormat, DateFormat dateParse, TaskPluginCollector taskPluginCollector)
+    private static List<String> recordToList(Record record, String nullFormat, DateFormat dateParse,
+            DateTimeFormatter isoDateFormatter, TaskPluginCollector taskPluginCollector)
     {
         try {
             List<String> splitRows = new ArrayList<>();
@@ -525,7 +541,7 @@ public final class StorageWriterUtil
 
             for (int i = 0; i < recordLength; i++) {
                 Column column = record.getColumn(i);
-                String value = convertColumnToString(column, nullFormat, dateParse);
+                String value = convertColumnToString(column, nullFormat, dateParse, isoDateFormatter);
                 splitRows.add(value);
             }
 
@@ -544,9 +560,11 @@ public final class StorageWriterUtil
      * @param column the column to convert
      * @param nullFormat format for null values
      * @param dateParse date formatter (can be null)
+     * @param isoDateFormatter ISO proleptic formatter matching dateFormat (can be null)
      * @return string representation of the column
      */
-    private static String convertColumnToString(Column column, String nullFormat, DateFormat dateParse)
+    private static String convertColumnToString(Column column, String nullFormat, DateFormat dateParse,
+            DateTimeFormatter isoDateFormatter)
     {
         if (column == null || column.getRawData() == null) {
             return nullFormat;
@@ -569,6 +587,21 @@ public final class StorageWriterUtil
         }
 
         if (dateParse != null) {
+            if (isoDateFormatter != null && column instanceof DateColumn dateCol) {
+                // asLocalDateTime() handles civil LocalDate/LocalTime/LocalDateTime as well as
+                // proleptic epoch millis (e.g. StreamReader) on the ISO proleptic calendar so
+                // pre-1582 dates do not shift through SimpleDateFormat's hybrid calendar
+                LocalDateTime ldt = dateCol.asLocalDateTime();
+                if (ldt != null) {
+                    try {
+                        return isoDateFormatter.format(ldt);
+                    }
+                    catch (DateTimeException e) {
+                        return isoDateFormatter.withZone(ZoneId.systemDefault())
+                                .format(ldt.atZone(ZoneId.systemDefault()));
+                    }
+                }
+            }
             return dateParse.format(column.asDate());
         }
 

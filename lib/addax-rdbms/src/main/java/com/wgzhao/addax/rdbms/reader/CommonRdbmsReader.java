@@ -57,6 +57,8 @@ import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.SQLXML;
 import java.sql.Types;
+import java.time.LocalDate;
+import java.time.LocalTime;
 import java.util.Calendar;
 import java.util.List;
 import java.util.Objects;
@@ -197,8 +199,9 @@ public class CommonRdbmsReader
         // row-invariant and are materialized once per ResultSet instead of per row
         private ResultSetMetaData cachedMetaData;
 
-        // TIME(6) sub-second read state: once the driver fails to return LocalTime,
-        // stop probing it on later rows and warn about the lost precision once
+        // JDBC 4.2 LocalDate/LocalTime probe state: once the driver fails to return them,
+        // stop probing on later rows and fall back to legacy java.sql.Date/Time
+        private boolean localDateProbeFailed;
         private boolean localTimeProbeFailed;
         private boolean localTimeFallbackWarned;
         private int[] cachedColTypes;
@@ -419,21 +422,17 @@ public class CommonRdbmsReader
                 case Types.DOUBLE:
                     return new DoubleColumn(rs.getString(i));
                 case Types.TIME: {
-                    java.sql.Time time = rs.getTime(i);
-                    int nanos = 0;
-                    // some drivers (MySQL Connector/J) report scale 0 for TIME(6) columns, so the
-                    // fractional digits cannot be detected from metadata; probe LocalTime per cell
-                    // and stop probing only after the driver proved it cannot return one
+                    // Read LocalTime directly when the driver supports JDBC 4.2 so TIME stays
+                    // timezone-free and retains sub-second precision (some drivers like MySQL
+                    // Connector/J report scale 0 for TIME(6), so metadata cannot decide this)
                     if (!localTimeProbeFailed) {
                         try {
-                            java.time.LocalTime lt = rs.getObject(i, java.time.LocalTime.class);
-                            if (lt != null) {
-                                nanos = lt.getNano();
-                            }
+                            LocalTime lt = rs.getObject(i, LocalTime.class);
+                            return new DateColumn(lt, cachedScales[i]);
                         }
                         catch (SQLException | AbstractMethodError | RuntimeException e) {
-                            // driver cannot return LocalTime for TIME columns; keep the millisecond
-                            // value from now on and report the lost precision once per task
+                            // driver cannot return LocalTime for TIME columns; fall back to
+                            // java.sql.Time from now on and report the lost precision once per task
                             localTimeProbeFailed = true;
                             if (!localTimeFallbackWarned) {
                                 localTimeFallbackWarned = true;
@@ -442,10 +441,22 @@ public class CommonRdbmsReader
                             }
                         }
                     }
-                    return new DateColumn(time, nanos, cachedScales[i]);
+                    return new DateColumn(rs.getTime(i), 0, cachedScales[i]);
                 }
-                case Types.DATE:
+                case Types.DATE: {
+                    // Read LocalDate directly when supported so civil dates are never shifted by
+                    // the JVM timezone or java.sql.Date's 1582 Julian/Gregorian cutover
+                    if (!localDateProbeFailed) {
+                        try {
+                            LocalDate ld = rs.getObject(i, LocalDate.class);
+                            return new DateColumn(ld);
+                        }
+                        catch (SQLException | AbstractMethodError | RuntimeException e) {
+                            localDateProbeFailed = true;
+                        }
+                    }
                     return new DateColumn(rs.getDate(i));
+                }
                 case Types.TIMESTAMP:
                     return new TimestampColumn(rs.getTimestamp(i, CALENDAR_INSTANCE.get()));
                 case Types.BINARY:

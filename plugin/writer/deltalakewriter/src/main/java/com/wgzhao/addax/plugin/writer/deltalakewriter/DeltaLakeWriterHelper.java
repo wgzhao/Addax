@@ -20,6 +20,7 @@
 package com.wgzhao.addax.plugin.writer.deltalakewriter;
 
 import com.wgzhao.addax.core.element.Column;
+import com.wgzhao.addax.core.element.DateColumn;
 import com.wgzhao.addax.core.element.TimestampColumn;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.util.Configuration;
@@ -324,6 +325,9 @@ public final class DeltaLakeWriterHelper
 
     private static int toEpochDays(Column col)
     {
+        if (col instanceof DateColumn dateCol) {
+            return Math.toIntExact(dateCol.asLocalDate().toEpochDay());
+        }
         Object raw = col.getRawData();
         if (raw instanceof String s) {
             String trimmed = s.trim();
@@ -348,6 +352,13 @@ public final class DeltaLakeWriterHelper
      */
     private static long toEpochMicros(Column col, boolean ntz)
     {
+        if (col instanceof DateColumn dateCol && !(dateCol.getRawData() instanceof Long)) {
+            LocalDateTime ldt = dateCol.asLocalDateTime();
+            if (ntz) {
+                return instantToMicros(ldt.toInstant(ZoneOffset.UTC));
+            }
+            return instantToMicros(ldt.atZone(ZoneId.systemDefault()).toInstant());
+        }
         if (col instanceof TimestampColumn tsCol) {
             Timestamp ts = tsCol.asTimestamp();
             return timestampToMicros(ts, ntz);

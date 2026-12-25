@@ -52,6 +52,9 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
@@ -172,10 +175,19 @@ public class OrcWriter
         switch (columnType) {
             case TINYINT, SMALLINT, INT, BIGINT, BOOLEAN -> ((LongColumnVector) col).vector[row] = recordColumn.asLong();
             case DATE -> {
-                long millis = recordColumn.getType() == Column.Type.DATE
-                        ? (Long) recordColumn.getRawData()
-                        : recordColumn.asDate().getTime();
-                ((LongColumnVector) col).vector[row] = millisToEpochDay(millis, defaultTimeZone);
+                if (recordColumn instanceof DateColumn dateCol && dateCol.getRawData() instanceof LocalDate ld) {
+                    // Civil LocalDate already carries the exact ISO proleptic epoch day
+                    ((LongColumnVector) col).vector[row] = ld.toEpochDay();
+                }
+                else if (recordColumn instanceof DateColumn dateCol && dateCol.getRawData() instanceof LocalDateTime ldt) {
+                    ((LongColumnVector) col).vector[row] = ldt.toLocalDate().toEpochDay();
+                }
+                else {
+                    long millis = recordColumn.getType() == Column.Type.DATE
+                            ? recordColumn.asLong()
+                            : recordColumn.asDate().getTime();
+                    ((LongColumnVector) col).vector[row] = millisToEpochDay(millis, defaultTimeZone);
+                }
             }
             case FLOAT, DOUBLE -> ((DoubleColumnVector) col).vector[row] = recordColumn.asDouble();
             case DECIMAL -> {
@@ -188,15 +200,23 @@ public class OrcWriter
             }
             case TIMESTAMP -> {
                 TimestampColumnVector tcv = (TimestampColumnVector) col;
-                if (recordColumn.getType() == Column.Type.DATE) {
-                    long millis = (Long) recordColumn.getRawData();
-                    tcv.time[row] = millis;
-                    long subSecNanos = Math.floorMod(millis, 1000L) * NANOS_PER_MILLISECOND;
-                    long extraNanos = ((DateColumn) recordColumn).getNanos();
-                    if (extraNanos > 0) {
-                        subSecNanos += extraNanos % NANOS_PER_MILLISECOND;
+                if (recordColumn instanceof DateColumn dateCol) {
+                    if (dateCol.getRawData() instanceof Long millis) {
+                        tcv.time[row] = millis;
+                        long subSecNanos = Math.floorMod(millis, 1000L) * NANOS_PER_MILLISECOND;
+                        long extraNanos = dateCol.getNanos();
+                        if (extraNanos > 0) {
+                            subSecNanos += extraNanos % NANOS_PER_MILLISECOND;
+                        }
+                        tcv.nanos[row] = (int) subSecNanos;
                     }
-                    tcv.nanos[row] = (int) subSecNanos;
+                    else {
+                        // Encode civil LocalDate/LocalTime/LocalDateTime directly via Instant so
+                        // pre-1582 gap dates do not route through java.sql.Timestamp's hybrid calendar
+                        Instant instant = dateCol.asLocalDateTime().atZone(defaultTimeZone.toZoneId()).toInstant();
+                        tcv.time[row] = instant.toEpochMilli();
+                        tcv.nanos[row] = instant.getNano();
+                    }
                 }
                 else {
                     tcv.set(row, recordColumn.asTimestamp());

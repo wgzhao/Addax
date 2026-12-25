@@ -50,8 +50,6 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
-import java.sql.Date;
-import java.sql.Time;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -416,7 +414,7 @@ public class IcebergReader
                 case FLOAT -> new DoubleColumn(((Number) value).doubleValue());
                 case DOUBLE -> new DoubleColumn((Double) value);
                 case DECIMAL -> new DoubleColumn((BigDecimal) value);
-                case DATE -> new DateColumn(Date.valueOf((LocalDate) value));
+                case DATE -> new DateColumn((LocalDate) value);
                 case TIME -> toTimeColumn((LocalTime) value);
                 case TIMESTAMP, TIMESTAMP_NANO -> toTimestampColumn(value);
                 case STRING, UUID -> new StringColumn(String.valueOf(value));
@@ -449,9 +447,7 @@ public class IcebergReader
 
     private static Column toTimeColumn(LocalTime lt)
     {
-        DateColumn column = new DateColumn(Time.valueOf(lt));
-        column.setNanos(lt.getNano());
-        return column;
+        return new DateColumn(lt);
     }
 
     private static Column toTimestampColumn(Object value)

@@ -22,6 +22,7 @@ package com.wgzhao.addax.plugin.writer.hbase20xsqlwriter;
 import com.wgzhao.addax.core.base.HBaseConstant;
 import com.wgzhao.addax.core.base.HBaseKey;
 import com.wgzhao.addax.core.element.Column;
+import com.wgzhao.addax.core.element.DateColumn;
 import com.wgzhao.addax.core.element.Record;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordReceiver;
@@ -40,6 +41,9 @@ import java.sql.Statement;
 import java.sql.Time;
 import java.sql.Timestamp;
 import java.sql.Types;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -63,6 +67,9 @@ public class HBase20xSQLWriterTask
     private int numberOfColumnsToRead;
     private int[] columnTypes;
     private List<String> columns;
+    private boolean localDateBindFailed;
+    private boolean localTimeBindFailed;
+    private boolean localDateTimeBindFailed;
     private String fullTableName;
 
     private NullModeType nullModeType;
@@ -307,17 +314,50 @@ public class HBase20xSQLWriterTask
 
                 case Types.DATE:
                 case HBaseConstant.TYPE_UNSIGNED_DATE:
+                    if (sqlType == Types.DATE && col instanceof DateColumn dateCol
+                            && dateCol.getRawData() instanceof LocalDate ld && !localDateBindFailed) {
+                        try {
+                            pstmt.setObject(pos, ld);
+                            break;
+                        }
+                        catch (SQLException | AbstractMethodError e) {
+                            localDateBindFailed = true;
+                        }
+                    }
                     pstmt.setDate(pos, new Date(col.asDate().getTime()));
                     break;
 
                 case Types.TIME:
                 case HBaseConstant.TYPE_UNSIGNED_TIME:
+                    if (sqlType == Types.TIME && col instanceof DateColumn dateCol
+                            && dateCol.getRawData() instanceof LocalTime lt && !localTimeBindFailed) {
+                        try {
+                            pstmt.setObject(pos, lt);
+                            break;
+                        }
+                        catch (SQLException | AbstractMethodError e) {
+                            localTimeBindFailed = true;
+                        }
+                    }
                     pstmt.setTime(pos, new Time(col.asDate().getTime()));
                     break;
 
                 case Types.TIMESTAMP:
                 case HBaseConstant.TYPE_UNSIGNED_TIMESTAMP:
-                    pstmt.setTimestamp(pos, new Timestamp(col.asDate().getTime()));
+                    if (sqlType == Types.TIMESTAMP && col instanceof DateColumn dateCol
+                            && !(dateCol.getRawData() instanceof Long) && !localDateTimeBindFailed) {
+                        LocalDateTime ldt = dateCol.asLocalDateTime();
+                        if (ldt != null) {
+                            try {
+                                pstmt.setObject(pos, ldt);
+                                break;
+                            }
+                            catch (SQLException | AbstractMethodError e) {
+                                localDateTimeBindFailed = true;
+                            }
+                        }
+                    }
+                    pstmt.setTimestamp(pos, col.asTimestamp());
                     break;
 
                 default:

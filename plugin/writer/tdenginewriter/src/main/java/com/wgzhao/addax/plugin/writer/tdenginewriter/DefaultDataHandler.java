@@ -26,6 +26,7 @@ import com.taosdata.jdbc.utils.Utils;
 import com.wgzhao.addax.core.base.Constant;
 import com.wgzhao.addax.core.base.Key;
 import com.wgzhao.addax.core.element.Column;
+import com.wgzhao.addax.core.element.DateColumn;
 import com.wgzhao.addax.core.element.Record;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordReceiver;
@@ -39,6 +40,10 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Timestamp;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
@@ -269,14 +274,14 @@ public class DefaultDataHandler
         TimestampPrecision timestampPrecision = schemaManager.loadDatabasePrecision();
         switch (column.getType()) {
             case DATE: {
-                Date value = column.asDate();
+                long epochMillis = epochMillisOf(column);
                 switch (timestampPrecision) {
                     case MILLISEC:
-                        return "" + (value.getTime());
+                        return "" + epochMillis;
                     case MICROSEC:
-                        return "" + (value.getTime() * 1000);
+                        return "" + (epochMillis * 1000);
                     case NANOSEC:
-                        return "" + (value.getTime() * 1000_000);
+                        return "" + (epochMillis * 1000_000);
                     default:
                         return "'" + column.asString() + "'";
                 }
@@ -348,9 +353,8 @@ public class DefaultDataHandler
                     .append(" ");
             // timestamp
             Column column = record.getColumn(indexOf(ts.field));
-            Object tsValue = column.getRawData();
-            if (column.getType() == Column.Type.DATE && tsValue instanceof Date) {
-                long time = column.asDate().getTime();
+            if (column.getType() == Column.Type.DATE) {
+                long time = epochMillisOf(column);
                 switch (timestampPrecision) {
                     case NANOSEC:
                         sb.append(time * 1000000);
@@ -407,10 +411,28 @@ public class DefaultDataHandler
         return count;
     }
 
+    private static long epochMillisOf(Column column)
+    {
+        if (column instanceof DateColumn dateCol) {
+            Object raw = dateCol.getRawData();
+            if (raw instanceof LocalDate ld) {
+                return ld.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli();
+            }
+            if (raw instanceof LocalTime lt) {
+                return LocalDate.ofEpochDay(0).atTime(lt).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+            }
+            if (raw instanceof LocalDateTime ldt) {
+                return ldt.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+            }
+            return dateCol.asLong();
+        }
+        return column.asDate().getTime();
+    }
+
     private long dateAsLong(Column column)
     {
         TimestampPrecision timestampPrecision = schemaManager.loadDatabasePrecision();
-        long time = column.asDate().getTime();
+        long time = epochMillisOf(column);
         switch (timestampPrecision) {
             case NANOSEC:
                 return time * 1000000;

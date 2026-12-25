@@ -21,6 +21,7 @@ package com.wgzhao.addax.plugin.writer.paimonwriter;
 
 import com.alibaba.fastjson2.JSON;
 import com.wgzhao.addax.core.element.Column;
+import com.wgzhao.addax.core.element.DateColumn;
 import com.wgzhao.addax.core.element.Record;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordReceiver;
@@ -54,6 +55,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -399,10 +402,18 @@ public class PaimonWriter
                             decimalType.getPrecision(), decimalType.getScale());
                 case DATE:
                     // Paimon keeps DATE as an int holding days since epoch, not as a timestamp
+                    if (column instanceof DateColumn dateCol) {
+                        LocalDate ld = dateCol.asLocalDate();
+                        return ld == null ? null : (int) ld.toEpochDay();
+                    }
                     java.util.Date date = column.asDate();
                     return date == null ? null : (int) new java.sql.Date(date.getTime()).toLocalDate().toEpochDay();
                 case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
                 case TIMESTAMP_WITHOUT_TIME_ZONE:
+                    if (column instanceof DateColumn dateCol) {
+                        LocalDateTime ldt = dateCol.asLocalDateTime();
+                        return ldt == null ? null : Timestamp.fromLocalDateTime(ldt);
+                    }
                     java.sql.Timestamp ts = column.asTimestamp();
                     return ts == null ? null : Timestamp.fromSQLTimestamp(ts);
                 case VARBINARY:
@@ -477,7 +488,7 @@ public class PaimonWriter
                     return Decimal.fromBigDecimal(new BigDecimal(text),
                             decimalType.getPrecision(), decimalType.getScale());
                 case DATE:
-                    return (int) java.sql.Date.valueOf(text).toLocalDate().toEpochDay();
+                    return (int) LocalDate.parse(text).toEpochDay();
                 case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
                 case TIMESTAMP_WITHOUT_TIME_ZONE:
                     return Timestamp.fromSQLTimestamp(java.sql.Timestamp.valueOf(text));

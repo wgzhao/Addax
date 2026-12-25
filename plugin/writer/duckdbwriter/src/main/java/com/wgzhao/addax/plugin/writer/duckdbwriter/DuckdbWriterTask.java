@@ -37,6 +37,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneId;
 import java.util.Arrays;
@@ -321,7 +322,9 @@ class DuckdbWriterTask
             case "TIMESTAMP_S":
             case "TIMESTAMP_MS":
             case "TIMESTAMP_NS":
-                target.append(column.asTimestamp().toLocalDateTime());
+                // Pass civil LocalDateTime directly; note that DuckDB JDBC currently shifts
+                // 1582-10-05..14 cutover gap dates inside the driver itself
+                target.append(toLocalDateTime(column));
                 break;
             default:
                 // guarded by the whitelist check when the appender was opened
@@ -332,17 +335,26 @@ class DuckdbWriterTask
 
     private static LocalDate toLocalDate(Column column)
     {
+        if (column instanceof DateColumn dateColumn) {
+            return dateColumn.asLocalDate();
+        }
         return LocalDate.ofInstant(column.asDate().toInstant(), ZoneId.systemDefault());
     }
 
     private static LocalTime toLocalTime(Column column)
     {
-        LocalTime value = LocalTime.ofInstant(column.asDate().toInstant(), ZoneId.systemDefault());
         if (column instanceof DateColumn dateColumn) {
-            // the shared writer keeps sub-second digits this way, so match it to stay consistent
-            value = value.withNano((int) dateColumn.getNanos());
+            return dateColumn.asLocalTime();
         }
-        return value;
+        return LocalTime.ofInstant(column.asDate().toInstant(), ZoneId.systemDefault());
+    }
+
+    private static LocalDateTime toLocalDateTime(Column column)
+    {
+        if (column instanceof DateColumn dateColumn) {
+            return dateColumn.asLocalDateTime();
+        }
+        return column.asTimestamp().toLocalDateTime();
     }
 
     /**

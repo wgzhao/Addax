@@ -61,6 +61,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneId;
@@ -582,7 +583,13 @@ public class BigQueryWriter
             Timestamp ts = tsCol.asTimestamp();
             return ts == null ? null : DATE_FMT.format(ts.toInstant().atZone(zoneId).toLocalDate());
         }
-        if (col instanceof DateColumn) {
+        if (col instanceof DateColumn dateCol) {
+            if (dateCol.getRawData() instanceof LocalDate ld) {
+                return DATE_FMT.format(ld);
+            }
+            if (dateCol.getRawData() instanceof LocalDateTime ldt) {
+                return DATE_FMT.format(ldt.toLocalDate());
+            }
             Date date = col.asDate();
             return date == null ? null : DATE_FMT.format(date.toInstant().atZone(zoneId).toLocalDate());
         }
@@ -596,6 +603,12 @@ public class BigQueryWriter
             return ts == null ? null : TIME_FMT.format(ts.toInstant().atZone(zoneId).toLocalTime());
         }
         if (col instanceof DateColumn dateCol) {
+            if (dateCol.getRawData() instanceof LocalTime lt) {
+                return TIME_FMT.format(lt);
+            }
+            if (dateCol.getRawData() instanceof LocalDateTime ldt) {
+                return TIME_FMT.format(ldt.toLocalTime());
+            }
             Long millis = dateCol.asLong();
             if (millis == null) {
                 return null;
@@ -617,6 +630,15 @@ public class BigQueryWriter
             return ts == null ? null : DATETIME_FMT.format(ts.toInstant().atZone(zoneId).toLocalDateTime());
         }
         if (col instanceof DateColumn dateCol) {
+            if (dateCol.getRawData() instanceof LocalDateTime ldt) {
+                return DATETIME_FMT.format(ldt);
+            }
+            if (dateCol.getRawData() instanceof LocalDate ld) {
+                return DATETIME_FMT.format(ld.atStartOfDay());
+            }
+            if (dateCol.getRawData() instanceof LocalTime lt) {
+                return DATETIME_FMT.format(LocalDate.ofEpochDay(0).atTime(lt));
+            }
             Long millis = dateCol.asLong();
             if (millis == null) {
                 return null;

@@ -28,6 +28,7 @@ import com.wgzhao.addax.core.base.Constant;
 import com.wgzhao.addax.core.base.Key;
 import com.wgzhao.addax.core.element.BoolColumn;
 import com.wgzhao.addax.core.element.Column;
+import com.wgzhao.addax.core.element.ColumnCast;
 import com.wgzhao.addax.core.element.DateColumn;
 import com.wgzhao.addax.core.element.DoubleColumn;
 import com.wgzhao.addax.core.element.LongColumn;
@@ -55,6 +56,7 @@ import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.text.DateFormat;
 import java.text.SimpleDateFormat;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -103,7 +105,7 @@ public class JsonReader
          * @param dateFormat the format used to parse a date column, ignored for the other types
          * @return the parsed column
          */
-        Column parse(String value, DateFormat dateFormat)
+        Column parse(String value, DateTimeFormatter isoDateFormatter, DateFormat dateFormat)
         {
             try {
                 return switch (this) {
@@ -114,9 +116,7 @@ public class JsonReader
                     // without an explicit format, the formats configured by common.column.* are tried
                     case DATE -> value == null
                             ? new DateColumn()
-                            : (dateFormat != null
-                                    ? new DateColumn(dateFormat.parse(value))
-                                    : new DateColumn(new StringColumn(value).asDate()));
+                            : ColumnCast.parseDateColumn(value, isoDateFormatter, dateFormat);
                 };
             }
             catch (Exception e) {
@@ -289,7 +289,8 @@ public class JsonReader
          * @param constant the column emitted for every record, null when the column comes from the document
          * @param dateFormat the formatter of a date column, null when no format is configured
          */
-        private record ColumnPlan(ColumnType type, JsonPath path, Column constant, DateFormat dateFormat) {}
+        private record ColumnPlan(ColumnType type, JsonPath path, Column constant,
+                DateTimeFormatter isoDateFormatter, DateFormat dateFormat) {}
 
         private List<String> sourceFiles;
         private List<ColumnPlan> columnPlans;
@@ -322,12 +323,16 @@ public class JsonReader
             List<ColumnPlan> plans = new ArrayList<>(columns.size());
             for (Configuration column : columns) {
                 ColumnType type = ColumnType.of(column.getNecessaryValue(Key.TYPE, REQUIRED_VALUE));
-                DateFormat dateFormat = type == ColumnType.DATE ? dateFormatOf(column.getString(Key.FORMAT)) : null;
+                String format = column.getString(Key.FORMAT);
+                DateFormat dateFormat = type == ColumnType.DATE ? dateFormatOf(format) : null;
+                DateTimeFormatter isoDateFormatter = type == ColumnType.DATE
+                        ? ColumnCast.tryDateTimeFormatter(format)
+                        : null;
                 String value = column.getString(Key.VALUE);
                 // a constant column is parsed once and then shared by every record
-                Column constant = value == null ? null : type.parse(value, dateFormat);
+                Column constant = value == null ? null : type.parse(value, isoDateFormatter, dateFormat);
                 JsonPath path = value == null ? JsonPath.compile(column.getString(Key.INDEX)) : null;
-                plans.add(new ColumnPlan(type, path, constant, dateFormat));
+                plans.add(new ColumnPlan(type, path, constant, isoDateFormatter, dateFormat));
             }
             return plans;
         }
@@ -348,11 +353,11 @@ public class JsonReader
         private Column toColumn(ColumnPlan plan, Object value)
         {
             if (value == null) {
-                return plan.type().parse(null, plan.dateFormat());
+                return plan.type().parse(null, plan.isoDateFormatter(), plan.dateFormat());
             }
             if (value instanceof Map || value instanceof List) {
                 // a container cannot be converted to a scalar type, keep its json text instead of dropping it
-                return plan.type().parse(jsonProvider.toJson(value), plan.dateFormat());
+                return plan.type().parse(jsonProvider.toJson(value), plan.isoDateFormatter(), plan.dateFormat());
             }
             // Fast-path the native JSON primitives whose column constructor would only parse them back
             return switch (plan.type()) {
@@ -363,12 +368,12 @@ public class JsonReader
                     if (value instanceof BigInteger bi) {
                         yield new LongColumn(bi);
                     }
-                    yield plan.type().parse(String.valueOf(value), plan.dateFormat());
+                    yield plan.type().parse(String.valueOf(value), plan.isoDateFormatter(), plan.dateFormat());
                 }
                 case BOOLEAN -> value instanceof Boolean b
                         ? new BoolColumn(b)
-                        : plan.type().parse(String.valueOf(value), plan.dateFormat());
-                default -> plan.type().parse(String.valueOf(value), plan.dateFormat());
+                        : plan.type().parse(String.valueOf(value), plan.isoDateFormatter(), plan.dateFormat());
+                default -> plan.type().parse(String.valueOf(value), plan.isoDateFormatter(), plan.dateFormat());
             };
         }
 

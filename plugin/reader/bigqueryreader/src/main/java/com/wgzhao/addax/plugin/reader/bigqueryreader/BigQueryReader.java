@@ -52,10 +52,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.sql.Date;
-import java.sql.Time;
 import java.sql.Timestamp;
-import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -365,31 +362,22 @@ public class BigQueryReader
             return new StringColumn(JSON.toJSONString(toPlainJavaObject(field, value)));
         }
 
-        ZoneId effectiveZone = zoneId != null ? zoneId : ColumnCast.getTimeZone();
         return switch (type) {
             case BOOL -> new BoolColumn(value.getBooleanValue());
             case INT64 -> new LongColumn(value.getLongValue());
             case FLOAT64 -> new DoubleColumn(value.getDoubleValue());
             case NUMERIC, BIGNUMERIC -> new DoubleColumn(value.getNumericValue());
             case BYTES -> new BytesColumn(value.getBytesValue());
-            case DATE -> {
-                LocalDate ld = LocalDate.parse(value.getStringValue());
-                long epochMilli = ld.atStartOfDay(effectiveZone).toInstant().toEpochMilli();
-                yield new DateColumn(new Date(epochMilli));
-            }
+            case DATE -> new DateColumn(LocalDate.parse(value.getStringValue()));
             case TIME -> {
                 LocalTime lt = LocalTime.parse(value.getStringValue());
-                long epochMilli = LocalDate.of(1970, 1, 1).atTime(lt).atZone(effectiveZone).toInstant().toEpochMilli();
-                int nanos = lt.getNano();
-                int jdbcPrecision = nanos > 0 ? 17 : 10;
-                yield new DateColumn(new Time(epochMilli), nanos, jdbcPrecision);
+                int jdbcPrecision = lt.getNano() > 0 ? 17 : 10;
+                yield new DateColumn(lt, jdbcPrecision);
             }
             case DATETIME -> {
                 LocalDateTime ldt = LocalDateTime.parse(value.getStringValue().replace(' ', 'T'));
-                Instant instant = ldt.atZone(effectiveZone).toInstant();
-                DateColumn col = new DateColumn(new Timestamp(instant.toEpochMilli()));
+                DateColumn col = new DateColumn(ldt);
                 if (ldt.getNano() > 0) {
-                    col.setNanos(ldt.getNano());
                     col.setPrecision(6);
                 }
                 yield col;
