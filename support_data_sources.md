@@ -28,7 +28,7 @@
 | InfluxDB2           | :white_check_mark: | :white_check_mark: | influxdb2reader/influxdb2writer         | ONLY InfluxDB 2.0 or later      |
 | IoTDB               | :white_check_mark: | :white_check_mark: | iotdbreader/iotdbwriter                 | [Apache IoTDB][10] tree 1.3.7+, table 2.x |
 | json                | :white_check_mark: | :x:                | jsonfilereader                          |                                 |
-| Kafka               | :white_check_mark: | :white_check_mark: | kafkareader/kafkawriter                 |                                 |
+| Kafka               | :white_check_mark: | :white_check_mark: | kafkareader/kafkawriter                 | Kafka 2.1 or later              |
 | kudu                | :white_check_mark: | :white_check_mark: | kudureader/kuduwriter                   |                                 |
 | MongoDB             | :white_check_mark: | :white_check_mark: | mongodbreader/mongodbwriter             |                                 |
 | MySQL/MariaDB       | :white_check_mark: | :white_check_mark: | mysqlreader/mysqlwriter                 |                                 |
