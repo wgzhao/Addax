@@ -53,9 +53,7 @@ import java.io.UnsupportedEncodingException;
 import java.text.DateFormat;
 import java.text.SimpleDateFormat;
 import java.time.DateTimeException;
-import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -590,21 +588,12 @@ public final class StorageWriterUtil
 
         if (dateParse != null) {
             if (isoDateFormatter != null && column instanceof DateColumn dateCol) {
-                Object raw = dateCol.getRawData();
-                LocalDateTime ldt = null;
-                if (raw instanceof LocalDate ld) {
-                    ldt = ld.atStartOfDay();
-                }
-                else if (raw instanceof LocalTime lt) {
-                    ldt = LocalDate.ofEpochDay(0).atTime(lt);
-                }
-                else if (raw instanceof LocalDateTime dt) {
-                    ldt = dt;
-                }
+                // asLocalDateTime() handles civil LocalDate/LocalTime/LocalDateTime as well as
+                // proleptic epoch millis (e.g. StreamReader) on the ISO proleptic calendar so
+                // pre-1582 dates do not shift through SimpleDateFormat's hybrid calendar
+                LocalDateTime ldt = dateCol.asLocalDateTime();
                 if (ldt != null) {
                     try {
-                        // Format civil values directly on the ISO proleptic calendar so pre-1582
-                        // dates (such as 1582-10-10) do not shift through SimpleDateFormat's hybrid calendar
                         return isoDateFormatter.format(ldt);
                     }
                     catch (DateTimeException e) {

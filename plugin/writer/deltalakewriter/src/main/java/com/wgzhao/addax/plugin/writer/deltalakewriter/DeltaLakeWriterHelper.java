@@ -352,6 +352,13 @@ public final class DeltaLakeWriterHelper
      */
     private static long toEpochMicros(Column col, boolean ntz)
     {
+        if (col instanceof DateColumn dateCol && !(dateCol.getRawData() instanceof Long)) {
+            LocalDateTime ldt = dateCol.asLocalDateTime();
+            if (ntz) {
+                return instantToMicros(ldt.toInstant(ZoneOffset.UTC));
+            }
+            return instantToMicros(ldt.atZone(ZoneId.systemDefault()).toInstant());
+        }
         if (col instanceof TimestampColumn tsCol) {
             Timestamp ts = tsCol.asTimestamp();
             return timestampToMicros(ts, ntz);

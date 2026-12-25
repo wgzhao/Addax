@@ -276,7 +276,7 @@ public class DateColumn
         if (raw instanceof LocalTime) {
             return LocalDate.ofEpochDay(0);
         }
-        return new java.sql.Date((Long) raw).toLocalDate();
+        return Instant.ofEpochMilli((Long) raw).atZone(ZoneId.systemDefault()).toLocalDate();
     }
 
     /**
@@ -300,10 +300,8 @@ public class DateColumn
             return LocalTime.MIDNIGHT;
         }
         long millis = (Long) raw;
-        int effectiveNanos = this.nanos > 0
-                ? this.nanos
-                : (int) (Math.floorMod(millis, 1000L) * 1_000_000L);
-        return new Time(millis).toLocalTime().withNano(effectiveNanos);
+        LocalTime lt = Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()).toLocalTime();
+        return this.nanos > 0 ? lt.withNano(this.nanos) : lt;
     }
 
     /**
@@ -462,13 +460,15 @@ public class DateColumn
             return null;
         }
         if (raw instanceof LocalDate ld) {
-            return Timestamp.valueOf(ld.atStartOfDay());
+            return Timestamp.from(ld.atStartOfDay(ZoneId.systemDefault()).toInstant());
         }
         if (raw instanceof LocalTime lt) {
-            return Timestamp.valueOf(LocalDate.ofEpochDay(0).atTime(lt));
+            return Timestamp.from(LocalDate.ofEpochDay(0).atTime(lt).atZone(ZoneId.systemDefault()).toInstant());
         }
         if (raw instanceof LocalDateTime ldt) {
-            return Timestamp.valueOf(ldt);
+            // Build from Instant rather than Timestamp.valueOf(ldt) so epoch millis stay aligned
+            // with asLong() and asDate() on the proleptic calendar (including 1582-10-05..14)
+            return Timestamp.from(ldt.atZone(ZoneId.systemDefault()).toInstant());
         }
         return new Timestamp((Long) raw);
     }

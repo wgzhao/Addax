@@ -51,6 +51,7 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -408,7 +409,7 @@ public class ParquetWriter
             case DOUBLE -> row.doubleValues[index] = column.asDouble();
             case BOOLEAN -> row.longValues[index] = column.asBoolean() ? 1L : 0L;
             case DECIMAL -> row.objectValues[index] = decimalToBinary(column.asBigDecimal(), plan.scale());
-            case TIMESTAMP -> row.objectValues[index] = tsToBinary(column.asTimestamp());
+            case TIMESTAMP -> row.objectValues[index] = columnToInt96(column);
             case DATE -> row.longValues[index] = dateToEpochDay(column);
             case BINARY -> row.objectValues[index] = Binary.fromConstantByteArray(column.asBytes());
             default -> {
@@ -590,14 +591,27 @@ public class ParquetWriter
      * @param ts the {@link Timestamp} to convert
      * @return {@link Binary}
      */
+    private Binary columnToInt96(Column column)
+    {
+        if (column instanceof DateColumn dateCol && !(dateCol.getRawData() instanceof Long)) {
+            Instant instant = dateCol.asLocalDateTime().atZone(defaultTimeZone.toZoneId()).toInstant();
+            return tsToBinary(instant.toEpochMilli(), instant.getNano());
+        }
+        return tsToBinary(column.asTimestamp());
+    }
+
     private Binary tsToBinary(Timestamp ts)
     {
-        long millis = ts.getTime();
+        return tsToBinary(ts.getTime(), ts.getNanos());
+    }
+
+    private Binary tsToBinary(long millis, int nanos)
+    {
         // floorDiv/floorMod rather than plain division: truncation rounds towards zero, so any
         // pre-1970 value would leave a negative time-of-day inside the 12-byte INT96 buffer
         int julianDays = (int) Math.floorDiv(millis, MILLIS_PER_DAY) + JULIAN_EPOCH_OFFSET_DAYS;
         long nanosOfDay = Math.floorMod(millis, MILLIS_PER_DAY) * NANOS_PER_MILLISECOND
-                + ts.getNanos() % NANOS_PER_MILLISECOND;
+                + nanos % NANOS_PER_MILLISECOND;
 
         // Write INT96 timestamp directly in little-endian without allocating a ByteBuffer
         byte[] buf = new byte[12];

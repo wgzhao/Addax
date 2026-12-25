@@ -38,6 +38,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.List;
@@ -55,6 +56,7 @@ final class IotdbTableWriter
     private int[] targetTypes;
     private boolean localDateBindFailed;
     private boolean localTimeBindFailed;
+    private boolean localDateTimeBindFailed;
 
     IotdbTableWriter(IotdbWriterConfig config)
     {
@@ -226,6 +228,19 @@ final class IotdbTableWriter
                     break;
                 case Types.TIMESTAMP:
                 case Types.TIMESTAMP_WITH_TIMEZONE:
+                    if (column instanceof DateColumn dateCol && !(dateCol.getRawData() instanceof Long)
+                            && !localDateTimeBindFailed) {
+                        LocalDateTime ldt = dateCol.asLocalDateTime();
+                        if (ldt != null) {
+                            try {
+                                statement.setObject(i + 1, ldt);
+                                break;
+                            }
+                            catch (SQLException | AbstractMethodError e) {
+                                localDateTimeBindFailed = true;
+                            }
+                        }
+                    }
                     statement.setTimestamp(i + 1, column.asTimestamp());
                     break;
                 case Types.BINARY:

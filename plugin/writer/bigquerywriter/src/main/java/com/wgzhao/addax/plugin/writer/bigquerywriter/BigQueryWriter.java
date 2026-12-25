@@ -587,6 +587,9 @@ public class BigQueryWriter
             if (dateCol.getRawData() instanceof LocalDate ld) {
                 return DATE_FMT.format(ld);
             }
+            if (dateCol.getRawData() instanceof LocalDateTime ldt) {
+                return DATE_FMT.format(ldt.toLocalDate());
+            }
             Date date = col.asDate();
             return date == null ? null : DATE_FMT.format(date.toInstant().atZone(zoneId).toLocalDate());
         }
@@ -602,6 +605,9 @@ public class BigQueryWriter
         if (col instanceof DateColumn dateCol) {
             if (dateCol.getRawData() instanceof LocalTime lt) {
                 return TIME_FMT.format(lt);
+            }
+            if (dateCol.getRawData() instanceof LocalDateTime ldt) {
+                return TIME_FMT.format(ldt.toLocalTime());
             }
             Long millis = dateCol.asLong();
             if (millis == null) {

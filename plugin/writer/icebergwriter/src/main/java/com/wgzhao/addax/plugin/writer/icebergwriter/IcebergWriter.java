@@ -426,6 +426,9 @@ public class IcebergWriter
 
         private static LocalDateTime toTimestamp(Column column)
         {
+            if (column instanceof DateColumn dateCol) {
+                return dateCol.asLocalDateTime();
+            }
             return column.asLong() == null ? null : column.asTimestamp().toLocalDateTime();
         }
 

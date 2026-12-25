@@ -37,6 +37,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneId;
 import java.util.Arrays;
@@ -321,7 +322,7 @@ class DuckdbWriterTask
             case "TIMESTAMP_S":
             case "TIMESTAMP_MS":
             case "TIMESTAMP_NS":
-                target.append(column.asTimestamp().toLocalDateTime());
+                target.append(toLocalDateTime(column));
                 break;
             default:
                 // guarded by the whitelist check when the appender was opened
@@ -344,6 +345,14 @@ class DuckdbWriterTask
             return dateColumn.asLocalTime();
         }
         return LocalTime.ofInstant(column.asDate().toInstant(), ZoneId.systemDefault());
+    }
+
+    private static LocalDateTime toLocalDateTime(Column column)
+    {
+        if (column instanceof DateColumn dateColumn) {
+            return dateColumn.asLocalDateTime();
+        }
+        return column.asTimestamp().toLocalDateTime();
     }
 
     /**

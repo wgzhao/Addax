@@ -21,6 +21,7 @@ import org.apache.commons.lang3.StringUtils;
 
 import java.text.DateFormat;
 import java.text.SimpleDateFormat;
+import java.time.format.DateTimeFormatter;
 
 public class ColumnEntry
 {
@@ -29,6 +30,7 @@ public class ColumnEntry
     private String value;
     private String format;
     private DateFormat dateParse;
+    private DateTimeFormatter isoDateFormatter;
 
     public Integer getIndex()
     {
@@ -70,12 +72,18 @@ public class ColumnEntry
         this.format = format;
         if (StringUtils.isNotBlank(this.format)) {
             this.dateParse = new SimpleDateFormat(this.format);
+            this.isoDateFormatter = ColumnCast.tryDateTimeFormatter(this.format);
         }
     }
 
     public DateFormat getDateFormat()
     {
         return this.dateParse;
+    }
+
+    public DateTimeFormatter getIsoDateFormatter()
+    {
+        return this.isoDateFormatter;
     }
 
 }

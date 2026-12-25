@@ -52,6 +52,7 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.Base64;
@@ -199,14 +200,23 @@ public class OrcWriter
             }
             case TIMESTAMP -> {
                 TimestampColumnVector tcv = (TimestampColumnVector) col;
-                if (recordColumn instanceof DateColumn dateCol && dateCol.getRawData() instanceof Long millis) {
-                    tcv.time[row] = millis;
-                    long subSecNanos = Math.floorMod(millis, 1000L) * NANOS_PER_MILLISECOND;
-                    long extraNanos = dateCol.getNanos();
-                    if (extraNanos > 0) {
-                        subSecNanos += extraNanos % NANOS_PER_MILLISECOND;
+                if (recordColumn instanceof DateColumn dateCol) {
+                    if (dateCol.getRawData() instanceof Long millis) {
+                        tcv.time[row] = millis;
+                        long subSecNanos = Math.floorMod(millis, 1000L) * NANOS_PER_MILLISECOND;
+                        long extraNanos = dateCol.getNanos();
+                        if (extraNanos > 0) {
+                            subSecNanos += extraNanos % NANOS_PER_MILLISECOND;
+                        }
+                        tcv.nanos[row] = (int) subSecNanos;
                     }
-                    tcv.nanos[row] = (int) subSecNanos;
+                    else {
+                        // Encode civil LocalDate/LocalTime/LocalDateTime directly via Instant so
+                        // pre-1582 gap dates do not route through java.sql.Timestamp's hybrid calendar
+                        Instant instant = dateCol.asLocalDateTime().atZone(defaultTimeZone.toZoneId()).toInstant();
+                        tcv.time[row] = instant.toEpochMilli();
+                        tcv.nanos[row] = instant.getNano();
+                    }
                 }
                 else {
                     tcv.set(row, recordColumn.asTimestamp());

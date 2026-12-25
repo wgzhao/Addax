@@ -56,6 +56,7 @@ import org.slf4j.LoggerFactory;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -409,6 +410,10 @@ public class PaimonWriter
                     return date == null ? null : (int) new java.sql.Date(date.getTime()).toLocalDate().toEpochDay();
                 case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
                 case TIMESTAMP_WITHOUT_TIME_ZONE:
+                    if (column instanceof DateColumn dateCol) {
+                        LocalDateTime ldt = dateCol.asLocalDateTime();
+                        return ldt == null ? null : Timestamp.fromLocalDateTime(ldt);
+                    }
                     java.sql.Timestamp ts = column.asTimestamp();
                     return ts == null ? null : Timestamp.fromSQLTimestamp(ts);
                 case VARBINARY:

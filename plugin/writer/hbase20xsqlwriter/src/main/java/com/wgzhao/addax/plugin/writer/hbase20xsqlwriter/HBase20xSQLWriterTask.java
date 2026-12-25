@@ -42,6 +42,7 @@ import java.sql.Time;
 import java.sql.Timestamp;
 import java.sql.Types;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.List;
@@ -68,6 +69,7 @@ public class HBase20xSQLWriterTask
     private List<String> columns;
     private boolean localDateBindFailed;
     private boolean localTimeBindFailed;
+    private boolean localDateTimeBindFailed;
     private String fullTableName;
 
     private NullModeType nullModeType;
@@ -342,6 +344,19 @@ public class HBase20xSQLWriterTask
 
                 case Types.TIMESTAMP:
                 case HBaseConstant.TYPE_UNSIGNED_TIMESTAMP:
+                    if (sqlType == Types.TIMESTAMP && col instanceof DateColumn dateCol
+                            && !(dateCol.getRawData() instanceof Long) && !localDateTimeBindFailed) {
+                        LocalDateTime ldt = dateCol.asLocalDateTime();
+                        if (ldt != null) {
+                            try {
+                                pstmt.setObject(pos, ldt);
+                                break;
+                            }
+                            catch (SQLException | AbstractMethodError e) {
+                                localDateTimeBindFailed = true;
+                            }
+                        }
+                    }
                     pstmt.setTimestamp(pos, col.asTimestamp());
                     break;
 

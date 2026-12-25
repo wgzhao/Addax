@@ -27,6 +27,7 @@ import com.wgzhao.addax.core.base.Key;
 import com.wgzhao.addax.core.element.BoolColumn;
 import com.wgzhao.addax.core.element.BytesColumn;
 import com.wgzhao.addax.core.element.Column;
+import com.wgzhao.addax.core.element.ColumnCast;
 import com.wgzhao.addax.core.element.ColumnEntry;
 import com.wgzhao.addax.core.element.DateColumn;
 import com.wgzhao.addax.core.element.DoubleColumn;
@@ -51,6 +52,7 @@ import java.math.BigDecimal;
 import java.nio.charset.Charset;
 import java.text.DateFormat;
 import java.text.ParseException;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
@@ -237,7 +239,8 @@ public class DbfReader
                                 Object raw = entry.getValue() != null
                                         ? entry.getValue()
                                         : row.getObject(entry.getIndex());
-                                record.addColumn(convertValue(raw, colTypes[i], entry.getDateFormat(), nullFormat, charset));
+                                record.addColumn(convertValue(raw, colTypes[i],
+                                        entry.getIsoDateFormatter(), entry.getDateFormat(), nullFormat, charset));
                             }
                         }
                         catch (Exception e) {
@@ -272,7 +275,8 @@ public class DbfReader
             }
         }
 
-        private Column convertValue(Object raw, ColumnType type, DateFormat dateFormat, String nullFormat, Charset charset)
+        private Column convertValue(Object raw, ColumnType type, DateTimeFormatter isoDateFormatter,
+                DateFormat dateFormat, String nullFormat, Charset charset)
                 throws ParseException
         {
             if (raw == null) {
@@ -317,7 +321,7 @@ public class DbfReader
                     }
                     String s = raw.toString();
                     if (dateFormat != null) {
-                        yield new DateColumn(dateFormat.parse(s));
+                        yield ColumnCast.parseDateColumn(s, isoDateFormatter, dateFormat);
                     }
                     yield new DateColumn(new StringColumn(s).asDate());
                 }

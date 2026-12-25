@@ -23,6 +23,7 @@ import com.wgzhao.addax.core.base.HBaseConstant;
 import com.wgzhao.addax.core.base.HBaseKey;
 import com.wgzhao.addax.core.element.BoolColumn;
 import com.wgzhao.addax.core.element.Column;
+import com.wgzhao.addax.core.element.ColumnCast;
 import com.wgzhao.addax.core.element.DateColumn;
 import com.wgzhao.addax.core.element.DoubleColumn;
 import com.wgzhao.addax.core.element.LongColumn;
@@ -31,6 +32,7 @@ import com.wgzhao.addax.core.element.Record;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.util.Configuration;
 import org.apache.commons.lang3.ArrayUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.time.DateUtils;
 import org.apache.hadoop.hbase.client.Result;
 import org.apache.hadoop.hbase.client.ResultScanner;
@@ -41,6 +43,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.text.ParseException;
+import java.text.SimpleDateFormat;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.ILLEGAL_VALUE;
 import static com.wgzhao.addax.core.spi.ErrorCode.NOT_SUPPORT_TYPE;
@@ -164,7 +168,7 @@ public abstract class HbaseAbstractTask
             case DATE:
                 column = ArrayUtils.isEmpty(byteArray)
                         ? new DateColumn()
-                        : new DateColumn(DateUtils.parseDate(Bytes.toStringBinary(byteArray), dateformat));
+                        : parseDate(Bytes.toStringBinary(byteArray), dateformat);
                 break;
             default:
                 throw AddaxException.asAddaxException(ILLEGAL_VALUE, "The column type '" + columnType + "' is not supported");
@@ -194,11 +198,21 @@ public abstract class HbaseAbstractTask
                 column = new StringColumn(constantValue);
                 break;
             case DATE:
-                column = new DateColumn(DateUtils.parseDate(constantValue, dateformat));
+                column = parseDate(constantValue, dateformat);
                 break;
             default:
                 throw AddaxException.asAddaxException(NOT_SUPPORT_TYPE, "The column type '" + columnType + "' is not supported");
         }
         return column;
+    }
+
+    private static DateColumn parseDate(String value, String dateformat)
+            throws ParseException
+    {
+        if (StringUtils.isNotBlank(dateformat)) {
+            return ColumnCast.parseDateColumn(
+                    value, ColumnCast.tryDateTimeFormatter(dateformat), new SimpleDateFormat(dateformat));
+        }
+        return new DateColumn(DateUtils.parseDate(value));
     }
 }
