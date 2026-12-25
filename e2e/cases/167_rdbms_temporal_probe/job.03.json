@@ -1,0 +1,43 @@
+{
+  "job": {
+    "setting": {
+      "speed": {
+        "channel": 1
+      },
+      "errorLimit": {
+        "record": 0
+      }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "postgresqlreader",
+          "parameter": {
+            "username": "${postgres_user}",
+            "password": "${postgres_password}",
+            "connection": {
+              "jdbcUrl": "${postgres_jdbc_url}",
+              "querySql": [
+                "SELECT id, t_before, t_tz, t_after FROM e2e_probe_pg_timetz_src ORDER BY id"
+              ]
+            }
+          }
+        },
+        "writer": {
+          "name": "postgresqlwriter",
+          "parameter": {
+            "username": "${postgres_user}",
+            "password": "${postgres_password}",
+            "writeMode": "insert",
+            "column": ["id", "t_before", "t_tz", "t_after"],
+            "preSql": ["delete from @table"],
+            "connection": {
+              "table": ["e2e_probe_pg_timetz_dst"],
+              "jdbcUrl": "${postgres_jdbc_url}"
+            }
+          }
+        }
+      }
+    ]
+  }
+}

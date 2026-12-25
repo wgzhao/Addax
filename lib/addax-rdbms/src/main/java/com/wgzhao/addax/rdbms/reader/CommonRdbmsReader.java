@@ -59,6 +59,7 @@ import java.sql.SQLXML;
 import java.sql.Types;
 import java.time.LocalDate;
 import java.time.LocalTime;
+import java.util.Arrays;
 import java.util.Calendar;
 import java.util.List;
 import java.util.Objects;
@@ -195,14 +196,22 @@ public class CommonRdbmsReader
 
         private String basicMsg;
 
+        private enum TemporalProbeState
+        {
+            UNKNOWN,
+            SUPPORTED,
+            UNSUPPORTED
+        }
+
         // per-column metadata of the ResultSet currently being read; all values are
         // row-invariant and are materialized once per ResultSet instead of per row
         private ResultSetMetaData cachedMetaData;
 
-        // JDBC 4.2 LocalDate/LocalTime probe state: once the driver fails to return them,
-        // stop probing on later rows and fall back to legacy java.sql.Date/Time
-        private boolean localDateProbeFailed;
-        private boolean localTimeProbeFailed;
+        // per-column JDBC 4.2 LocalDate/LocalTime probe state: stays UNKNOWN until a non-null
+        // read proves support (SUPPORTED) or legacy getDate/getTime succeeds after getObject
+        // fails (UNSUPPORTED), so a single dirty cell never downgrades later valid rows
+        private TemporalProbeState[] localDateProbes;
+        private TemporalProbeState[] localTimeProbes;
         private boolean localTimeFallbackWarned;
         private int[] cachedColTypes;
         private int[] cachedScales;
@@ -425,20 +434,32 @@ public class CommonRdbmsReader
                     // Read LocalTime directly when the driver supports JDBC 4.2 so TIME stays
                     // timezone-free and retains sub-second precision (some drivers like MySQL
                     // Connector/J report scale 0 for TIME(6), so metadata cannot decide this)
-                    if (!localTimeProbeFailed) {
+                    TemporalProbeState probe = localTimeProbes[i];
+                    if (probe == TemporalProbeState.SUPPORTED) {
+                        return new DateColumn(rs.getObject(i, LocalTime.class), cachedScales[i]);
+                    }
+                    if (probe == TemporalProbeState.UNKNOWN) {
                         try {
                             LocalTime lt = rs.getObject(i, LocalTime.class);
+                            if (lt != null) {
+                                // Only lock in SUPPORTED on a non-null value: some drivers
+                                // short-circuit SQL NULL before checking target class support
+                                localTimeProbes[i] = TemporalProbeState.SUPPORTED;
+                            }
                             return new DateColumn(lt, cachedScales[i]);
                         }
                         catch (SQLException | AbstractMethodError | RuntimeException e) {
-                            // driver cannot return LocalTime for TIME columns; fall back to
-                            // java.sql.Time from now on and report the lost precision once per task
-                            localTimeProbeFailed = true;
+                            // Only treat this as missing LocalTime support if legacy rs.getTime(i)
+                            // succeeds on the same cell; if both throw (e.g. MySQL TIME '25:00:00'),
+                            // the cell is dirty and must not disable LocalTime for later rows
+                            java.sql.Time fallbackTime = rs.getTime(i);
+                            localTimeProbes[i] = TemporalProbeState.UNSUPPORTED;
                             if (!localTimeFallbackWarned) {
                                 localTimeFallbackWarned = true;
                                 LOG.warn("The JDBC driver cannot return java.time.LocalTime for TIME columns; "
                                         + "sub-second digits will be lost: {}", e.getMessage());
                             }
+                            return new DateColumn(fallbackTime, 0, cachedScales[i]);
                         }
                     }
                     return new DateColumn(rs.getTime(i), 0, cachedScales[i]);
@@ -446,13 +467,25 @@ public class CommonRdbmsReader
                 case Types.DATE: {
                     // Read LocalDate directly when supported so civil dates are never shifted by
                     // the JVM timezone or java.sql.Date's 1582 Julian/Gregorian cutover
-                    if (!localDateProbeFailed) {
+                    TemporalProbeState probe = localDateProbes[i];
+                    if (probe == TemporalProbeState.SUPPORTED) {
+                        return new DateColumn(rs.getObject(i, LocalDate.class));
+                    }
+                    if (probe == TemporalProbeState.UNKNOWN) {
                         try {
                             LocalDate ld = rs.getObject(i, LocalDate.class);
+                            if (ld != null) {
+                                localDateProbes[i] = TemporalProbeState.SUPPORTED;
+                            }
                             return new DateColumn(ld);
                         }
                         catch (SQLException | AbstractMethodError | RuntimeException e) {
-                            localDateProbeFailed = true;
+                            // Only disable LocalDate if legacy rs.getDate(i) succeeds on the same
+                            // cell; if both throw (e.g. MySQL DATE '0000-00-00'), keep UNKNOWN so
+                            // later valid rows stay on the timezone-free LocalDate path
+                            java.sql.Date fallbackDate = rs.getDate(i);
+                            localDateProbes[i] = TemporalProbeState.UNSUPPORTED;
+                            return new DateColumn(fallbackDate);
                         }
                     }
                     return new DateColumn(rs.getDate(i));
@@ -549,6 +582,10 @@ public class CommonRdbmsReader
             int[] precisions = new int[columnCount + 1];
             String[] typeNames = new String[columnCount + 1];
             String[] columnNames = new String[columnCount + 1];
+            TemporalProbeState[] dateProbes = new TemporalProbeState[columnCount + 1];
+            TemporalProbeState[] timeProbes = new TemporalProbeState[columnCount + 1];
+            Arrays.fill(dateProbes, TemporalProbeState.UNKNOWN);
+            Arrays.fill(timeProbes, TemporalProbeState.UNKNOWN);
             for (int i = 1; i <= columnCount; i++) {
                 colTypes[i] = metaData.getColumnType(i);
                 // Everything past the column type is optional in JDBC: drivers may reject it
@@ -561,6 +598,8 @@ public class CommonRdbmsReader
                 columnNames[i] = optionalString(metaData, i, "column name", ResultSetMetaData::getColumnName);
             }
             this.cachedMetaData = metaData;
+            this.localDateProbes = dateProbes;
+            this.localTimeProbes = timeProbes;
             this.cachedColTypes = colTypes;
             this.cachedScales = scales;
             this.cachedPrecisions = precisions;

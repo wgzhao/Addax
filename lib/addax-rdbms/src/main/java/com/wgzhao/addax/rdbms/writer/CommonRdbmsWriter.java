@@ -841,7 +841,8 @@ public class CommonRdbmsWriter
                     preparedStatement.setDouble(columnIndex, column.asDouble());
                     break;
 
-                case Types.DATE:
+                case Types.DATE: {
+                    boolean attemptedLocalDate = false;
                     if (column instanceof DateColumn dateColumn && !localDateBindFailed) {
                         LocalDate localDate = dateColumn.asLocalDate();
                         if (localDate != null) {
@@ -852,7 +853,7 @@ public class CommonRdbmsWriter
                                 break;
                             }
                             catch (SQLException | AbstractMethodError e) {
-                                localDateBindFailed = true;
+                                attemptedLocalDate = true;
                             }
                         }
                     }
@@ -863,7 +864,13 @@ public class CommonRdbmsWriter
                     catch (AddaxException e) {
                         throw new SQLException("Failed to convert the column " + column + "to Date type.");
                     }
+                    if (attemptedLocalDate) {
+                        // Disable LocalDate binding only after legacy setDate succeeds on the
+                        // same value, so a transient/value failure does not poison later rows
+                        localDateBindFailed = true;
+                    }
                     break;
+                }
 
                 case Types.TIME:
                     if (column instanceof DateColumn dateColumn) {
@@ -875,15 +882,19 @@ public class CommonRdbmsWriter
                                     break;
                                 }
                                 catch (SQLException | AbstractMethodError e) {
+                                    // Disable LocalTime binding only after legacy setTime succeeds
+                                    // on the same value
+                                    preparedStatement.setTime(columnIndex, new java.sql.Time(dateColumn.asLong()));
                                     localTimeBindFailed = true;
                                     if (localTime.getNano() > 0 && !subsecondFallbackWarned) {
                                         subsecondFallbackWarned = true;
                                         LOG.warn("The JDBC driver cannot bind java.time.LocalTime; "
                                                 + "sub-second digits of TIME values will be truncated: {}", e.getMessage());
                                     }
+                                    break;
                                 }
                             }
-                            else if (localTime.getNano() > 0 && !subsecondFallbackWarned) {
+                            if (localTime.getNano() > 0 && !subsecondFallbackWarned) {
                                 subsecondFallbackWarned = true;
                                 LOG.warn("The JDBC driver cannot bind java.time.LocalTime; "
                                         + "sub-second digits of TIME values will be truncated.");
@@ -906,7 +917,8 @@ public class CommonRdbmsWriter
                     preparedStatement.setTime(columnIndex, sqlTime);
                     break;
 
-                case Types.TIMESTAMP:
+                case Types.TIMESTAMP: {
+                    boolean attemptedLocalDateTime = false;
                     if (column instanceof DateColumn dateColumn && !localDateTimeBindFailed) {
                         LocalDateTime localDateTime = dateColumn.asLocalDateTime();
                         if (localDateTime != null) {
@@ -918,7 +930,7 @@ public class CommonRdbmsWriter
                                 break;
                             }
                             catch (SQLException | AbstractMethodError e) {
-                                localDateTimeBindFailed = true;
+                                attemptedLocalDateTime = true;
                             }
                         }
                     }
@@ -934,7 +946,11 @@ public class CommonRdbmsWriter
                         timestamp.setNanos((int) dateColumn.getNanos());
                     }
                     preparedStatement.setTimestamp(columnIndex, timestamp);
+                    if (attemptedLocalDateTime) {
+                        localDateTimeBindFailed = true;
+                    }
                     break;
+                }
 
                 case Types.BINARY:
                 case Types.VARBINARY:
