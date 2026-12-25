@@ -247,6 +247,15 @@ public class TaskGroupContainer
                 throw AddaxException.asAddaxException(RUNTIME_ERROR, lastTaskGroupContainerCommunication.getThrowable());
             }
 
+            // Release dirty counts of failed attempts slated for retry as soon as their workers
+            // have terminated, independent of retryIntervalInMs or channel availability, so
+            // sibling tasks do not breach errorLimit.record against stale discarded counts.
+            if (!taskFailedExecutorMap.isEmpty()) {
+                for (TaskExecutor failedExecutor : taskFailedExecutorMap.values()) {
+                    failedExecutor.releaseDiscardedErrorCountIfShutdown();
+                }
+            }
+
             // the task that has not been executed, and the number of running tasks is less than the channel number
             Iterator<TaskConfig> iterator = taskQueue.iterator();
             while (iterator.hasNext() && runTasks.size() < channelNumber) {
@@ -280,14 +289,8 @@ public class TaskGroupContainer
                     else {
                         LOG.debug("TaskGroup[{}] TaskId[{}] AttemptCount[{}] has already shutdown",
                                 this.taskGroupId, taskId, lastExecutor.getAttemptCount());
-                        // the previous attempt has fully stopped and its Communication was reset;
-                        // subtract its dirty count so the retry does not double-count those rows
-                        if (this.errorRecordChecker.hasRecordLimit()) {
-                            long discardedErrors = lastExecutor.getRecordedErrorCount();
-                            if (discardedErrors > 0) {
-                                this.errorRecordCounter.updateAndGet(current -> Math.max(0L, current - discardedErrors));
-                            }
-                        }
+                        // idempotent guard in case termination completed right after the loop check above
+                        lastExecutor.releaseDiscardedErrorCountIfShutdown();
                     }
                 }
                 TaskConfig taskConfigForRun = taskMaxRetryTimes > 1 ? taskConfig.copy() : taskConfig;
@@ -480,6 +483,9 @@ public class TaskGroupContainer
         // and the taskPluginCollector of reader and writer
         private final Communication taskCommunication;
 
+        // ensures a failed attempt's discarded dirty count is subtracted from errorRecordCounter at most once
+        private boolean errorCountReleased;
+
         public TaskExecutor(TaskConfig taskConf, int attemptCount)
         {
             this.taskConfig = taskConf;
@@ -660,6 +666,20 @@ public class TaskGroupContainer
         private long getRecordedErrorCount()
         {
             return CommunicationTool.getTotalErrorRecords(this.taskCommunication);
+        }
+
+        private void releaseDiscardedErrorCountIfShutdown()
+        {
+            if (this.errorCountReleased || !isShutdown()) {
+                return;
+            }
+            this.errorCountReleased = true;
+            if (errorRecordChecker.hasRecordLimit()) {
+                long discardedErrors = getRecordedErrorCount();
+                if (discardedErrors > 0) {
+                    errorRecordCounter.updateAndGet(current -> Math.max(0L, current - discardedErrors));
+                }
+            }
         }
     }
 }
