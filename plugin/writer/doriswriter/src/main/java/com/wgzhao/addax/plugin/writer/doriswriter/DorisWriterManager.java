@@ -52,6 +52,7 @@ public class DorisWriterManager {
     private int batchCount = 0;
     private long batchBytes = 0;
     private volatile boolean closed = false;
+    private volatile boolean aborted = false;
     private volatile Throwable flushException;
     private final AtomicBoolean visitorClosed = new AtomicBoolean(false);
     private Thread flushThread;
@@ -127,8 +128,14 @@ public class DorisWriterManager {
         }
         WriterTuple tuple = new WriterTuple(label, batchBytes, new ArrayList<>(buffer));
         // Poll with timeout so a dead flush worker cannot block callers holding this monitor.
+        // Only abort() may drop a batch; close() also flushes after setting closed=true.
         while (!flushQueue.offer(tuple, 100, TimeUnit.MILLISECONDS)) {
-            if (flushException != null || closed || (flushThread != null && !flushThread.isAlive())) {
+            if (flushException != null || aborted) {
+                return;
+            }
+            if (flushThread != null && !flushThread.isAlive()) {
+                failIfFlushThreadDead();
+                checkFlushException();
                 return;
             }
         }
@@ -175,6 +182,7 @@ public class DorisWriterManager {
      */
     public void abort() {
         closed = true;
+        aborted = true;
         scheduler.shutdownNow();
         drainQueue();
         if (flushThread != null) {
@@ -257,12 +265,15 @@ public class DorisWriterManager {
         while (!flushQueue.offer(barrier, 100, TimeUnit.MILLISECONDS)) {
             checkFlushException();
             if (flushThread != null && !flushThread.isAlive()) {
+                failIfFlushThreadDead();
+                checkFlushException();
                 return;
             }
         }
         while (!latch.await(100, TimeUnit.MILLISECONDS)) {
             checkFlushException();
             if (flushThread != null && !flushThread.isAlive()) {
+                failIfFlushThreadDead();
                 break;
             }
         }
@@ -295,6 +306,12 @@ public class DorisWriterManager {
                 }
                 TimeUnit.SECONDS.sleep(Math.min(i + 1, 10));
             }
+        }
+    }
+
+    private void failIfFlushThreadDead() {
+        if (flushThread != null && !flushThread.isAlive() && flushException == null) {
+            flushException = new IOException("Doris flush thread terminated unexpectedly.");
         }
     }
 
