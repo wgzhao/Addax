@@ -382,8 +382,9 @@ public class DbfWriter
                                     break;
                                 case "date":
                                     if (column instanceof DateColumn dateCol) {
-                                        // javadbf requires java.util.Date and formats via GregorianCalendar;
-                                        // java.sql.Date.valueOf preserves civil Y-M-D for pre-1582 dates
+                                        // javadbf requires java.util.Date and formats via hybrid GregorianCalendar:
+                                        // java.sql.Date.valueOf preserves civil Y-M-D for non-gap pre-1582 dates
+                                        // (1500-02-28, 0001-01-01); 1582-10-05..14 gap dates are an upstream javadbf limit
                                         rowData[i] = java.sql.Date.valueOf(dateCol.asLocalDate());
                                     }
                                     else {

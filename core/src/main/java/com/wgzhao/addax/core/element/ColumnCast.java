@@ -37,7 +37,9 @@ import java.time.temporal.ChronoField;
 import java.time.temporal.TemporalAccessor;
 import java.time.temporal.TemporalQueries;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.Date;
+import java.util.GregorianCalendar;
 import java.util.List;
 import java.util.TimeZone;
 
@@ -135,7 +137,12 @@ public final class ColumnCast
             }
         }
         if (fallbackFormat != null) {
-            return new DateColumn(fallbackFormat.parse(value));
+            // Legacy SimpleDateFormat uses hybrid GregorianCalendar; extract its civil fields so
+            // pre-1582 lenient inputs (e.g. single-digit month/day) do not drift on proleptic output
+            Date legacyDate = fallbackFormat.parse(value);
+            return legacyDate == null
+                    ? new DateColumn()
+                    : new DateColumn(hybridDateToLocalDateTime(legacyDate, fallbackFormat.getTimeZone()));
         }
         return parseDateColumn(value);
     }
@@ -176,7 +183,27 @@ public final class ColumnCast
                 }
             }
         }
-        return new DateColumn(StringCast.asDate(new StringColumn(value)));
+        Date legacyDate = StringCast.asDate(new StringColumn(value));
+        return legacyDate == null
+                ? new DateColumn()
+                : new DateColumn(hybridDateToLocalDateTime(legacyDate, StringCast.timeZoner));
+    }
+
+    private static LocalDateTime hybridDateToLocalDateTime(Date date, TimeZone timeZone)
+    {
+        GregorianCalendar cal = new GregorianCalendar(timeZone != null ? timeZone : TimeZone.getDefault());
+        cal.setTime(date);
+        int year = cal.get(Calendar.ERA) == GregorianCalendar.BC
+                ? 1 - cal.get(Calendar.YEAR)
+                : cal.get(Calendar.YEAR);
+        return LocalDateTime.of(
+                year,
+                cal.get(Calendar.MONTH) + 1,
+                cal.get(Calendar.DAY_OF_MONTH),
+                cal.get(Calendar.HOUR_OF_DAY),
+                cal.get(Calendar.MINUTE),
+                cal.get(Calendar.SECOND),
+                cal.get(Calendar.MILLISECOND) * 1_000_000);
     }
 
     private static DateColumn tryParseIsoDateColumn(final DateTimeFormatter formatter, final String value)

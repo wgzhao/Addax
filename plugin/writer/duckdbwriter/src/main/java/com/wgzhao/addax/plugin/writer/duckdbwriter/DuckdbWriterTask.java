@@ -322,6 +322,8 @@ class DuckdbWriterTask
             case "TIMESTAMP_S":
             case "TIMESTAMP_MS":
             case "TIMESTAMP_NS":
+                // Pass civil LocalDateTime directly; note that DuckDB JDBC currently shifts
+                // 1582-10-05..14 cutover gap dates inside the driver itself
                 target.append(toLocalDateTime(column));
                 break;
             default:
