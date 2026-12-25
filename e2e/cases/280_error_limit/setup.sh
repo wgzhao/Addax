@@ -22,6 +22,29 @@ CREATE TABLE e2e_errlimit_writer_dst
   DEFAULT CHARSET = utf8mb4;
 
 INSERT INTO e2e_errlimit_writer_dst (id, v) VALUES (10, 'existing');
+
+DROP TABLE IF EXISTS e2e_errlimit_retry_src;
+CREATE TABLE e2e_errlimit_retry_src
+(
+    id      int         NOT NULL PRIMARY KEY,
+    v       time        NOT NULL,
+    payload varchar(32) NOT NULL
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4;
+
+-- Row 1 yields a TIME conversion dirty record ('25:00:00'); row 2 triggers a
+-- non-OVER_LIMIT_ERROR SQL failure in JSON_EXTRACT while streaming in PK order.
+INSERT INTO e2e_errlimit_retry_src (id, v, payload)
+VALUES (1, '25:00:00', '{}'),
+       (2, '12:34:56', 'not-json');
+
+DROP TABLE IF EXISTS e2e_errlimit_retry_dst;
+CREATE TABLE e2e_errlimit_retry_dst
+(
+    id int         NOT NULL PRIMARY KEY,
+    v  varchar(64) NULL
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4;
 "
 
 mkdir -p "$E2E_CASE_WORK/in"

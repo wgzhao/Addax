@@ -475,3 +475,71 @@ cat >"$E2E_CASE_WORK/pct_fail.json" <<'JSON'
 JSON
 assert_subjob_failed "pct_fail" "$E2E_CASE_WORK/pct_fail.json" \
     "The dirty data percentage check failed"
+
+# 9. Retry-subtraction window test: with channel=2, errorLimit.record=1, and retryIntervalInMsec=3000,
+#    task 0 collects 1 dirty row then fails with a retryable SQL error (Invalid JSON text),
+#    while task 1 sleeps briefly (~1s, well inside the 3s retry interval) before collecting 1 dirty
+#    row and 1 valid row (id=11). Because task 0's discarded dirty count is subtracted as soon as
+#    its workers terminate, task 1 must NOT falsely trip errorLimit.record=1: row id=11 must be
+#    written and task 0 must still reach its 2nd attempt.
+cat >"$E2E_CASE_WORK/retry_subtraction.json" <<'JSON'
+{
+  "core": {
+    "container": {
+      "task": {
+        "failOver": {
+          "maxRetryTimes": 2,
+          "retryIntervalInMsec": 3000
+        }
+      }
+    }
+  },
+  "job": {
+    "setting": {
+      "speed": { "channel": 2 },
+      "errorLimit": { "record": 1 }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "mysqlreader",
+          "parameter": {
+            "username": "${mysql_user}",
+            "password": "${mysql_password}",
+            "connection": {
+              "jdbcUrl": "${mysql_jdbc_url}",
+              "querySql": [
+                "SELECT id, v FROM e2e_errlimit_retry_src WHERE JSON_EXTRACT(payload, '$') IS NOT NULL ORDER BY id",
+                "SELECT id, v FROM (SELECT 10 AS id, CAST('25:00:00' AS TIME) AS v UNION ALL SELECT 11 AS id, CAST('12:34:56' AS TIME) AS v) AS s WHERE SLEEP(0.5) = 0 ORDER BY id"
+              ]
+            }
+          }
+        },
+        "writer": {
+          "name": "mysqlwriter",
+          "parameter": {
+            "username": "${mysql_user}",
+            "password": "${mysql_password}",
+            "writeMode": "replace",
+            "batchSize": 1,
+            "column": ["id", "v"],
+            "connection": {
+              "jdbcUrl": "${mysql_jdbc_url}",
+              "table": ["e2e_errlimit_retry_dst"]
+            }
+          }
+        }
+      }
+    ]
+  }
+}
+JSON
+assert_subjob_failed "retry_subtraction" "$E2E_CASE_WORK/retry_subtraction.json" \
+    "The number of dirty data records did not pass the check"
+
+sibling_row_count="$(db_query_normalized mysql "SELECT COUNT(*) FROM e2e_errlimit_retry_dst WHERE id = 11")"
+assert_eq "$sibling_row_count" "1" "sibling task must write row 11 during retry interval after failed attempt's dirty count is released"
+
+retry_src_attempts="$(grep -c "Begin reading records by executing SQL query: \[SELECT id, v FROM e2e_errlimit_retry_src" "$SUBJOB_LOG" || true)"
+assert_eq "$retry_src_attempts" "2" "task 0 must reach its 2nd attempt after task 1 finishes during retry interval"
+
