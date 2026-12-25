@@ -525,9 +525,7 @@ public final class StorageReaderUtil
             return ColumnCast.parseDateColumn(
                     columnValue, columnConfig.getIsoDateFormatter(), columnConfig.getDateFormat());
         }
-        else {
-            return new DateColumn(new StringColumn(columnValue).asDate());
-        }
+        return ColumnCast.parseDateColumn(columnValue);
     }
 
     /**

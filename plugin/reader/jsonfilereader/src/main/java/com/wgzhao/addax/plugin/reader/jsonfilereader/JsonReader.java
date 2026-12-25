@@ -116,9 +116,7 @@ public class JsonReader
                     // without an explicit format, the formats configured by common.column.* are tried
                     case DATE -> value == null
                             ? new DateColumn()
-                            : (dateFormat != null
-                                    ? ColumnCast.parseDateColumn(value, isoDateFormatter, dateFormat)
-                                    : new DateColumn(new StringColumn(value).asDate()));
+                            : ColumnCast.parseDateColumn(value, isoDateFormatter, dateFormat);
                 };
             }
             catch (Exception e) {

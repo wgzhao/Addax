@@ -345,10 +345,10 @@ public class DateColumn
             return stamp;
         }
         if (raw instanceof LocalDate ld) {
-            return java.sql.Date.valueOf(ld).getTime();
+            return ld.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli();
         }
         if (raw instanceof LocalTime lt) {
-            return Time.valueOf(lt).getTime() + (lt.getNano() / 1_000_000L);
+            return LocalDate.ofEpochDay(0).atTime(lt).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
         }
         if (raw instanceof LocalDateTime ldt) {
             return ldt.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
@@ -388,10 +388,10 @@ public class DateColumn
             return null;
         }
         if (raw instanceof LocalDate ld) {
-            return java.sql.Date.valueOf(ld);
+            return Date.from(ld.atStartOfDay(ZoneId.systemDefault()).toInstant());
         }
         if (raw instanceof LocalTime lt) {
-            return new Time(Time.valueOf(lt).getTime() + (lt.getNano() / 1_000_000L));
+            return Date.from(LocalDate.ofEpochDay(0).atTime(lt).atZone(ZoneId.systemDefault()).toInstant());
         }
         if (raw instanceof LocalDateTime ldt) {
             return Date.from(ldt.atZone(ZoneId.systemDefault()).toInstant());

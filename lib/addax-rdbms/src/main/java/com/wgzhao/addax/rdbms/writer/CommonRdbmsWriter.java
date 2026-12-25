@@ -842,17 +842,18 @@ public class CommonRdbmsWriter
                     break;
 
                 case Types.DATE:
-                    if (column instanceof DateColumn dateColumn
-                            && dateColumn.getRawData() instanceof LocalDate localDate
-                            && !localDateBindFailed) {
-                        try {
-                            // Bind LocalDate directly so pre-1582 dates bypass java.sql.Date's
-                            // hybrid Julian/Gregorian conversion
-                            preparedStatement.setObject(columnIndex, localDate);
-                            break;
-                        }
-                        catch (SQLException | AbstractMethodError e) {
-                            localDateBindFailed = true;
+                    if (column instanceof DateColumn dateColumn && !localDateBindFailed) {
+                        LocalDate localDate = dateColumn.asLocalDate();
+                        if (localDate != null) {
+                            try {
+                                // Bind LocalDate directly so pre-1582 dates (including Long-backed
+                                // proleptic DateColumns) bypass java.sql.Date's hybrid calendar
+                                preparedStatement.setObject(columnIndex, localDate);
+                                break;
+                            }
+                            catch (SQLException | AbstractMethodError e) {
+                                localDateBindFailed = true;
+                            }
                         }
                     }
                     try {
@@ -865,29 +866,31 @@ public class CommonRdbmsWriter
                     break;
 
                 case Types.TIME:
-                    if (column instanceof DateColumn dateColumn
-                            && dateColumn.getRawData() instanceof LocalTime localTime) {
-                        if (!localTimeBindFailed) {
-                            try {
-                                preparedStatement.setObject(columnIndex, localTime);
-                                break;
-                            }
-                            catch (SQLException | AbstractMethodError e) {
-                                localTimeBindFailed = true;
-                                if (localTime.getNano() > 0 && !subsecondFallbackWarned) {
-                                    subsecondFallbackWarned = true;
-                                    LOG.warn("The JDBC driver cannot bind java.time.LocalTime; "
-                                            + "sub-second digits of TIME values will be truncated: {}", e.getMessage());
+                    if (column instanceof DateColumn dateColumn) {
+                        LocalTime localTime = dateColumn.asLocalTime();
+                        if (localTime != null) {
+                            if (!localTimeBindFailed) {
+                                try {
+                                    preparedStatement.setObject(columnIndex, localTime);
+                                    break;
+                                }
+                                catch (SQLException | AbstractMethodError e) {
+                                    localTimeBindFailed = true;
+                                    if (localTime.getNano() > 0 && !subsecondFallbackWarned) {
+                                        subsecondFallbackWarned = true;
+                                        LOG.warn("The JDBC driver cannot bind java.time.LocalTime; "
+                                                + "sub-second digits of TIME values will be truncated: {}", e.getMessage());
+                                    }
                                 }
                             }
+                            else if (localTime.getNano() > 0 && !subsecondFallbackWarned) {
+                                subsecondFallbackWarned = true;
+                                LOG.warn("The JDBC driver cannot bind java.time.LocalTime; "
+                                        + "sub-second digits of TIME values will be truncated.");
+                            }
+                            preparedStatement.setTime(columnIndex, new java.sql.Time(dateColumn.asLong()));
+                            break;
                         }
-                        else if (localTime.getNano() > 0 && !subsecondFallbackWarned) {
-                            subsecondFallbackWarned = true;
-                            LOG.warn("The JDBC driver cannot bind java.time.LocalTime; "
-                                    + "sub-second digits of TIME values will be truncated.");
-                        }
-                        preparedStatement.setTime(columnIndex, (java.sql.Time) dateColumn.asDate());
-                        break;
                     }
                     java.sql.Time sqlTime = null;
                     try {
@@ -899,36 +902,18 @@ public class CommonRdbmsWriter
 
                     if (null != utilDate) {
                         sqlTime = new java.sql.Time(utilDate.getTime());
-                        // preserve nanosecond precision if the source DateColumn carries it
-                        if (column instanceof DateColumn dateColumn && dateColumn.getNanos() > 0) {
-                            try {
-                                preparedStatement.setObject(columnIndex,
-                                        sqlTime.toLocalTime().withNano((int) dateColumn.getNanos()));
-                                break;
-                            }
-                            catch (SQLException | AbstractMethodError e) {
-                                // the driver cannot bind LocalTime; the setTime fallback below
-                                // truncates sub-second digits, so report that loss once per task
-                                if (!subsecondFallbackWarned) {
-                                    subsecondFallbackWarned = true;
-                                    LOG.warn("The JDBC driver cannot bind java.time.LocalTime; "
-                                            + "sub-second digits of TIME values will be truncated: {}", e.getMessage());
-                                }
-                            }
-                        }
                     }
                     preparedStatement.setTime(columnIndex, sqlTime);
                     break;
 
                 case Types.TIMESTAMP:
-                    if (column instanceof DateColumn dateColumn
-                            && !(dateColumn.getRawData() instanceof Long)
-                            && !localDateTimeBindFailed) {
+                    if (column instanceof DateColumn dateColumn && !localDateTimeBindFailed) {
                         LocalDateTime localDateTime = dateColumn.asLocalDateTime();
                         if (localDateTime != null) {
                             try {
                                 // Bind LocalDateTime directly via JDBC 4.2 so pre-1582 dates
-                                // (including 1582-10-05..14) bypass java.sql.Timestamp's hybrid calendar
+                                // (including 1582-10-05..14 and Long-backed proleptic DateColumns)
+                                // bypass java.sql.Timestamp's hybrid calendar
                                 preparedStatement.setObject(columnIndex, localDateTime);
                                 break;
                             }

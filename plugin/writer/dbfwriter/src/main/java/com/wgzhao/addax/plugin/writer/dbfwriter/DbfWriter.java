@@ -42,7 +42,6 @@ import java.io.File;
 import java.io.FilenameFilter;
 import java.io.IOException;
 import java.nio.charset.Charset;
-import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -382,11 +381,10 @@ public class DbfWriter
                                     rowData[i] = column.asString();
                                     break;
                                 case "date":
-                                    if (column instanceof DateColumn dateCol
-                                            && dateCol.getRawData() instanceof LocalDateTime ldt) {
-                                        // javadbf formats java.util.Date via GregorianCalendar;
-                                        // java.sql.Date.valueOf preserves civil Y-M-D across calendars
-                                        rowData[i] = java.sql.Date.valueOf(ldt.toLocalDate());
+                                    if (column instanceof DateColumn dateCol) {
+                                        // javadbf requires java.util.Date and formats via GregorianCalendar;
+                                        // java.sql.Date.valueOf preserves civil Y-M-D for pre-1582 dates
+                                        rowData[i] = java.sql.Date.valueOf(dateCol.asLocalDate());
                                     }
                                     else {
                                         rowData[i] = column.asDate();

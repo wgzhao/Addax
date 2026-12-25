@@ -129,28 +129,79 @@ public final class ColumnCast
             return new DateColumn();
         }
         if (isoFormatter != null) {
-            try {
-                TemporalAccessor parsed = isoFormatter.parse(value);
-                if (parsed.isSupported(ChronoField.INSTANT_SECONDS)) {
-                    return new DateColumn(Date.from(ZonedDateTime.from(parsed).toInstant()));
-                }
-                LocalDate date = parsed.query(TemporalQueries.localDate());
-                LocalTime time = parsed.query(TemporalQueries.localTime());
-                if (date != null || time != null) {
-                    LocalDateTime ldt = LocalDateTime.of(
-                            date != null ? date : LocalDate.ofEpochDay(0),
-                            time != null ? time : LocalTime.MIDNIGHT);
-                    return new DateColumn(ldt);
-                }
-            }
-            catch (DateTimeException ignored) {
-                // Fall back to SimpleDateFormat for lenient or SDF-only patterns
+            DateColumn parsed = tryParseIsoDateColumn(isoFormatter, value);
+            if (parsed != null) {
+                return parsed;
             }
         }
         if (fallbackFormat != null) {
             return new DateColumn(fallbackFormat.parse(value));
         }
-        return new DateColumn(new StringColumn(value).asDate());
+        return parseDateColumn(value);
+    }
+
+    /**
+     * Parses a date/time string using the configured {@code common.column.*} formats on the ISO
+     * proleptic Gregorian calendar, returning a civil {@link LocalDateTime}-backed {@link DateColumn}
+     * when no timezone/offset is present in the pattern, and falling back to {@code StringCast}
+     * for legacy lenient inputs.
+     *
+     * @param value text value to parse
+     * @return parsed {@link DateColumn}
+     * @throws ParseException if none of the configured formats match
+     */
+    public static DateColumn parseDateColumn(final String value)
+            throws ParseException
+    {
+        if (null == value) {
+            return new DateColumn();
+        }
+        DateColumn parsed = tryParseIsoDateColumn(StringCast.isoDatetimeFormatter, value);
+        if (parsed != null) {
+            return parsed;
+        }
+        parsed = tryParseIsoDateColumn(StringCast.isoDateFormatter, value);
+        if (parsed != null) {
+            return parsed;
+        }
+        parsed = tryParseIsoDateColumn(StringCast.isoTimeFormatter, value);
+        if (parsed != null) {
+            return parsed;
+        }
+        if (StringCast.isoExtraFormatters != null) {
+            for (DateTimeFormatter extra : StringCast.isoExtraFormatters) {
+                parsed = tryParseIsoDateColumn(extra, value);
+                if (parsed != null) {
+                    return parsed;
+                }
+            }
+        }
+        return new DateColumn(StringCast.asDate(new StringColumn(value)));
+    }
+
+    private static DateColumn tryParseIsoDateColumn(final DateTimeFormatter formatter, final String value)
+    {
+        if (formatter == null) {
+            return null;
+        }
+        try {
+            TemporalAccessor parsed = formatter.parse(value);
+            if (parsed.isSupported(ChronoField.INSTANT_SECONDS)) {
+                return new DateColumn(Date.from(ZonedDateTime.from(parsed).toInstant()));
+            }
+            LocalDate date = parsed.query(TemporalQueries.localDate());
+            LocalTime time = parsed.query(TemporalQueries.localTime());
+            if (date != null || time != null) {
+                LocalDateTime ldt = LocalDateTime.of(
+                        date != null ? date : LocalDate.ofEpochDay(0),
+                        time != null ? time : LocalTime.MIDNIGHT);
+                return new DateColumn(ldt);
+            }
+        }
+        catch (DateTimeException ignored) {
+            // Fall through to next formatter or legacy SimpleDateFormat fallback
+        }
+        return null;
     }
 }
 

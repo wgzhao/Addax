@@ -317,13 +317,14 @@ public class DbfReader
                 }
                 case DATE, TIMESTAMP -> {
                     if (raw instanceof Date d) {
-                        yield new DateColumn(d);
+                        // javadbf constructs java.util.Date via hybrid GregorianCalendar; extract
+                        // civil fields through java.sql.Date/Timestamp so pre-1582 dates stay exact
+                        yield type == ColumnType.DATE
+                                ? new DateColumn(new java.sql.Date(d.getTime()).toLocalDate())
+                                : new DateColumn(new java.sql.Timestamp(d.getTime()).toLocalDateTime());
                     }
                     String s = raw.toString();
-                    if (dateFormat != null) {
-                        yield ColumnCast.parseDateColumn(s, isoDateFormatter, dateFormat);
-                    }
-                    yield new DateColumn(new StringColumn(s).asDate());
+                    yield ColumnCast.parseDateColumn(s, isoDateFormatter, dateFormat);
                 }
                 case BYTES -> {
                     if (raw instanceof byte[] bytes) {
