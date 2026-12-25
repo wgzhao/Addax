@@ -45,6 +45,8 @@ import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Types;
+import java.time.LocalDate;
+import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -344,6 +346,10 @@ public class CommonRdbmsWriter
 
         /** Write mode (INSERT, REPLACE, UPDATE, etc.) */
         protected String writeMode;
+
+        /** JDBC 4.2 LocalDate/LocalTime bind fallback state, latched once per task */
+        private boolean localDateBindFailed;
+        private boolean localTimeBindFailed;
 
         /** logs the sub-second truncation fallback only once per task */
         private boolean subsecondFallbackWarned;
@@ -834,6 +840,19 @@ public class CommonRdbmsWriter
                     break;
 
                 case Types.DATE:
+                    if (column instanceof DateColumn dateColumn
+                            && dateColumn.getRawData() instanceof LocalDate localDate
+                            && !localDateBindFailed) {
+                        try {
+                            // Bind LocalDate directly so pre-1582 dates bypass java.sql.Date's
+                            // hybrid Julian/Gregorian conversion
+                            preparedStatement.setObject(columnIndex, localDate);
+                            break;
+                        }
+                        catch (SQLException | AbstractMethodError e) {
+                            localDateBindFailed = true;
+                        }
+                    }
                     try {
                         utilDate = column.asDate();
                         preparedStatement.setDate(columnIndex, new java.sql.Date(utilDate.getTime()));
@@ -844,6 +863,30 @@ public class CommonRdbmsWriter
                     break;
 
                 case Types.TIME:
+                    if (column instanceof DateColumn dateColumn
+                            && dateColumn.getRawData() instanceof LocalTime localTime) {
+                        if (!localTimeBindFailed) {
+                            try {
+                                preparedStatement.setObject(columnIndex, localTime);
+                                break;
+                            }
+                            catch (SQLException | AbstractMethodError e) {
+                                localTimeBindFailed = true;
+                                if (localTime.getNano() > 0 && !subsecondFallbackWarned) {
+                                    subsecondFallbackWarned = true;
+                                    LOG.warn("The JDBC driver cannot bind java.time.LocalTime; "
+                                            + "sub-second digits of TIME values will be truncated: {}", e.getMessage());
+                                }
+                            }
+                        }
+                        else if (localTime.getNano() > 0 && !subsecondFallbackWarned) {
+                            subsecondFallbackWarned = true;
+                            LOG.warn("The JDBC driver cannot bind java.time.LocalTime; "
+                                    + "sub-second digits of TIME values will be truncated.");
+                        }
+                        preparedStatement.setTime(columnIndex, (java.sql.Time) dateColumn.asDate());
+                        break;
+                    }
                     java.sql.Time sqlTime = null;
                     try {
                         utilDate = column.asDate();
@@ -877,10 +920,10 @@ public class CommonRdbmsWriter
 
                 case Types.TIMESTAMP:
                     java.sql.Timestamp timestamp = column.asTimestamp();
-                    if (timestamp != null && column instanceof DateColumn dateColumn && dateColumn.getNanos() > 0) {
-                        // a DateColumn produced from a TIME(n) value carries sub-second precision
-                        // that the millisecond-based asTimestamp() would drop; rebuild it from the
-                        // whole seconds plus the carried nanos
+                    if (timestamp != null && column instanceof DateColumn dateColumn
+                            && !(dateColumn.getRawData() instanceof LocalTime) && dateColumn.getNanos() > 0) {
+                        // a DateColumn carrying sub-second precision as epoch millis + nanos
+                        // loses sub-millisecond digits in asTimestamp(); rebuild from whole seconds
                         long secondBoundary = timestamp.getTime() - Math.floorMod(timestamp.getTime(), 1000);
                         timestamp = new java.sql.Timestamp(secondBoundary);
                         timestamp.setNanos((int) dateColumn.getNanos());

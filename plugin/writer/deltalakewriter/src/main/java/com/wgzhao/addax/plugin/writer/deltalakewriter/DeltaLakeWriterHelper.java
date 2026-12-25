@@ -20,6 +20,7 @@
 package com.wgzhao.addax.plugin.writer.deltalakewriter;
 
 import com.wgzhao.addax.core.element.Column;
+import com.wgzhao.addax.core.element.DateColumn;
 import com.wgzhao.addax.core.element.TimestampColumn;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.util.Configuration;
@@ -324,6 +325,9 @@ public final class DeltaLakeWriterHelper
 
     private static int toEpochDays(Column col)
     {
+        if (col instanceof DateColumn dateCol) {
+            return Math.toIntExact(dateCol.asLocalDate().toEpochDay());
+        }
         Object raw = col.getRawData();
         if (raw instanceof String s) {
             String trimmed = s.trim();

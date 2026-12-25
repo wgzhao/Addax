@@ -332,17 +332,18 @@ class DuckdbWriterTask
 
     private static LocalDate toLocalDate(Column column)
     {
+        if (column instanceof DateColumn dateColumn) {
+            return dateColumn.asLocalDate();
+        }
         return LocalDate.ofInstant(column.asDate().toInstant(), ZoneId.systemDefault());
     }
 
     private static LocalTime toLocalTime(Column column)
     {
-        LocalTime value = LocalTime.ofInstant(column.asDate().toInstant(), ZoneId.systemDefault());
         if (column instanceof DateColumn dateColumn) {
-            // the shared writer keeps sub-second digits this way, so match it to stay consistent
-            value = value.withNano((int) dateColumn.getNanos());
+            return dateColumn.asLocalTime();
         }
-        return value;
+        return LocalTime.ofInstant(column.asDate().toInstant(), ZoneId.systemDefault());
     }
 
     /**

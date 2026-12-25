@@ -175,10 +175,11 @@ Two quirks are recorded in the goldens rather than worked around:
   date/time column through one pattern, including `TIME` -- whose value is
   millis-of-day, so it comes out anchored at the epoch:
   `08:30:45` renders as `1970-01-01 08:30:45` (`160_mysql_datetime_to_txt`).
-- Without a `dateFormat`, the column's Java class decides the zone: `DATE`/`TIME` become
-  a `DateColumn` and render through `common.column.timeZone` (PRC/`GMT+8` by default),
-  while `TIMESTAMP` becomes a `TimestampColumn` and renders through the JVM zone. Two
-  columns of the same row can therefore be rendered in different zones.
+- Without a `dateFormat`, `DATE` and `TIME` (`DateColumn`) are timezone-free civil values
+  rendered directly in the proleptic Gregorian calendar without applying
+  `common.column.timeZone` (`165_postgresql_date_time_tz_txt`), whereas a `DATETIME`
+  `DateColumn` renders through `common.column.timeZone` (PRC/`GMT+8` by default) and a
+  `TIMESTAMP` (`TimestampColumn`) renders through the JVM zone.
 
 Also worth knowing when writing job files: `connection.jdbcUrl` is read with
 `getString()`, so it must be a **plain string**. The list form (`["jdbc:..."]`) is

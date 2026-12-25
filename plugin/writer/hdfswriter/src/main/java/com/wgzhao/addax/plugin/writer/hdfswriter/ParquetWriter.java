@@ -24,6 +24,7 @@ import com.alibaba.fastjson2.JSONObject;
 import com.wgzhao.addax.core.base.Constant;
 import com.wgzhao.addax.core.base.Key;
 import com.wgzhao.addax.core.element.Column;
+import com.wgzhao.addax.core.element.DateColumn;
 import com.wgzhao.addax.core.element.Record;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordReceiver;
@@ -50,6 +51,7 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
+import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -465,7 +467,7 @@ public class ParquetWriter
             case BOOLEAN -> raw instanceof Boolean b ? b : Boolean.parseBoolean(raw.toString());
             case DECIMAL -> decimalToBinary(
                     raw instanceof BigDecimal bd ? bd : new BigDecimal(raw.toString()), scale);
-            case DATE -> (int) millisToEpochDay(java.sql.Date.valueOf(raw.toString()).getTime(), defaultTimeZone);
+            case DATE -> (int) LocalDate.parse(raw.toString()).toEpochDay();
             case TIMESTAMP -> tsToBinary(Timestamp.valueOf(raw.toString()));
             case BINARY -> Binary.fromConstantByteArray(
                     raw instanceof byte[] b ? b : raw.toString().getBytes(StandardCharsets.UTF_8));
@@ -567,10 +569,10 @@ public class ParquetWriter
      */
     private int dateToEpochDay(Column column)
     {
-        long millis = column.getType() == Column.Type.DATE
-                ? (Long) column.getRawData()
-                : column.asLong();
-        return (int) millisToEpochDay(millis, defaultTimeZone);
+        if (column instanceof DateColumn dateCol && dateCol.getRawData() instanceof LocalDate ld) {
+            return (int) ld.toEpochDay();
+        }
+        return (int) millisToEpochDay(column.asLong(), defaultTimeZone);
     }
 
     /**

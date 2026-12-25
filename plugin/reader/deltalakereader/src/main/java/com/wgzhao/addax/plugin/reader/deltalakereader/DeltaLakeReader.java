@@ -73,7 +73,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.sql.Date;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -413,7 +412,7 @@ public class DeltaLakeReader
         }
         if (type instanceof DateType) {
             LocalDate localDate = LocalDate.ofEpochDay(vector.getInt(rowIdx));
-            return new DateColumn(Date.valueOf(localDate));
+            return new DateColumn(localDate);
         }
         if (type instanceof TimestampType) {
             long micros = vector.getLong(rowIdx);

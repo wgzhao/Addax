@@ -24,6 +24,8 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.sql.Time;
 import java.sql.Timestamp;
+import java.time.LocalDate;
+import java.time.LocalTime;
 import java.util.Date;
 
 /**
@@ -83,27 +85,66 @@ public class DateColumn
     }
 
     /**
+     * Creates a DateColumn from a civil {@link LocalDate} (no timezone, proleptic Gregorian).
+     * Sets the subtype to DATE.
+     *
+     * @param date The LocalDate object to store
+     */
+    public DateColumn(LocalDate date)
+    {
+        super(date, Column.Type.DATE, (null == date ? 0 : 8));
+        this.setSubType(DateType.DATE);
+    }
+
+    /**
+     * Creates a DateColumn from a wall-clock {@link LocalTime} (no timezone).
+     * Sets the subtype to TIME and records its nanoseconds component.
+     *
+     * @param time The LocalTime object to store
+     */
+    public DateColumn(LocalTime time)
+    {
+        super(time, Column.Type.DATE, (null == time ? 0 : 8));
+        this.setSubType(DateType.TIME);
+        if (time != null) {
+            this.nanos = time.getNano();
+        }
+    }
+
+    /**
+     * Creates a DateColumn from a wall-clock {@link LocalTime} with JDBC precision metadata.
+     *
+     * @param time The LocalTime object to store
+     * @param jdbcPrecision JDBC precision used to derive fractional-second precision
+     */
+    public DateColumn(LocalTime time, int jdbcPrecision)
+    {
+        this(time);
+        applyJdbcPrecision(jdbcPrecision);
+    }
+
+    /**
      * Creates a DateColumn from a java.sql.Date object.
+     * Extracts the civil calendar date so JVM timezone and the 1582 Julian cutover do not leak.
      * Sets the subtype to DATE.
      *
      * @param date The SQL Date object to convert
      */
     public DateColumn(java.sql.Date date)
     {
-        this(date == null ? null : date.getTime());
-        this.setSubType(DateType.DATE);
+        this(date == null ? null : date.toLocalDate());
     }
 
     /**
      * Creates a DateColumn from a java.sql.Time object.
-     * Sets the subtype to TIME.
+     * Extracts the wall-clock time-of-day (preserving sub-second milliseconds) so JVM timezone
+     * does not shift the value when formatted. Sets the subtype to TIME.
      *
      * @param time The SQL Time object to convert
      */
     public DateColumn(java.sql.Time time)
     {
-        this(time == null ? null : time.getTime());
-        this.setSubType(DateType.TIME);
+        this(toLocalTime(time, 0));
     }
 
     /**
@@ -123,14 +164,28 @@ public class DateColumn
      *
      * @param time The SQL Time object
      * @param nanos Nanoseconds component
-     * @param jdbcPrecision nanos, int jdbcPrecision)
+     * @param jdbcPrecision JDBC precision used to derive fractional-second precision
      */
     public DateColumn(Time time, int nanos, int jdbcPrecision)
     {
-        this(time);
-        if (time != null) {
-            setNanos(nanos);
+        this(toLocalTime(time, nanos), jdbcPrecision);
+    }
+
+    private static LocalTime toLocalTime(Time time, int nanos)
+    {
+        if (time == null) {
+            return null;
         }
+        // java.sql.Time#toLocalTime drops sub-second digits; preserve either the explicit
+        // nanos or any millisecond fraction carried by the Time instance
+        int effectiveNanos = nanos > 0
+                ? nanos
+                : (int) (Math.floorMod(time.getTime(), 1000L) * 1_000_000L);
+        return time.toLocalTime().withNano(effectiveNanos);
+    }
+
+    private void applyJdbcPrecision(int jdbcPrecision)
+    {
         if (jdbcPrecision == 10) {
             setPrecision(0);
         }
@@ -152,6 +207,9 @@ public class DateColumn
     public void setNanos(int nanos)
     {
         this.nanos = nanos;
+        if (this.getRawData() instanceof LocalTime lt && nanos >= 0 && nanos < 1_000_000_000) {
+            this.setRawData(lt.withNano(nanos));
+        }
     }
 
     /**
@@ -175,6 +233,50 @@ public class DateColumn
     }
 
     /**
+     * Returns this column as a civil {@link LocalDate}, or {@code null} when the value is null.
+     *
+     * @return civil LocalDate representation
+     */
+    public LocalDate asLocalDate()
+    {
+        Object raw = this.getRawData();
+        if (null == raw) {
+            return null;
+        }
+        if (raw instanceof LocalDate ld) {
+            return ld;
+        }
+        if (raw instanceof LocalTime) {
+            return LocalDate.ofEpochDay(0);
+        }
+        return new java.sql.Date((Long) raw).toLocalDate();
+    }
+
+    /**
+     * Returns this column as a wall-clock {@link LocalTime}, or {@code null} when the value is null.
+     *
+     * @return wall-clock LocalTime representation
+     */
+    public LocalTime asLocalTime()
+    {
+        Object raw = this.getRawData();
+        if (null == raw) {
+            return null;
+        }
+        if (raw instanceof LocalTime lt) {
+            return lt;
+        }
+        if (raw instanceof LocalDate) {
+            return LocalTime.MIDNIGHT;
+        }
+        long millis = (Long) raw;
+        int effectiveNanos = this.nanos > 0
+                ? this.nanos
+                : (int) (Math.floorMod(millis, 1000L) * 1_000_000L);
+        return new Time(millis).toLocalTime().withNano(effectiveNanos);
+    }
+
+    /**
      * Converts the date value to a Long timestamp.
      *
      * @return timestamp in milliseconds since epoch
@@ -182,7 +284,20 @@ public class DateColumn
     @Override
     public Long asLong()
     {
-        return (Long) this.getRawData();
+        Object raw = this.getRawData();
+        if (null == raw) {
+            return null;
+        }
+        if (raw instanceof Long stamp) {
+            return stamp;
+        }
+        if (raw instanceof LocalDate ld) {
+            return java.sql.Date.valueOf(ld).getTime();
+        }
+        if (raw instanceof LocalTime lt) {
+            return Time.valueOf(lt).getTime() + (lt.getNano() / 1_000_000L);
+        }
+        return (Long) raw;
     }
 
     /**
@@ -212,10 +327,17 @@ public class DateColumn
     @Override
     public Date asDate()
     {
-        if (null == this.getRawData()) {
+        Object raw = this.getRawData();
+        if (null == raw) {
             return null;
         }
-        return new Date((Long) this.getRawData());
+        if (raw instanceof LocalDate ld) {
+            return java.sql.Date.valueOf(ld);
+        }
+        if (raw instanceof LocalTime lt) {
+            return new Time(Time.valueOf(lt).getTime() + (lt.getNano() / 1_000_000L));
+        }
+        return new Date((Long) raw);
     }
 
     /**
@@ -274,10 +396,17 @@ public class DateColumn
     @Override
     public Timestamp asTimestamp()
     {
-        if (null == this.getRawData()) {
+        Object raw = this.getRawData();
+        if (null == raw) {
             return null;
         }
-        return new Timestamp(this.asLong());
+        if (raw instanceof LocalDate ld) {
+            return Timestamp.valueOf(ld.atStartOfDay());
+        }
+        if (raw instanceof LocalTime lt) {
+            return Timestamp.valueOf(LocalDate.ofEpochDay(0).atTime(lt));
+        }
+        return new Timestamp((Long) raw);
     }
 
     /**
