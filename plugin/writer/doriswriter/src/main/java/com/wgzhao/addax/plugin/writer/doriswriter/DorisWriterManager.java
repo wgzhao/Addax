@@ -37,6 +37,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Doris Writer Manager. */
 public class DorisWriterManager {
@@ -52,6 +53,8 @@ public class DorisWriterManager {
     private long batchBytes = 0;
     private volatile boolean closed = false;
     private volatile Throwable flushException;
+    private final AtomicBoolean visitorClosed = new AtomicBoolean(false);
+    private Thread flushThread;
 
     /** Doriswritermanager. */
     public DorisWriterManager( DorisKey options) {
@@ -73,7 +76,7 @@ public class DorisWriterManager {
     private void startScheduler() {
         this.scheduler.scheduleWithFixedDelay(() -> {
             synchronized (DorisWriterManager.this) {
-                if (closed || batchCount == 0) {
+                if (closed || flushException != null || batchCount == 0) {
                     return;
                 }
                 try {
@@ -119,10 +122,16 @@ public class DorisWriterManager {
      * flush queue is full, which is what keeps the reader from outrunning the stream loads.
      */
     private synchronized void flush(String label) throws InterruptedException {
-        if (batchCount == 0) {
+        if (batchCount == 0 || flushException != null) {
             return;
         }
-        flushQueue.put(new WriterTuple (label, batchBytes,  new ArrayList<>(buffer)));
+        WriterTuple tuple = new WriterTuple(label, batchBytes, new ArrayList<>(buffer));
+        // Poll with timeout so a dead flush worker cannot block callers holding this monitor.
+        while (!flushQueue.offer(tuple, 100, TimeUnit.MILLISECONDS)) {
+            if (flushException != null || closed || (flushThread != null && !flushThread.isAlive())) {
+                return;
+            }
+        }
         buffer.clear();
         batchCount = 0;
         batchBytes = 0;
@@ -137,22 +146,60 @@ public class DorisWriterManager {
         closed = true;
         scheduler.shutdown();
         try {
-            if (batchCount > 0) {
+            if (flushException == null && batchCount > 0) {
                 String label = createBatchLabel();
                 LOG.debug("Doris Sink is about to close: rows[{}] label[{}].", batchCount, label);
                 flush(label);
             }
-            waitAsyncFlushingDone();
+            if (flushException == null) {
+                waitAsyncFlushingDone();
+            }
         } catch (Exception e) {
-            throw new RuntimeException("Writing records to Doris failed.", e);
+            if (flushException == null) {
+                flushException = e;
+            }
+            throw new RuntimeException("Writing records to Doris failed.", flushException);
         } finally {
+            drainQueue();
+            if (flushThread != null) {
+                flushThread.interrupt();
+            }
+            closeVisitor();
+        }
+        checkFlushException();
+    }
+
+    /**
+     * Stops background workers without flushing remaining buffered records.
+     * Intentionally unsynchronized so task destruction can interrupt a blocked caller.
+     */
+    public void abort() {
+        closed = true;
+        scheduler.shutdownNow();
+        drainQueue();
+        if (flushThread != null) {
+            flushThread.interrupt();
+        }
+        closeVisitor();
+    }
+
+    private void closeVisitor() {
+        if (visitorClosed.compareAndSet(false, true)) {
             try {
                 visitor.close();
             } catch (IOException e) {
                 LOG.warn("Failed to close the Doris stream load http client.", e);
             }
         }
-        checkFlushException();
+    }
+
+    private void drainQueue() {
+        WriterTuple item;
+        while ((item = flushQueue.poll()) != null) {
+            if (item.getLatch() != null) {
+                item.getLatch().countDown();
+            }
+        }
     }
 
     /** Createbatchlabel. */
@@ -162,31 +209,40 @@ public class DorisWriterManager {
 
     private void startAsyncFlushing() {
         // start flush thread
-        Thread flushThread = new Thread(() -> {
-            while (true) {
-                WriterTuple flushData;
-                try {
-                    flushData = flushQueue.take();
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return;
-                }
-                if (Strings.isNullOrEmpty(flushData.getLabel())) {
-                    // barrier enqueued by waitAsyncFlushingDone(): due to FIFO ordering,
-                    // all real batches enqueued before it have been stream-loaded
-                    if (flushData.getLatch() != null) {
-                        flushData.getLatch().countDown();
-                    }
-                    if (closed) {
+        flushThread = new Thread(() -> {
+            try {
+                while (!Thread.currentThread().isInterrupted()) {
+                    WriterTuple flushData;
+                    try {
+                        flushData = flushQueue.take();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
                         return;
                     }
-                    continue;
+                    if (Strings.isNullOrEmpty(flushData.getLabel())) {
+                        // barrier enqueued by waitAsyncFlushingDone(): due to FIFO ordering,
+                        // all real batches enqueued before it have been stream-loaded
+                        if (flushData.getLatch() != null) {
+                            flushData.getLatch().countDown();
+                        }
+                        if (closed) {
+                            return;
+                        }
+                        continue;
+                    }
+                    if (flushException != null) {
+                        return;
+                    }
+                    try {
+                        asyncFlush(flushData);
+                    } catch (Throwable e) {
+                        flushException = e;
+                        // Stop immediately so queued batches after a failed batch are not loaded.
+                        return;
+                    }
                 }
-                try {
-                    asyncFlush(flushData);
-                } catch (Throwable e) {
-                    flushException = e;
-                }
+            } finally {
+                drainQueue();
             }
         });
         flushThread.setDaemon(true);
@@ -197,20 +253,37 @@ public class DorisWriterManager {
         // enqueue a barrier and block until it is consumed: due to FIFO ordering,
         // all real batches enqueued before the barrier have been stream-loaded
         CountDownLatch latch = new CountDownLatch(1);
-        flushQueue.put(new WriterTuple("", 0L, null, latch));
-        latch.await();
+        WriterTuple barrier = new WriterTuple("", 0L, null, latch);
+        while (!flushQueue.offer(barrier, 100, TimeUnit.MILLISECONDS)) {
+            checkFlushException();
+            if (flushThread != null && !flushThread.isAlive()) {
+                return;
+            }
+        }
+        while (!latch.await(100, TimeUnit.MILLISECONDS)) {
+            checkFlushException();
+            if (flushThread != null && !flushThread.isAlive()) {
+                break;
+            }
+        }
         checkFlushException();
     }
 
     private void asyncFlush(WriterTuple flushData) throws Exception {
         LOG.debug("Async stream load: rows[{}] bytes[{}] label[{}].", flushData.getRows().size(), flushData.getBytes(), flushData.getLabel());
         for (int i = 0; i <= options.getMaxRetries(); i++) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException("Doris flush thread interrupted before stream load.");
+            }
             try {
                 // flush to Doris with stream load
                 visitor.streamLoad(flushData);
                 LOG.debug("Async stream load finished: label[{}].", flushData.getLabel());
                 return;
             } catch (Exception e) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new InterruptedException("Doris flush thread interrupted during stream load.");
+                }
                 LOG.warn("Failed to flush batch data to Doris, retry times = {}", i, e);
                 if (i >= options.getMaxRetries()) {
                     throw new IOException(e);

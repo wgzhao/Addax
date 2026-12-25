@@ -171,10 +171,10 @@ public class DorisWriter
         @Override
         public void destroy()
         {
-            // no-op: writerManager.close() is invoked from post() so that
-            // all async Stream Load batches are awaited before the task
-            // is marked successful.  close() is idempotent, so calling
-            // it again here is safe but unnecessary.
+            // Abort background workers when the task fails or is cancelled and post() is skipped.
+            if (writerManager != null) {
+                writerManager.abort();
+            }
         }
 
         @Override
