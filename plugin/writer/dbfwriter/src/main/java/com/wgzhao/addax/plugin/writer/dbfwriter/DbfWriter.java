@@ -24,6 +24,7 @@ import com.linuxense.javadbf.DBFField;
 import com.linuxense.javadbf.DBFWriter;
 import com.wgzhao.addax.core.base.Key;
 import com.wgzhao.addax.core.element.Column;
+import com.wgzhao.addax.core.element.DateColumn;
 import com.wgzhao.addax.core.element.Record;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.RecordReceiver;
@@ -41,9 +42,9 @@ import java.io.File;
 import java.io.FilenameFilter;
 import java.io.IOException;
 import java.nio.charset.Charset;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
@@ -378,10 +379,18 @@ public class DbfWriter
                                     rowData[i] = Float.valueOf(colData);
                                     break;
                                 case "char":
-                                    rowData[i] = colData;
+                                    rowData[i] = column.asString();
                                     break;
                                 case "date":
-                                    rowData[i] = new Date(Long.parseLong(colData));
+                                    if (column instanceof DateColumn dateCol
+                                            && dateCol.getRawData() instanceof LocalDateTime ldt) {
+                                        // javadbf formats java.util.Date via GregorianCalendar;
+                                        // java.sql.Date.valueOf preserves civil Y-M-D across calendars
+                                        rowData[i] = java.sql.Date.valueOf(ldt.toLocalDate());
+                                    }
+                                    else {
+                                        rowData[i] = column.asDate();
+                                    }
                                     break;
                                 case "logical":
                                     rowData[i] = Boolean.parseBoolean(colData);
