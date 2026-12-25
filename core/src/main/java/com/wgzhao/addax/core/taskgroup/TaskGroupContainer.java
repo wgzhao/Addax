@@ -24,7 +24,6 @@ import com.wgzhao.addax.core.constant.PluginType;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.spi.ErrorCode;
 import com.wgzhao.addax.core.plugin.RecordSender;
-import com.wgzhao.addax.core.plugin.TaskPluginCollector;
 import com.wgzhao.addax.core.AbstractContainer;
 import com.wgzhao.addax.core.config.JobConfig;
 import com.wgzhao.addax.core.config.TaskConfig;
@@ -41,6 +40,7 @@ import com.wgzhao.addax.core.transport.exchanger.BufferedRecordExchanger;
 import com.wgzhao.addax.core.transport.exchanger.BufferedRecordTransformerExchanger;
 import com.wgzhao.addax.core.transport.transformer.TransformerExecution;
 import com.wgzhao.addax.core.util.ClassUtil;
+import com.wgzhao.addax.core.util.ErrorRecordChecker;
 import com.wgzhao.addax.core.util.TransformerUtil;
 import com.wgzhao.addax.core.util.container.LoadUtil;
 import org.apache.commons.lang3.Validate;
@@ -56,6 +56,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.CONFIG_ERROR;
 import static com.wgzhao.addax.core.spi.ErrorCode.RUNTIME_ERROR;
@@ -91,12 +92,29 @@ public class TaskGroupContainer
     // field in AbstractContainer keeps pointing to the same instance
     private final JobConfig jobConfig;
 
+    // optional job-wide record-limit checker and live counter shared across all task groups
+    private final ErrorRecordChecker errorRecordChecker;
+    private final LongSupplier jobErrorRecordCountSupplier;
+
     /**
      * Construct a TaskGroupContainer with the given typed configuration view.
      *
      * @param jobConfig task group configuration view
      */
     public TaskGroupContainer(JobConfig jobConfig)
+    {
+        this(jobConfig, null, null);
+    }
+
+    /**
+     * Construct a TaskGroupContainer with a job-wide dirty-record limit checker and live counter.
+     *
+     * @param jobConfig task group configuration view
+     * @param errorRecordChecker shared error record checker, or null to fall back to per-task checks
+     * @param jobErrorRecordCountSupplier live job-wide dirty-record counter, or null for per-task counting
+     */
+    public TaskGroupContainer(JobConfig jobConfig, ErrorRecordChecker errorRecordChecker,
+            LongSupplier jobErrorRecordCountSupplier)
     {
         super(jobConfig.getConfiguration());
 
@@ -107,11 +125,25 @@ public class TaskGroupContainer
         this.taskGroupId = jobConfig.getTaskGroupId();
         this.channelClazz = jobConfig.getChannelClass();
         this.taskCollectorClass = jobConfig.getTaskCollectorClass();
+        this.errorRecordChecker = errorRecordChecker;
+        this.jobErrorRecordCountSupplier = jobErrorRecordCountSupplier;
     }
 
     public int getTaskGroupId()
     {
         return taskGroupId;
+    }
+
+    /**
+     * Returns the live sum of dirty records across every task currently registered in this task group.
+     */
+    public long getTotalErrorRecords()
+    {
+        long total = 0L;
+        for (Communication taskCommunication : this.taskGroupCommunicator.getCommunicationMap().values()) {
+            total += CommunicationTool.getTotalErrorRecords(taskCommunication);
+        }
+        return total;
     }
 
     /**
@@ -184,7 +216,11 @@ public class TaskGroupContainer
                 if (taskCommunication.getState() == State.FAILED) {
                     taskFailedExecutorMap.put(taskId, taskExecutor);
                     assert taskExecutor != null;
-                    if (taskExecutor.supportFailOver() && taskExecutor.getAttemptCount() < taskMaxRetryTimes) {
+                    // OVER_LIMIT_ERROR is a deterministic data-quality breach, not a transient
+                    // failure; retrying would re-read and risk duplicating rows before failing again
+                    if (!isOverLimitError(taskCommunication.getThrowable())
+                            && taskExecutor.supportFailOver()
+                            && taskExecutor.getAttemptCount() < taskMaxRetryTimes) {
                         taskExecutor.shutdown();
                         // reset the task status
                         taskGroupCommunicator.resetCommunication(taskId);
@@ -398,6 +434,17 @@ public class TaskGroupContainer
         communication.markFailure(cause);
     }
 
+    private static boolean isOverLimitError(Throwable throwable)
+    {
+        for (Throwable current = throwable; current != null; current = current.getCause()) {
+            if (current instanceof AddaxException addaxException
+                    && addaxException.getErrorCode() == ErrorCode.OVER_LIMIT_ERROR) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Execute one attempt of a task: a paired reader/writer worker over a shared channel.
      */
@@ -496,7 +543,7 @@ public class TaskGroupContainer
         private AbstractRunner generateRunner(PluginType pluginType, List<TransformerExecution> transformerInfoExecs)
         {
             AbstractRunner newRunner;
-            TaskPluginCollector pluginCollector;
+            AbstractTaskPluginCollector pluginCollector;
 
             switch (pluginType) {
                 case READER -> {
@@ -504,6 +551,9 @@ public class TaskGroupContainer
                     newRunner.setJobConf(this.taskConfig.getReaderParameter());
 
                     pluginCollector = ClassUtil.instantiate(taskCollectorClass, AbstractTaskPluginCollector.class, configuration, this.taskCommunication, PluginType.READER);
+                    if (errorRecordChecker != null) {
+                        pluginCollector.setErrorRecordLimitCheck(errorRecordChecker, jobErrorRecordCountSupplier);
+                    }
 
                     RecordSender recordSender;
                     if (transformerInfoExecs != null && !transformerInfoExecs.isEmpty()) {
@@ -523,6 +573,9 @@ public class TaskGroupContainer
                     newRunner.setJobConf(this.taskConfig.getWriterParameter());
 
                     pluginCollector = ClassUtil.instantiate(taskCollectorClass, AbstractTaskPluginCollector.class, configuration, this.taskCommunication, PluginType.WRITER);
+                    if (errorRecordChecker != null) {
+                        pluginCollector.setErrorRecordLimitCheck(errorRecordChecker, jobErrorRecordCountSupplier);
+                    }
                     ((WriterRunner) newRunner).setRecordReceiver(new BufferedRecordExchanger(this.channel, pluginCollector));
 
                     // set the taskPlugin's collector to handle dirty data and job/task communication

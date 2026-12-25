@@ -24,10 +24,14 @@ import com.wgzhao.addax.core.element.Record;
 import com.wgzhao.addax.core.exception.AddaxException;
 import com.wgzhao.addax.core.plugin.TaskPluginCollector;
 import com.wgzhao.addax.core.util.Configuration;
+import com.wgzhao.addax.core.util.ErrorRecordChecker;
+import com.wgzhao.addax.core.util.container.CoreConstant;
 import com.wgzhao.addax.core.statistics.communication.Communication;
 import com.wgzhao.addax.core.statistics.communication.CommunicationTool;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import java.util.function.LongSupplier;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.RUNTIME_ERROR;
 
@@ -45,12 +49,33 @@ public abstract class AbstractTaskPluginCollector
 
     private final PluginType pluginType;
 
+    private ErrorRecordChecker errorRecordChecker;
+
+    private LongSupplier errorRecordCountSupplier;
+
     /** Abstracttaskplugincollector. */
     public AbstractTaskPluginCollector(Configuration conf, Communication communication, PluginType type)
     {
         this.configuration = conf;
         this.communication = communication;
         this.pluginType = type;
+
+        Long recordLimit = conf == null ? null : conf.getLong(CoreConstant.JOB_SETTING_ERROR_LIMIT_RECORD);
+        this.errorRecordChecker = recordLimit == null ? null : new ErrorRecordChecker(recordLimit, null);
+        this.errorRecordCountSupplier = () -> CommunicationTool.getTotalErrorRecords(this.communication);
+    }
+
+    /**
+     * Attach a job-wide error-record checker and live counter so a dirty record exceeding
+     * {@code job.setting.errorLimit.record} aborts synchronously rather than waiting for
+     * asynchronous container reporting and scheduler polling.
+     */
+    public void setErrorRecordLimitCheck(ErrorRecordChecker errorRecordChecker, LongSupplier errorRecordCountSupplier)
+    {
+        this.errorRecordChecker = errorRecordChecker;
+        this.errorRecordCountSupplier = errorRecordCountSupplier != null
+                ? errorRecordCountSupplier
+                : () -> CommunicationTool.getTotalErrorRecords(this.communication);
     }
 
     /** Returns the communication. */
@@ -96,6 +121,10 @@ public abstract class AbstractTaskPluginCollector
         }
         else {
             throw AddaxException.asAddaxException(RUNTIME_ERROR, "Unknown plugin type " + this.pluginType);
+        }
+
+        if (this.errorRecordChecker != null && this.errorRecordChecker.hasRecordLimit()) {
+            this.errorRecordChecker.checkRecordLimit(this.errorRecordCountSupplier.getAsLong());
         }
     }
 }

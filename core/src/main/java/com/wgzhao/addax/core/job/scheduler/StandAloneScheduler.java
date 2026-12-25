@@ -32,10 +32,13 @@ import org.apache.commons.lang3.Validate;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 import static com.wgzhao.addax.core.spi.ErrorCode.RUNTIME_ERROR;
 
@@ -48,6 +51,10 @@ public class StandAloneScheduler
     private static final Logger LOG = LoggerFactory.getLogger(StandAloneScheduler.class);
 
     private final AbstractContainerCommunicator containerCommunicator;
+
+    // wakes the scheduling loop as soon as a task group finishes or fails so sibling task
+    // groups are cancelled without waiting for the next jobSleepInterval tick
+    private final Semaphore taskGroupSignal = new Semaphore(0);
 
     private ExecutorService taskGroupContainerExecutorService;
 
@@ -75,7 +82,7 @@ public class StandAloneScheduler
                 .toList());
 
         int totalTasks = calculateTaskCount(configurations);
-        startAllTaskGroup(configurations);
+        startAllTaskGroup(configurations, errorLimit);
 
         Communication lastJobContainerCommunication = new Communication();
 
@@ -129,7 +136,7 @@ public class StandAloneScheduler
             }
 
             try {
-                TimeUnit.MILLISECONDS.sleep(jobSleepIntervalInMillSec);
+                taskGroupSignal.tryAcquire(jobSleepIntervalInMillSec, TimeUnit.MILLISECONDS);
             }
             catch (InterruptedException e) {
                 // Restore interrupt status and exit as failed, shutting down task groups
@@ -140,15 +147,34 @@ public class StandAloneScheduler
         }
     }
 
-    private void startAllTaskGroup(List<JobConfig> configurations)
+    private void startAllTaskGroup(List<JobConfig> configurations, ErrorRecordChecker errorLimit)
     {
+        List<TaskGroupContainer> taskGroups = new ArrayList<>(configurations.size());
+        LongSupplier jobErrorRecordCountSupplier = () -> {
+            long total = 0L;
+            for (TaskGroupContainer group : taskGroups) {
+                total += group.getTotalErrorRecords();
+            }
+            return total;
+        };
+
+        for (JobConfig taskGroupConfiguration : configurations) {
+            taskGroups.add(new TaskGroupContainer(taskGroupConfiguration, errorLimit, jobErrorRecordCountSupplier));
+        }
+
         this.taskGroupContainerExecutorService = Executors
                 .newFixedThreadPool(configurations.size());
 
-        for (JobConfig taskGroupConfiguration : configurations) {
-            TaskGroupContainer taskGroupContainer = new TaskGroupContainer(taskGroupConfiguration);
+        for (TaskGroupContainer taskGroupContainer : taskGroups) {
             TaskGroupContainerRunner taskGroupContainerRunner = new TaskGroupContainerRunner(taskGroupContainer);
-            this.taskGroupContainerExecutorService.execute(taskGroupContainerRunner);
+            this.taskGroupContainerExecutorService.execute(() -> {
+                try {
+                    taskGroupContainerRunner.run();
+                }
+                finally {
+                    taskGroupSignal.release();
+                }
+            });
         }
 
         this.taskGroupContainerExecutorService.shutdown();

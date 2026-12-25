@@ -133,7 +133,12 @@ public class BufferedRecordTransformerExchanger
                     "A single record requires %d bytes, which exceeds the transport channel byte capacity of %d. "
                             + "Raise core.transport.channel.byteCapacity to accept records of this size.",
                     record.getMemorySize(), this.byteCapacity);
-            this.pluginCollector.collectDirtyRecord(record, new Exception(message));
+            try {
+                this.pluginCollector.collectDirtyRecord(record, new Exception(message));
+            }
+            catch (AddaxException ignored) {
+                // keep the specific byteCapacity overflow message below as the failure cause
+            }
             throw AddaxException.asAddaxException(ErrorCode.OVER_LIMIT_ERROR, message);
         }
 
