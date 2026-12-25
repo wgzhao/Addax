@@ -51,7 +51,7 @@ public class StarRocksWriterManager
     private int batchCount = 0;
     private long batchSize = 0;
     private volatile boolean closed = false;
-    private volatile Exception flushException;
+    private volatile Throwable flushException;
     private volatile ScheduledExecutorService scheduler;
     private volatile ScheduledFuture<?> scheduledFuture;
     private Thread flushThread;
@@ -86,7 +86,7 @@ public class StarRocksWriterManager
                         }
                         flush(label, false);
                     }
-                    catch (Exception e) {
+                    catch (Throwable e) {
                         flushException = e;
                     }
                 }
@@ -103,7 +103,7 @@ public class StarRocksWriterManager
         }
         ScheduledExecutorService executor = this.scheduler;
         if (executor != null) {
-            executor.shutdownNow();
+            executor.shutdown();
         }
     }
 
@@ -144,6 +144,8 @@ public class StarRocksWriterManager
         while (!flushQueue.offer(tuple, 100, TimeUnit.MILLISECONDS)) {
             checkFlushException();
             if (flushThread != null && !flushThread.isAlive()) {
+                failIfFlushThreadDead();
+                checkFlushException();
                 return;
             }
         }
@@ -230,9 +232,12 @@ public class StarRocksWriterManager
                     }
                     catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
+                        if (!closed && flushException == null) {
+                            flushException = e;
+                        }
                         return;
                     }
-                    catch (Exception e) {
+                    catch (Throwable e) {
                         flushException = e;
                         // Stop immediately so queued batches after a failed batch are not loaded.
                         return;
@@ -257,12 +262,15 @@ public class StarRocksWriterManager
         while (!flushQueue.offer(barrier, 100, TimeUnit.MILLISECONDS)) {
             checkFlushException();
             if (flushThread != null && !flushThread.isAlive()) {
+                failIfFlushThreadDead();
+                checkFlushException();
                 return;
             }
         }
         while (!latch.await(100, TimeUnit.MILLISECONDS)) {
             checkFlushException();
             if (flushThread != null && !flushThread.isAlive()) {
+                failIfFlushThreadDead();
                 break;
             }
         }
@@ -318,6 +326,13 @@ public class StarRocksWriterManager
             }
         }
         return true;
+    }
+
+    private void failIfFlushThreadDead()
+    {
+        if (flushThread != null && !flushThread.isAlive() && flushException == null) {
+            flushException = new IOException("StarRocks flush thread terminated unexpectedly.");
+        }
     }
 
     private void checkFlushException()
