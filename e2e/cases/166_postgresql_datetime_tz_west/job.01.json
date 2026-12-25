@@ -1,0 +1,40 @@
+{
+  "job": {
+    "setting": {
+      "speed": {
+        "channel": 1
+      },
+      "errorLimit": {
+        "record": 0
+      }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "postgresqlreader",
+          "parameter": {
+            "username": "${postgres_user}",
+            "password": "${postgres_password}",
+            "connection": {
+              "jdbcUrl": "${postgres_jdbc_url}",
+              "querySql": [
+                "SELECT 1 AS id, DATE '2024-03-10' AS d, TIME '03:04:05' AS t UNION ALL SELECT 2, DATE '2024-11-03', TIME '00:00:00' UNION ALL SELECT 3, DATE '2024-02-29', TIME '23:59:59' UNION ALL SELECT 4, DATE '1582-10-15', TIME '12:30:45' UNION ALL SELECT 5, DATE '1582-10-10', TIME '08:30:45' UNION ALL SELECT 6, DATE '1582-10-04', TIME '16:45:00' UNION ALL SELECT 7, DATE '1500-02-28', TIME '01:02:03' UNION ALL SELECT 8, DATE '0001-01-01', TIME '22:15:30' UNION ALL SELECT 9, NULL, NULL ORDER BY id"
+              ]
+            }
+          }
+        },
+        "writer": {
+          "name": "txtfilewriter",
+          "parameter": {
+            "path": "${e2e_out_dir}",
+            "fileName": "e2e_west_date_time",
+            "fileFormat": "text",
+            "writeMode": "truncate",
+            "fieldDelimiter": ",",
+            "nullFormat": "<null>"
+          }
+        }
+      }
+    ]
+  }
+}

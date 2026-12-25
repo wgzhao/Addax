@@ -1,0 +1,22 @@
+rm -rf "$E2E_CASE_OUT"
+mkdir -p "$E2E_CASE_OUT"
+
+cat >"$E2E_CASE_OUT/in.csv" <<'CSV'
+1,2024-03-10,2024-03-10 02:30:00,2024-03-10 02:30:00
+2,2024-11-03,2024-11-03 01:30:00,2024-11-03 01:30:00
+3,1582-10-15,1582-10-15 23:59:59,1582-10-15 23:59:59
+4,1582-10-10,1582-10-10 12:30:45,1582-10-10 12:30:45
+5,1500-2-28,1500-2-28 12:34:56,1500-02-28 16:45:00
+6,0001-01-01,0001-1-1 01:02:03,0001-01-01 01:02:03
+7,<null>,<null>,<null>
+CSV
+
+db_exec postgres "
+DROP TABLE IF EXISTS e2e_dt_west_dst;
+CREATE TABLE e2e_dt_west_dst (
+    id      INT PRIMARY KEY,
+    d       DATE,
+    ts_fmt  TIMESTAMP(6),
+    ts_auto TIMESTAMP(6)
+);
+"
