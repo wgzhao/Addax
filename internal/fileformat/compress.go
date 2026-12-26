@@ -12,12 +12,14 @@ import (
 )
 
 // NormalizeCompress validates and normalizes a compression codec name.
-// Supported codecs: ""/"none", "gzip"/"gz", "snappy", "zstd"/"zst", "lz4".
+// Supported codecs: ""/"none", "gzip"/"gz"/"zlib", "snappy", "zstd"/"zst", "lz4".
 func NormalizeCompress(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", "none", "uncompressed":
 		return "", nil
-	case "gzip", "gz":
+	case "gzip", "gz", "zlib":
+		// "zlib" is the conventional ORC/Parquet configuration name for the
+		// DEFLATE/gzip codec family.
 		return "gzip", nil
 	case "snappy":
 		return "snappy", nil
@@ -26,7 +28,7 @@ func NormalizeCompress(raw string) (string, error) {
 	case "lz4", "lz4_raw":
 		return "lz4", nil
 	default:
-		return "", fmt.Errorf("unsupported compression %q (supported: gzip, snappy, zstd, lz4)", raw)
+		return "", fmt.Errorf("unsupported compression %q (supported: gzip/zlib, snappy, zstd, lz4)", raw)
 	}
 }
 
