@@ -15,13 +15,22 @@ import (
 )
 
 type Reader struct {
-	dialect Dialect
-	param   ReaderParam
-	db      *sql.DB
-	dbsMu   sync.Mutex
-	dbs     map[string]*sql.DB // per-jdbcUrl pools for multi-DB / sharded reads
-	schema  *columnar.Schema
-	selects []string // resolved column expressions
+	dialect            Dialect
+	param              ReaderParam
+	db                 *sql.DB
+	dbsMu              sync.Mutex
+	dbs                map[string]*sql.DB // per-jdbcUrl pools for multi-DB / sharded reads
+	schema             *columnar.Schema
+	selects            []string // resolved column expressions
+	defaultSplitFactor int
+}
+
+// SetDefaultSplitFactor sets the per-channel split multiplier from conf/core.json
+// (core.container.taskGroup.channel) for single-table split planning.
+func (r *Reader) SetDefaultSplitFactor(factor int) {
+	if factor > 0 {
+		r.defaultSplitFactor = factor
+	}
 }
 
 type readerSplitPayload struct {
@@ -167,13 +176,8 @@ func (r *Reader) Plan(concurrency int) ([]spi.Split, error) {
 	if concurrency < 1 {
 		concurrency = 1
 	}
-	splitsPerCh := r.param.SplitsPerChannel
-	if splitsPerCh <= 0 {
-		splitsPerCh = 1
-	}
-
-	// Match Java Addax ReaderSplitUtil.calculateEachTableShouldSplitNumber:
-	// distribute total target splits (channel * splitsPerChannel) evenly across tables.
+	// Single-table split count follows core.json taskGroup.channel (default 5) * job speed.channel
+	// unless overridden via splitsPerChannel; multi-table jobs distribute splits via ceil(total/tables).
 	totalTables := 0
 	for _, conn := range r.param.Connection {
 		if len(conn.QuerySQL) > 0 {
@@ -185,9 +189,23 @@ func (r *Reader) Plan(concurrency int) ([]spi.Split, error) {
 		}
 		totalTables += urlCount * len(conn.Table)
 	}
-	eachTableSplits := concurrency * splitsPerCh
-	if totalTables > 1 {
-		eachTableSplits = (eachTableSplits + totalTables - 1) / totalTables
+
+	var eachTableSplits int
+	if totalTables <= 1 {
+		factor := r.param.SplitsPerChannel
+		if factor <= 0 {
+			factor = r.defaultSplitFactor
+		}
+		if factor <= 0 {
+			factor = 5
+		}
+		eachTableSplits = concurrency * factor
+	} else {
+		splitsPerCh := r.param.SplitsPerChannel
+		if splitsPerCh <= 0 {
+			splitsPerCh = 1
+		}
+		eachTableSplits = (concurrency*splitsPerCh + totalTables - 1) / totalTables
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

@@ -89,7 +89,7 @@ func DefaultCoreConfig() *CoreConfig {
 					ReportInterval: 10000, // 10s
 				},
 				TaskGroup: ContainerTaskGroupConfig{
-					Channel: 1,
+					Channel: 5,
 				},
 			},
 		},

@@ -144,6 +144,9 @@ func DryRun(cfg *config.JobConfig, jobID string) (*DryRunResult, error) {
 		return nil, fmt.Errorf("init writer %s: %w", content.Writer.Name, err)
 	}
 
+	if sfa, ok := reader.(spi.SplitFactorAware); ok && cfg.Core != nil && cfg.Core.Core.Container.TaskGroup.Channel > 0 {
+		sfa.SetDefaultSplitFactor(cfg.Core.Core.Container.TaskGroup.Channel)
+	}
 	splits, err := reader.Plan(concurrency)
 	if err != nil {
 		return nil, fmt.Errorf("plan reader splits: %w", err)
@@ -286,6 +289,9 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 	}
 
 	schema := reader.Schema()
+	if sfa, ok := reader.(spi.SplitFactorAware); ok && cfg.Core != nil && cfg.Core.Core.Container.TaskGroup.Channel > 0 {
+		sfa.SetDefaultSplitFactor(cfg.Core.Core.Container.TaskGroup.Channel)
+	}
 	splits, err := reader.Plan(concurrency)
 	if err != nil {
 		return nil, fmt.Errorf("plan reader splits: %w", err)

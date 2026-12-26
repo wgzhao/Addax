@@ -39,6 +39,12 @@ type Reader interface {
 	Close() error
 }
 
+// SplitFactorAware is an optional hook a Reader can implement to receive the
+// per-channel split multiplier from conf/core.json (core.container.taskGroup.channel).
+type SplitFactorAware interface {
+	SetDefaultSplitFactor(factor int)
+}
+
 // SplitWriter writes all batches belonging to a single split and commits them
 // atomically/idempotently on Commit.
 type SplitWriter interface {
