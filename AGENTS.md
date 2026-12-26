@@ -15,6 +15,7 @@
 ### 本地编译与检查
 
 ```bash
+gofmt -l cmd internal
 go vet ./...
 go test ./...
 go build -o bin/addax ./cmd/addax
@@ -34,6 +35,8 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/addax-linux ./cmd/addax
 
 ## 架构约定与关键约束
 
+- **明确边界（Non-Goals）**：聚焦纯离线批量与单机高并发；不做 CDC / 流批一体，不做 Schema 演进（交由 `addax-admin`），不做分布式集群调度。
+- **配置与兼容约定**：单二进制零配置开箱即用，优先级为 `CLI 参数 > Job 文件 > conf/core.json > 内置默认值`。存在 `conf/core.json` 时加载有效项（`common.column.*`、`speed`、`byteCapacity`、`reportInterval`、`taskGroup.channel`、`core.server`），忽略已废弃的 `entry.jvm` 与旧队列/轮询参数；`-p` 变量与 `${var}` 占位符由 Go 原生解析，禁止经 shell 二次展开。
 - **纯静态优先**：核心引擎与内置原生插件必须保持 `CGO_ENABLED=0` 可交叉编译；强依赖 CGO 或 Java SDK 的长尾数据源通过外部进程 / 共享 JDBC Bridge 接入，不污染主二进制。
 - **列式批与有界内存**：数据在 `internal/columnar` 以连续列式 `Batch` 流转，经 `BoundedPool` 复用并形成端到端背压，避免热路径逐行堆分配。
 - **时间与时区语义**：
