@@ -243,6 +243,13 @@ func (r *Reader) planRangeSplits(
 		queries = append(queries, fmt.Sprintf("SELECT %s FROM %s WHERE %s", selectExpr, quotedTable, cond))
 		cur = upper
 	}
+	// Preserve rows whose splitPk is NULL; range predicates (pk >= lo AND pk < hi)
+	// exclude NULLs in SQL three-valued logic.
+	nullCond := fmt.Sprintf("%s IS NULL", pk)
+	if where != "" {
+		nullCond = fmt.Sprintf("(%s) AND %s", where, nullCond)
+	}
+	queries = append(queries, fmt.Sprintf("SELECT %s FROM %s WHERE %s", selectExpr, quotedTable, nullCond))
 	return queries, true, nil
 }
 
@@ -459,7 +466,7 @@ func appendScannedValue(cv *columnar.ColumnVector, val any) {
 				cv.AppendNull()
 			}
 		case int64:
-			cv.AppendInt64(v)
+			cv.AppendInt64(normalizeEpochMicros(v))
 		default:
 			cv.AppendNull()
 		}
@@ -482,7 +489,7 @@ func appendScannedValue(cv *columnar.ColumnVector, val any) {
 				cv.AppendNull()
 			}
 		case int64:
-			cv.AppendInt64(v)
+			cv.AppendInt64(normalizeEpochMicros(v))
 		default:
 			cv.AppendNull()
 		}
@@ -508,6 +515,21 @@ func appendScannedValue(cv *columnar.ColumnVector, val any) {
 		default:
 			cv.AppendString(fmt.Sprint(v))
 		}
+	}
+}
+
+func normalizeEpochMicros(v int64) int64 {
+	abs := v
+	if abs < 0 {
+		abs = -abs
+	}
+	switch {
+	case abs < 1e11: // seconds
+		return v * 1_000_000
+	case abs < 1e14: // milliseconds (e.g. SQLite JDBC integer epoch)
+		return v * 1_000
+	default: // already microseconds
+		return v
 	}
 }
 

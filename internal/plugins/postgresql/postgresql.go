@@ -61,7 +61,7 @@ func (d *Dialect) MapSQLType(dbType string) columnar.DataType {
 func (d *Dialect) CanUseFastWrite(colDBTypes []string) bool {
 	for _, dt := range colDBTypes {
 		upper := strings.ToUpper(strings.TrimSpace(dt))
-		if upper == "" || strings.Contains(upper, "TIMETZ") || isNumericOID(upper) {
+		if upper == "" || strings.Contains(upper, "TIMETZ") || strings.Contains(upper, "BIT") || isNumericOID(upper) {
 			return false
 		}
 	}
@@ -240,9 +240,59 @@ func (s *batchCopySource) Next() bool {
 
 func (s *batchCopySource) Values() ([]any, error) {
 	for i := range s.numCols {
-		s.rowBuf[i] = rdbms.ExtractRowValue(&s.batch.Columns[i], s.rowIdx)
+		v := rdbms.ExtractRowValue(&s.batch.Columns[i], s.rowIdx)
+		if str, ok := v.(string); ok {
+			if cleaned, isMoney := normalizePGMoneyString(str); isMoney {
+				v = cleaned
+			}
+		}
+		s.rowBuf[i] = v
 	}
 	return s.rowBuf, nil
+}
+
+// normalizePGMoneyString strips currency symbols and grouping separators from
+// PostgreSQL `money` formatted strings (e.g. "$1,234.56", "-$0.00", "1.234,56 €")
+// so they can be encoded into numeric columns via binary COPY.
+func normalizePGMoneyString(s string) (string, bool) {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return s, false
+	}
+	hasCurrency := false
+	for _, r := range trimmed {
+		switch r {
+		case '$', '€', '£', '¥', '₹', '₩':
+			hasCurrency = true
+		}
+	}
+	if !hasCurrency {
+		return s, false
+	}
+	neg := strings.Contains(trimmed, "-") || (strings.HasPrefix(trimmed, "(") && strings.HasSuffix(trimmed, ")"))
+	var b strings.Builder
+	for _, r := range trimmed {
+		if (r >= '0' && r <= '9') || r == '.' || r == ',' {
+			b.WriteRune(r)
+		}
+	}
+	num := b.String()
+	if num == "" {
+		return s, false
+	}
+	// Detect European decimal comma (e.g. "1.234,56" or "0,00").
+	lastDot := strings.LastIndexByte(num, '.')
+	lastComma := strings.LastIndexByte(num, ',')
+	if lastComma > lastDot {
+		num = strings.ReplaceAll(num, ".", "")
+		num = strings.ReplaceAll(num, ",", ".")
+	} else {
+		num = strings.ReplaceAll(num, ",", "")
+	}
+	if neg {
+		num = "-" + num
+	}
+	return num, true
 }
 
 func (s *batchCopySource) Err() error {

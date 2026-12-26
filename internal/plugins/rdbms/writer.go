@@ -87,7 +87,7 @@ func (w *Writer) Prepare(ctx context.Context, _ *columnar.Schema) error {
 	// Execute preSql before resolving target columns so jobs can create or
 	// recreate the target table in preSql.
 	for _, sqlStr := range w.param.PreSQL {
-		sqlStr = strings.TrimSpace(strings.ReplaceAll(sqlStr, "@table", w.dialect.QuoteIdent(w.table)))
+		sqlStr = strings.TrimSpace(strings.ReplaceAll(sqlStr, "@table", w.table))
 		if sqlStr == "" {
 			continue
 		}
@@ -170,7 +170,7 @@ func (w *Writer) OpenSplit(_ context.Context, _ string) (spi.SplitWriter, error)
 
 func (w *Writer) CommitJob(ctx context.Context, _ []string) error {
 	for _, sqlStr := range w.param.PostSQL {
-		sqlStr = strings.TrimSpace(strings.ReplaceAll(sqlStr, "@table", w.dialect.QuoteIdent(w.table)))
+		sqlStr = strings.TrimSpace(strings.ReplaceAll(sqlStr, "@table", w.table))
 		if sqlStr == "" {
 			continue
 		}
@@ -237,9 +237,17 @@ func (s *splitWriter) WriteBatch(ctx context.Context, batch *columnar.Batch) err
 		}
 
 		s.argsBuf = s.argsBuf[:0]
+		formatter, hasFormatter := s.parent.dialect.(ValueFormatter)
 		for row := offset; row < end; row++ {
 			for colIdx := range numCols {
-				s.argsBuf = append(s.argsBuf, ExtractRowValue(&batch.Columns[colIdx], row))
+				cv := &batch.Columns[colIdx]
+				if hasFormatter {
+					if formatted, ok := formatter.FormatBindValue(cv, row); ok {
+						s.argsBuf = append(s.argsBuf, formatted)
+						continue
+					}
+				}
+				s.argsBuf = append(s.argsBuf, ExtractRowValue(cv, row))
 			}
 		}
 
@@ -257,6 +265,13 @@ func (s *splitWriter) WriteBatch(ctx context.Context, batch *columnar.Batch) err
 
 func (s *splitWriter) Commit(_ context.Context) error { return nil }
 func (s *splitWriter) Abort(_ context.Context) error  { return nil }
+
+// ValueFormatter is an optional Dialect extension for drivers whose default
+// database/sql formatting differs from expected storage representations
+// (for example, SQLite storing Go time.Time with "+0000 UTC" suffixes).
+type ValueFormatter interface {
+	FormatBindValue(cv *columnar.ColumnVector, row int) (any, bool)
+}
 
 // ExtractRowValue reads a single cell from a ColumnVector as a database/sql argument.
 func ExtractRowValue(cv *columnar.ColumnVector, row int) any {

@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -45,6 +46,30 @@ func (d *Dialect) ConfigureDB(db *sql.DB, isWriter bool) {
 
 func (d *Dialect) MapSQLType(dbType string) columnar.DataType {
 	return rdbms.DefaultMapSQLType(dbType)
+}
+
+// FormatBindValue formats temporal values as standard ISO TEXT so modernc.org/sqlite
+// does not serialize time.Time with Go's "+0000 UTC" suffix.
+func (d *Dialect) FormatBindValue(cv *columnar.ColumnVector, row int) (any, bool) {
+	if cv.IsNull(row) {
+		return nil, true
+	}
+	switch cv.Type {
+	case columnar.TypeDate:
+		t := time.UnixMicro(cv.Int64s[row]).UTC()
+		if t.Nanosecond() == 0 {
+			return t.Format("2006-01-02 15:04:05"), true
+		}
+		return t.Format("2006-01-02 15:04:05.000"), true
+	case columnar.TypeTimestamp, columnar.TypeTimestampTZ:
+		t := time.UnixMicro(cv.Int64s[row]).UTC()
+		if t.Nanosecond()%1_000_000 != 0 {
+			return t.Format("2006-01-02 15:04:05.000000"), true
+		}
+		return t.Format("2006-01-02 15:04:05.000"), true
+	default:
+		return nil, false
+	}
 }
 
 // BuildDSN converts Addax SQLite JDBC URLs (jdbc:sqlite:/path/to.db,
