@@ -26,12 +26,9 @@
 
 ## P1：插件生产化加固与 E2E 全覆盖
 
-1. **补齐剩余 11 组插件的真实容器 E2E 准确性验证**
-   - 逐一覆盖 [e2e/ACCURACY_MATRIX.md](e2e/ACCURACY_MATRIX.md) 中当前为 `UNIT_ONLY` 的数据源：
-     - RDBMS：`sqlserver`、`oracle`
-     - OLAP：`doris`、`starrocks`、`databend`
-     - 传输：`ftp`（FTP / SFTP）
-     - NoSQL / TSDB / MQ：`kafka`、`cassandra`、`influxdb2`、`tdengine`、`iotdb`
+1. **补齐剩余插件（`doris`、`databend`）的真实容器 E2E 准确性验证**
+   - `sqlserver`、`oracle`、`starrocks`、`ftp`（FTP / SFTP）、`kafka`、`cassandra`、`influxdb2`、`tdengine`、`iotdb` 已完成实机/容器验证，详见 [e2e/ACCURACY_MATRIX.md](e2e/ACCURACY_MATRIX.md)。
+   - 剩余 `doris`、`databend` 待提供现成镜像后补齐。
 2. **高频生产特性补齐**
    - **列式文件格式与压缩**：为 `hdfs`、`s3`、`txtfile` 体系增加纯 Go **Parquet / ORC** 读写，以及 **Snappy / Zstd** 压缩支持（如生产 HDFS 任务常用的 `compress: "SNAPPY"`）。
    - **企业安全认证**：为 `hdfs` / `hive` 补齐 Kerberos 认证支持。
