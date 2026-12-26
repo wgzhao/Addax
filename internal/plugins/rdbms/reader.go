@@ -169,7 +169,25 @@ func (r *Reader) Plan(concurrency int) ([]spi.Split, error) {
 	}
 	splitsPerCh := r.param.SplitsPerChannel
 	if splitsPerCh <= 0 {
-		splitsPerCh = 4
+		splitsPerCh = 1
+	}
+
+	// Match Java Addax ReaderSplitUtil.calculateEachTableShouldSplitNumber:
+	// distribute total target splits (channel * splitsPerChannel) evenly across tables.
+	totalTables := 0
+	for _, conn := range r.param.Connection {
+		if len(conn.QuerySQL) > 0 {
+			continue
+		}
+		urlCount := len(conn.JDBCURL)
+		if urlCount == 0 {
+			urlCount = 1
+		}
+		totalTables += urlCount * len(conn.Table)
+	}
+	eachTableSplits := concurrency * splitsPerCh
+	if totalTables > 1 {
+		eachTableSplits = (eachTableSplits + totalTables - 1) / totalTables
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -210,11 +228,11 @@ func (r *Reader) Plan(concurrency int) ([]spi.Split, error) {
 				quotedTable := r.dialect.QuoteIdent(table)
 				splitPk := strings.TrimSpace(r.param.SplitPk)
 				knownNotNull := false
-				if splitPk == "" && (r.param.AutoPk || r.param.AutoKey) && concurrency > 1 {
+				if splitPk == "" && (r.param.AutoPk || r.param.AutoKey) && eachTableSplits > 1 {
 					splitPk, knownNotNull = r.detectPrimaryKey(ctx, db, table)
 				}
-				if splitPk != "" && concurrency > 1 {
-					rangeQueries, ok, err := r.planSplitsForTable(ctx, db, quotedTable, selectExpr, splitPk, knownNotNull, concurrency*splitsPerCh)
+				if splitPk != "" && eachTableSplits > 1 {
+					rangeQueries, ok, err := r.planSplitsForTable(ctx, db, quotedTable, selectExpr, splitPk, knownNotNull, eachTableSplits)
 					if err != nil {
 						return nil, err
 					}

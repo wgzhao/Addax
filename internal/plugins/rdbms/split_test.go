@@ -219,12 +219,12 @@ func TestAutoPkDetectionAndSplitting(t *testing.T) {
 	}
 
 	t.Run("autoPk single integer PK omits IS NULL split", func(t *testing.T) {
-		// concurrency=4, default splitsPerChannel=4 => exactly 16 splits (no IS NULL split for PRIMARY KEY).
+		// concurrency=4, default splitsPerChannel=1 => exactly 4 splits (no IS NULL split for PRIMARY KEY).
 		p := runCase(t, map[string]any{
 			"column":     []string{"id", "name"},
 			"autoPk":     true,
 			"connection": []map[string]any{{"jdbcUrl": []string{"jdbc:sqlite:" + dbPath}, "table": []string{"t_single_pk"}}},
-		}, 20, 16, 16)
+		}, 20, 4, 4)
 		if !containsStr(p, `WHERE \"id\"`) {
 			t.Fatalf("expected split query to use id, got %s", p)
 		}
@@ -250,11 +250,12 @@ func TestAutoPkDetectionAndSplitting(t *testing.T) {
 	})
 
 	t.Run("autoPk per-table in multi-table job", func(t *testing.T) {
+		// 2 tables with concurrency=4 => ceil(4/2)=2 splits per table => 4 splits total.
 		runCase(t, map[string]any{
 			"column":     []string{"*"},
 			"autoPk":     true,
 			"connection": []map[string]any{{"jdbcUrl": []string{"jdbc:sqlite:" + dbPath}, "table": []string{"t_single_pk", "t_orders"}}},
-		}, 40, 8, 0)
+		}, 40, 4, 4)
 	})
 }
 
