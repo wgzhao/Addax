@@ -1,46 +1,27 @@
+# OS & editor files
 .DS_Store
 .AppleDouble
 .LSOverride
-Icon
 ._*
-.fseventsd
-*.class
-*.log
-*.ctxt
-*.jar
-*.war
-*.nar
-*.ear
-*.zip
-*.tar.gz
-*.rar
-hs_err_pid*
 .idea/
-target/
-pom.xml.tag
-pom.xml.releaseBackup
-pom.xml.versionsBackup
-pom.xml.next
-release.properties
-dependency-reduced-pom.xml
+.vscode/
 *.iml
+
+# Go build outputs & local checkpoint states
+bin/
+*.state.json
+*.log
+
+# Python / E2E caches & results
 __pycache__/
 *.py[cod]
 *$py.class
-.vscode
-.classpath
-.settings
-.project
-*.secret
-site
-.alma-snapshots/
 .venv/
-.claude/settings.local.json
-.claude/worktrees/
-
-# Performance baseline output; the JFR/GC logs are large and machine-specific.
 e2e/perf/results/
 
-# Go engine build outputs and local checkpoint states
-bin/
-*.state.json
+# Local secrets & agent worktrees
+*.secret
+.env.*
+.claude/settings.local.json
+.claude/worktrees/
+.alma-snapshots/

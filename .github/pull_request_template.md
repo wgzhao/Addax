@@ -37,12 +37,11 @@ based on GitHub community best practices and adapted for this project.
 ## How has this been tested?
 Please include steps to reproduce and verify the changes locally. Examples:
 
-- Automated tests added: `module/src/test/...` (describe)
+- Automated tests added: `internal/.../*_test.go` (describe)
 - Manual steps:
-  1. Build project: `mvn -DskipTests install` (from repo root)
-  2. Run writer module build: `mvn -DskipTests package -f plugin/writer/mongodbwriter/pom.xml`
-  3. Start a local MongoDB and run the job (or use the provided test harness)
-  4. Verify the document written contains nested field and array as expected
+  1. Run checks: `gofmt -l cmd internal && go vet ./... && go test ./...`
+  2. Build static binary: `CGO_ENABLED=0 go build -o bin/addax ./cmd/addax`
+  3. Run against target data source / `e2e/` and verify output
 
 Include relevant logs or small snippets if helpful.
 

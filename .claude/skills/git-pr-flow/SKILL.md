@@ -12,7 +12,7 @@ description: Standard branch, commit, and pull-request workflow for this repo. U
    - `title` 简洁明确（建议 Conventional Commits 风格）。
    - `description/body` 说明动机、核心改动、验证情况。
 3. 使用 `gh` 命令创建 PR，不只推送分支：
-   - 示例：`gh pr create --base master --head <branch> --title "<english title>" --body-file <file>`
+   - 示例：`gh pr create --base next --head <branch> --title "<english title>" --body-file <file>`
 4. PR 内容必须使用英文，遵循 [PR 模板](.github/pull_request_template.md) 进行填写
 5. 若无特别要求，PR 设为 Ready for review（非 Draft）。
 
