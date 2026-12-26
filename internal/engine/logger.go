@@ -76,13 +76,15 @@ func (l *jobLogger) PrintSummary(s *Stats) {
 		"%-25s : %19s\n"+
 		"%-25s : %19s\n"+
 		"%-25s : %19s\n"+
+		"%-25s : %19s\n"+
+		"%-25s : %19s\n"+
 		"%-25s : %19d\n"+
 		"%-25s : %19s\n"+
 		"%-25s : %19s\n"+
 		"%-25s : %19d\n"+
-		"%-25s : %19d\n"+
-		"%-25s : %19s\n"+
-		"%-25s : %19s",
+		"%-25s : %19d",
+		"Splits", splitStr,
+		"Memory (heap/sys)", memStr,
 		"Job start  at", s.StartTime.Format(timeLayout),
 		"Job end    at", s.EndTime.Format(timeLayout),
 		"Job took secs", tookStr,
@@ -91,8 +93,6 @@ func (l *jobLogger) PrintSummary(s *Stats) {
 		"Average   rps", rpsStr,
 		"Number of rec", s.TotalRows,
 		"Failed record", s.FailedRows,
-		"Splits", splitStr,
-		"Memory (heap/sys)", memStr,
 	)
 	l.Info("summary", "%s", summary)
 }
