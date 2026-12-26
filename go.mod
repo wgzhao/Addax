@@ -28,7 +28,7 @@ require (
 	github.com/twmb/franz-go v1.22.5
 	github.com/twmb/franz-go/pkg/kadm v1.20.1
 	github.com/wgzhao/hive-go v0.8.1
-	github.com/wgzhao/orc-go v0.2.1-0.20261226111834-434b288948be
+	github.com/wgzhao/orc-go v0.2.1
 	github.com/xuri/excelize/v2 v2.11.1
 	go.mongodb.org/mongo-driver/v2 v2.11.0
 	golang.org/x/crypto v0.62.0
