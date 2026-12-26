@@ -1,6 +1,0 @@
-{
-  "name": "icebergreader",
-  "class": "com.wgzhao.addax.plugin.reader.icebergreader.IcebergReader",
-  "description": "read data from iceberg",
-  "developer": "wgzhao"
-}

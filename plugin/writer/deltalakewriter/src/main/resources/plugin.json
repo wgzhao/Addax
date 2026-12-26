@@ -1,6 +1,0 @@
-{
-  "name": "deltalakewriter",
-  "class": "com.wgzhao.addax.plugin.writer.deltalakewriter.DeltaLakeWriter",
-  "description": "write data to Delta Lake tables via Delta Kernel Java",
-  "developer": "wgzhao"
-}

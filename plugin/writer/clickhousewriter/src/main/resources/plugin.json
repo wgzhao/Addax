@@ -1,6 +1,0 @@
-{
-  "name": "clickhousewriter",
-  "class": "com.wgzhao.addax.plugin.writer.clickhousewriter.ClickHouseWriter",
-  "description": "ClickHouse writer plugin ,support 20.3.5 and later",
-  "developer": "jiye.tjy"
-}

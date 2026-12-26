@@ -1,6 +1,0 @@
-{
-  "name": "txtfilewriter",
-  "class": "com.wgzhao.addax.plugin.writer.txtfilewriter.TxtFileWriter",
-  "description": "useScene: test. mechanism: use addax framework to transport data to txt file. warn: The more you know about the data, the less problems you encounter.",
-  "developer": "alibaba"
-}

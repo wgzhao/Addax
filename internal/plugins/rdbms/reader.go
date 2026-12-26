@@ -1,0 +1,514 @@
+package rdbms
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/plugin"
+)
+
+type Reader struct {
+	dialect Dialect
+	param   ReaderParam
+	db      *sql.DB
+	schema  *columnar.Schema
+	selects []string // resolved column expressions
+}
+
+type readerSplitPayload struct {
+	Query string `json:"query"`
+	Table string `json:"table,omitempty"`
+}
+
+func NewReader(d Dialect) *Reader {
+	return &Reader{dialect: d}
+}
+
+func (r *Reader) Init(raw json.RawMessage) error {
+	if err := json.Unmarshal(raw, &r.param); err != nil {
+		return fmt.Errorf("parse %s reader parameter: %w", r.dialect.Name(), err)
+	}
+	jdbcURL, err := r.param.PrimaryJDBCURL()
+	if err != nil {
+		return fmt.Errorf("%s reader: %w", r.dialect.Name(), err)
+	}
+	dsn, err := r.dialect.BuildDSN(jdbcURL, r.param.Username, r.param.Password)
+	if err != nil {
+		return fmt.Errorf("%s reader build dsn: %w", r.dialect.Name(), err)
+	}
+
+	db, err := sql.Open(r.dialect.DriverName(), dsn)
+	if err != nil {
+		return fmt.Errorf("%s reader open db: %w", r.dialect.Name(), err)
+	}
+	db.SetMaxOpenConns(32)
+	db.SetMaxIdleConns(8)
+	db.SetConnMaxLifetime(10 * time.Minute)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return fmt.Errorf("%s reader ping failed: %w", r.dialect.Name(), err)
+	}
+	r.db = db
+
+	for _, s := range r.param.Session {
+		if strings.TrimSpace(s) == "" {
+			continue
+		}
+		if _, err := r.db.ExecContext(ctx, s); err != nil {
+			return fmt.Errorf("%s reader session sql %q: %w", r.dialect.Name(), s, err)
+		}
+	}
+
+	if err := r.discoverSchema(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (r *Reader) Schema() *columnar.Schema {
+	return r.schema
+}
+
+func (r *Reader) discoverSchema(ctx context.Context) error {
+	var probeSQL string
+	conn := r.param.Connection[0]
+	if len(conn.QuerySQL) > 0 {
+		probeSQL = fmt.Sprintf("SELECT * FROM (%s) AS _addax_probe WHERE 1=0", strings.TrimSuffix(strings.TrimSpace(conn.QuerySQL[0]), ";"))
+	} else {
+		if len(conn.Table) == 0 {
+			return fmt.Errorf("%s reader: either connection.table or connection.querySql is required", r.dialect.Name())
+		}
+		cols := r.param.Column
+		if len(cols) == 0 {
+			cols = []string{"*"}
+		}
+		r.selects = make([]string, len(cols))
+		for i, c := range cols {
+			c = strings.TrimSpace(c)
+			if c == "*" || strings.ContainsAny(c, " ()") {
+				r.selects[i] = c
+			} else {
+				r.selects[i] = r.dialect.QuoteIdent(c)
+			}
+		}
+		probeSQL = fmt.Sprintf("SELECT %s FROM %s WHERE 1=0",
+			strings.Join(r.selects, ", "),
+			r.dialect.QuoteIdent(conn.Table[0]),
+		)
+	}
+
+	rows, err := r.db.QueryContext(ctx, probeSQL)
+	if err != nil {
+		return fmt.Errorf("%s reader probe schema (%s): %w", r.dialect.Name(), probeSQL, err)
+	}
+	defer rows.Close()
+
+	colTypes, err := rows.ColumnTypes()
+	if err != nil {
+		return fmt.Errorf("%s reader column types: %w", r.dialect.Name(), err)
+	}
+	fields := make([]columnar.Field, len(colTypes))
+	for i, ct := range colTypes {
+		fields[i] = columnar.Field{
+			Name: ct.Name(),
+			Type: r.dialect.MapSQLType(ct.DatabaseTypeName()),
+		}
+	}
+	r.schema = &columnar.Schema{Fields: fields}
+	return nil
+}
+
+func (r *Reader) Plan(concurrency int) ([]plugin.Split, error) {
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	splitsPerCh := r.param.SplitsPerChannel
+	if splitsPerCh <= 0 {
+		splitsPerCh = 4
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	var splits []plugin.Split
+	splitSeq := 0
+	addSplit := func(table, query string) {
+		payload, _ := json.Marshal(readerSplitPayload{Query: query, Table: table})
+		splits = append(splits, plugin.Split{
+			ID:      fmt.Sprintf("split-%04d", splitSeq),
+			Payload: payload,
+		})
+		splitSeq++
+	}
+
+	for _, conn := range r.param.Connection {
+		if len(conn.QuerySQL) > 0 {
+			for _, q := range conn.QuerySQL {
+				addSplit("", strings.TrimSuffix(strings.TrimSpace(q), ";"))
+			}
+			continue
+		}
+
+		selectExpr := strings.Join(r.selects, ", ")
+		for _, table := range conn.Table {
+			quotedTable := r.dialect.QuoteIdent(table)
+			if strings.TrimSpace(r.param.SplitPk) != "" && concurrency > 1 {
+				rangeQueries, ok, err := r.planRangeSplits(ctx, quotedTable, selectExpr, concurrency*splitsPerCh)
+				if err != nil {
+					return nil, err
+				}
+				if ok {
+					for _, q := range rangeQueries {
+						addSplit(table, q)
+					}
+					continue
+				}
+			}
+
+			query := fmt.Sprintf("SELECT %s FROM %s", selectExpr, quotedTable)
+			if w := strings.TrimSpace(r.param.Where); w != "" {
+				query += " WHERE " + w
+			}
+			addSplit(table, query)
+		}
+	}
+
+	return splits, nil
+}
+
+func (r *Reader) planRangeSplits(
+	ctx context.Context,
+	quotedTable string,
+	selectExpr string,
+	targetSplits int,
+) ([]string, bool, error) {
+	pk := r.dialect.QuoteIdent(r.param.SplitPk)
+	minMaxSQL := fmt.Sprintf("SELECT MIN(%s), MAX(%s) FROM %s", pk, pk, quotedTable)
+	where := strings.TrimSpace(r.param.Where)
+	if where != "" {
+		minMaxSQL += " WHERE " + where
+	}
+
+	var minVal, maxVal sql.NullInt64
+	if err := r.db.QueryRowContext(ctx, minMaxSQL).Scan(&minVal, &maxVal); err != nil {
+		// Non-integer splitPk or unsupported range falls back gracefully to a single split.
+		return nil, false, nil
+	}
+	if !minVal.Valid || !maxVal.Valid || minVal.Int64 >= maxVal.Int64 {
+		return nil, false, nil
+	}
+
+	span := maxVal.Int64 - minVal.Int64 + 1
+	numSplits := int64(targetSplits)
+	if span < numSplits {
+		numSplits = span
+	}
+	if numSplits <= 1 {
+		return nil, false, nil
+	}
+
+	step := span / numSplits
+	rem := span % numSplits
+
+	queries := make([]string, 0, numSplits)
+	cur := minVal.Int64
+	for i := range numSplits {
+		size := step
+		if i < rem {
+			size++
+		}
+		upper := cur + size
+		var cond string
+		if i == numSplits-1 {
+			cond = fmt.Sprintf("(%s >= %d AND %s <= %d)", pk, cur, pk, maxVal.Int64)
+		} else {
+			cond = fmt.Sprintf("(%s >= %d AND %s < %d)", pk, cur, pk, upper)
+		}
+		if where != "" {
+			cond = fmt.Sprintf("(%s) AND %s", where, cond)
+		}
+		queries = append(queries, fmt.Sprintf("SELECT %s FROM %s WHERE %s", selectExpr, quotedTable, cond))
+		cur = upper
+	}
+	return queries, true, nil
+}
+
+func (r *Reader) ReadSplit(
+	ctx context.Context,
+	sp plugin.Split,
+	pool *columnar.BoundedPool,
+	sink plugin.BatchSink,
+) error {
+	var pl readerSplitPayload
+	if err := json.Unmarshal(sp.Payload, &pl); err != nil {
+		return fmt.Errorf("decode rdbms split payload: %w", err)
+	}
+
+	rows, err := r.db.QueryContext(ctx, pl.Query)
+	if err != nil {
+		return fmt.Errorf("query split %s: %w", sp.ID, err)
+	}
+	defer rows.Close()
+
+	numCols := len(r.schema.Fields)
+	// Reuse scan targets across rows to minimize heap allocations.
+	rawVals := make([]any, numCols)
+	scanArgs := make([]any, numCols)
+	for i := range numCols {
+		scanArgs[i] = &rawVals[i]
+	}
+
+	batchSize := pool.BatchSize()
+	var batch *columnar.Batch
+
+	flushBatch := func() error {
+		if batch == nil || batch.NumRows == 0 {
+			return nil
+		}
+		batch.RecomputeBytes()
+		err := sink.Send(ctx, batch)
+		if err != nil {
+			pool.Release(batch)
+			batch = nil
+			return err
+		}
+		batch = nil
+		return nil
+	}
+
+	for rows.Next() {
+		if batch == nil {
+			batch, err = pool.Acquire(ctx)
+			if err != nil {
+				return err
+			}
+			batch.SplitID = sp.ID
+		}
+
+		if err := rows.Scan(scanArgs...); err != nil {
+			pool.Release(batch)
+			return fmt.Errorf("scan row in split %s: %w", sp.ID, err)
+		}
+
+		for i := range numCols {
+			appendScannedValue(&batch.Columns[i], rawVals[i])
+		}
+		batch.NumRows++
+
+		if batch.NumRows >= batchSize {
+			if err := flushBatch(); err != nil {
+				return err
+			}
+		}
+	}
+
+	if err := rows.Err(); err != nil {
+		if batch != nil {
+			pool.Release(batch)
+		}
+		return fmt.Errorf("iterate rows in split %s: %w", sp.ID, err)
+	}
+	return flushBatch()
+}
+
+func (r *Reader) Close() error {
+	if r.db != nil {
+		return r.db.Close()
+	}
+	return nil
+}
+
+func DefaultMapSQLType(dbType string) columnar.DataType {
+	t := strings.ToUpper(strings.TrimSpace(dbType))
+	switch {
+	case strings.Contains(t, "INT"), strings.Contains(t, "SERIAL"), t == "BIGINT", t == "SMALLINT", t == "TINYINT":
+		return columnar.TypeLong
+	case strings.Contains(t, "FLOAT"), strings.Contains(t, "DOUBLE"), strings.Contains(t, "REAL"), t == "FLOAT4", t == "FLOAT8":
+		return columnar.TypeDouble
+	case strings.Contains(t, "BOOL"), t == "BIT":
+		return columnar.TypeBool
+	case strings.Contains(t, "TIMESTAMPTZ"), strings.Contains(t, "WITH TIME ZONE"):
+		return columnar.TypeTimestampTZ
+	case strings.Contains(t, "TIMESTAMP"), strings.Contains(t, "DATETIME"):
+		return columnar.TypeTimestamp
+	case t == "DATE":
+		return columnar.TypeDate
+	case strings.Contains(t, "BLOB"), strings.Contains(t, "BINARY"), t == "BYTEA":
+		return columnar.TypeBytes
+	default:
+		// DECIMAL/NUMERIC/VARCHAR/TEXT/JSON/UUID/TIME/TIMETZ preserve exact representation as string.
+		return columnar.TypeString
+	}
+}
+
+func appendScannedValue(cv *columnar.ColumnVector, val any) {
+	if val == nil {
+		cv.AppendNull()
+		return
+	}
+	switch cv.Type {
+	case columnar.TypeLong:
+		switch v := val.(type) {
+		case int64:
+			cv.AppendInt64(v)
+		case int32:
+			cv.AppendInt64(int64(v))
+		case int:
+			cv.AppendInt64(int64(v))
+		case uint64:
+			cv.AppendInt64(int64(v))
+		case []byte:
+			if n, err := strconv.ParseInt(string(v), 10, 64); err == nil {
+				cv.AppendInt64(n)
+			} else {
+				cv.AppendNull()
+			}
+		case string:
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+				cv.AppendInt64(n)
+			} else {
+				cv.AppendNull()
+			}
+		default:
+			cv.AppendNull()
+		}
+
+	case columnar.TypeDouble:
+		switch v := val.(type) {
+		case float64:
+			cv.AppendFloat64(v)
+		case float32:
+			cv.AppendFloat64(float64(v))
+		case int64:
+			cv.AppendFloat64(float64(v))
+		case []byte:
+			if f, err := strconv.ParseFloat(string(v), 64); err == nil {
+				cv.AppendFloat64(f)
+			} else {
+				cv.AppendNull()
+			}
+		case string:
+			if f, err := strconv.ParseFloat(v, 64); err == nil {
+				cv.AppendFloat64(f)
+			} else {
+				cv.AppendNull()
+			}
+		default:
+			cv.AppendNull()
+		}
+
+	case columnar.TypeBool:
+		switch v := val.(type) {
+		case bool:
+			cv.AppendBool(v)
+		case int64:
+			cv.AppendBool(v != 0)
+		case []byte:
+			cv.AppendBool(len(v) > 0 && v[0] != 0 && v[0] != '0' && v[0] != 'f' && v[0] != 'F')
+		case string:
+			b, _ := strconv.ParseBool(v)
+			cv.AppendBool(b)
+		default:
+			cv.AppendBool(false)
+		}
+
+	case columnar.TypeDate, columnar.TypeTimestamp:
+		// Naive civil date/timestamp: preserve wall-clock components in UTC microseconds
+		// so host local timezone never shifts naive timestamps.
+		switch v := val.(type) {
+		case time.Time:
+			wall := time.Date(v.Year(), v.Month(), v.Day(), v.Hour(), v.Minute(), v.Second(), v.Nanosecond(), time.UTC)
+			cv.AppendInt64(wall.UnixMicro())
+		case []byte:
+			if t, err := parseFlexibleTime(string(v)); err == nil {
+				wall := time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
+				cv.AppendInt64(wall.UnixMicro())
+			} else {
+				cv.AppendNull()
+			}
+		case string:
+			if t, err := parseFlexibleTime(v); err == nil {
+				wall := time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
+				cv.AppendInt64(wall.UnixMicro())
+			} else {
+				cv.AppendNull()
+			}
+		case int64:
+			cv.AppendInt64(v)
+		default:
+			cv.AppendNull()
+		}
+
+	case columnar.TypeTimestampTZ:
+		// Aware instant: preserve absolute UTC microseconds.
+		switch v := val.(type) {
+		case time.Time:
+			cv.AppendInt64(v.UTC().UnixMicro())
+		case []byte:
+			if t, err := parseFlexibleTime(string(v)); err == nil {
+				cv.AppendInt64(t.UTC().UnixMicro())
+			} else {
+				cv.AppendNull()
+			}
+		case string:
+			if t, err := parseFlexibleTime(v); err == nil {
+				cv.AppendInt64(t.UTC().UnixMicro())
+			} else {
+				cv.AppendNull()
+			}
+		case int64:
+			cv.AppendInt64(v)
+		default:
+			cv.AppendNull()
+		}
+
+	case columnar.TypeBytes:
+		switch v := val.(type) {
+		case []byte:
+			cv.AppendBytes(v)
+		case string:
+			cv.AppendString(v)
+		default:
+			cv.AppendString(fmt.Sprint(v))
+		}
+
+	default: // TypeString
+		switch v := val.(type) {
+		case string:
+			cv.AppendString(v)
+		case []byte:
+			cv.AppendBytes(v)
+		case time.Time:
+			cv.AppendString(v.Format("2006-01-02 15:04:05"))
+		default:
+			cv.AppendString(fmt.Sprint(v))
+		}
+	}
+}
+
+func parseFlexibleTime(s string) (time.Time, error) {
+	layouts := []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05.999999999-07",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+	}
+	for _, l := range layouts {
+		if t, err := time.ParseInLocation(l, s, time.UTC); err == nil {
+			return t, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("unrecognized time %q", s)
+}

@@ -1,9 +1,0 @@
-{
-  "name": "txtfilewriter",
-  "parameter": {
-    "path": "/tmp/result",
-    "fileName": "test",
-    "writeMode": "truncate",
-    "dateFormat": "yyyy-MM-dd"
-  }
-}

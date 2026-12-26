@@ -1,7 +1,0 @@
-{
-  "name": "deltalakereader",
-  "parameter": {
-    "path": "file:///tmp/delta_table",
-    "column": ["*"]
-  }
-}

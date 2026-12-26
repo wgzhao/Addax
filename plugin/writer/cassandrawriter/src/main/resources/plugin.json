@@ -1,7 +1,0 @@
-{
-  "name": "cassandrawriter",
-  "class": "com.wgzhao.addax.plugin.writer.cassandrawriter.CassandraWriter",
-  "description": "useScene: prod. mechanism: use addax driver, execute insert sql.",
-  "developer": "alibaba"
-}
-

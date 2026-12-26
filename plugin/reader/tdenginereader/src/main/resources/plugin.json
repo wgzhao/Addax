@@ -1,6 +1,0 @@
-{
-  "name": "tdenginereader",
-  "class": "com.wgzhao.addax.plugin.reader.tdenginereader.TDengineReader",
-  "description": "Retrieve data from TDengine",
-  "developer": "wgzhao"
-}

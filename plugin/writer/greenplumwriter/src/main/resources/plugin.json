@@ -1,6 +1,0 @@
-{
-  "name": "greenplumwriter",
-  "class": "com.wgzhao.addax.plugin.writer.greenplumwriter.GreenplumWriter",
-  "description": "Write data to Greenplum Database",
-  "developer": "wgzhao"
-}

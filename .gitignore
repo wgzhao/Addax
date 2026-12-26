@@ -40,3 +40,7 @@ site
 
 # Performance baseline output; the JFR/GC logs are large and machine-specific.
 e2e/perf/results/
+
+# Go engine build outputs and local checkpoint states
+bin/
+*.state.json

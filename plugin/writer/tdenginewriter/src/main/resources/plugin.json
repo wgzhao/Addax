@@ -1,6 +1,0 @@
-{
-  "name": "tdenginewriter",
-  "class": "com.wgzhao.addax.plugin.writer.tdenginewriter.TDengineWriter",
-  "description": "Writer data into TDengine database",
-  "developer": "wgzhao"
-}

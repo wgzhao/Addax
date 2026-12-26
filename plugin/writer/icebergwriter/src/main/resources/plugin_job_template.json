@@ -1,9 +1,0 @@
-{
-  "name": "icebergwriter",
-  "parameter": {
-    "tableName": "test.test1",
-    "catalogType" : "hadoop",
-    "writeMode": "truncate",
-    "warehouse": "file:///tmp/iceberg"
-  }
-}

@@ -1,7 +1,0 @@
-{
-  "name": "rdbmswriter",
-  "class": "com.wgzhao.addax.plugin.writer.rdbmswriter.RdbmsWriter",
-  "description": "general RDBMS writer plugin",
-  "developer": "alibaba",
-  "drivers": []
-}

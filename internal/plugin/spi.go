@@ -1,0 +1,89 @@
+package plugin
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sync"
+
+	"github.com/wgzhao/addax/internal/columnar"
+)
+
+// Split represents a deterministic unit of work produced by Reader.Plan and
+// dynamically claimed by worker goroutines (work stealing).
+type Split struct {
+	ID      string
+	Payload json.RawMessage
+}
+
+// BatchSink receives ownership of columnar batches from a Reader.
+type BatchSink interface {
+	Send(ctx context.Context, batch *columnar.Batch) error
+}
+
+// Reader is the source plugin contract.
+type Reader interface {
+	Init(rawParam json.RawMessage) error
+	Schema() *columnar.Schema
+	Plan(concurrency int) ([]Split, error)
+	ReadSplit(ctx context.Context, split Split, pool *columnar.BoundedPool, sink BatchSink) error
+	Close() error
+}
+
+// SplitWriter writes all batches belonging to a single split and commits them
+// atomically/idempotently on Commit.
+type SplitWriter interface {
+	WriteBatch(ctx context.Context, batch *columnar.Batch) error
+	Commit(ctx context.Context) error
+	Abort(ctx context.Context) error
+}
+
+// Writer is the destination plugin contract.
+type Writer interface {
+	Init(rawParam json.RawMessage, jobID string) error
+	Prepare(ctx context.Context, schema *columnar.Schema) error
+	OpenSplit(ctx context.Context, splitID string) (SplitWriter, error)
+	CommitJob(ctx context.Context, splitIDs []string) error
+	Close() error
+}
+
+type ReaderFactory func() Reader
+type WriterFactory func() Writer
+
+var (
+	regMu   sync.RWMutex
+	readers = map[string]ReaderFactory{}
+	writers = map[string]WriterFactory{}
+)
+
+func RegisterReader(name string, f ReaderFactory) {
+	regMu.Lock()
+	defer regMu.Unlock()
+	readers[name] = f
+}
+
+func RegisterWriter(name string, f WriterFactory) {
+	regMu.Lock()
+	defer regMu.Unlock()
+	writers[name] = f
+}
+
+func NewReader(name string) (Reader, error) {
+	regMu.RLock()
+	defer regMu.RUnlock()
+	f, ok := readers[name]
+	if !ok {
+		return nil, fmt.Errorf("unknown reader plugin %q", name)
+	}
+	return f(), nil
+}
+
+func NewWriter(name string) (Writer, error) {
+	regMu.RLock()
+	defer regMu.RUnlock()
+	f, ok := writers[name]
+	if !ok {
+		return nil, fmt.Errorf("unknown writer plugin %q", name)
+	}
+	return f(), nil
+}

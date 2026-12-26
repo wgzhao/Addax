@@ -1,6 +1,0 @@
-{
-  "name": "jsonfilereader",
-  "class": "com.wgzhao.addax.plugin.reader.jsonfilereader.JsonReader",
-  "description": "read json file, support JSON and JSON Lines format",
-  "developer": "szunicom, wgzhao"
-}

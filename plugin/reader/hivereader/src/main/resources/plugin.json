@@ -1,6 +1,0 @@
-{
-  "name": "hivereader",
-  "class": "com.wgzhao.addax.plugin.reader.hivereader.HiveReader",
-  "description": "Efficiently retrieve data from Hive databases using JDBC, enabling seamless integration and data manipulation.",
-  "developer": "wgzhao"
-}
