@@ -14,7 +14,7 @@ name: Commit Lint
 
 on:
   pull_request:
-    branches: [ master ]
+    branches: [ next ]
   workflow_dispatch:
 
 jobs:
@@ -35,7 +35,7 @@ jobs:
           #
           # A manual run carries no base_ref, and the empty value makes the range
           # below `origin/..HEAD`, which git rejects as an ambiguous argument.
-          base="origin/${{ github.base_ref || 'master' }}"
+          base="origin/${{ github.base_ref || 'next' }}"
           commits=$(git rev-list --no-merges "$base"..HEAD)
           if [[ -z "$commits" ]]; then
             echo "no non-merge commits to lint"

@@ -63,7 +63,7 @@ jobs:
       local_plugin_cases: ${{ steps.select.outputs.local_plugin_cases }}
       service_plugin_matrix: ${{ steps.select.outputs.service_plugin_matrix }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -107,9 +107,9 @@ jobs:
     env:
       E2E_WORK_DIR: /tmp/addax-e2e
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
 
@@ -124,7 +124,7 @@ jobs:
 
       - name: Case logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-core-logs
           path: ${{ env.E2E_WORK_DIR }}
@@ -151,9 +151,9 @@ jobs:
     env:
       E2E_WORK_DIR: /tmp/addax-e2e
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
 
@@ -165,7 +165,7 @@ jobs:
 
       - name: Case logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-plugin-logs
           path: ${{ env.E2E_WORK_DIR }}
@@ -184,9 +184,9 @@ jobs:
       matrix:
         include: ${{ fromJson(needs.plan.outputs.service_plugin_matrix) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
 
@@ -201,7 +201,7 @@ jobs:
 
       - name: Case logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-service-${{ matrix.service }}-logs
           path: ${{ env.E2E_WORK_DIR }}
