@@ -261,8 +261,10 @@ func TestEngineRunCheckDryRunAndProgress(t *testing.T) {
 	if len(st.writtenRows) != 160 {
 		t.Fatalf("written unique rows = %d, want 160", len(st.writtenRows))
 	}
-	if !strings.Contains(logBuf.String(), "Progress:") {
-		t.Fatalf("expected periodic progress output, got: %q", logBuf.String())
+	if !strings.Contains(logBuf.String(), "StandAloneJobContainerCommunicator") ||
+		!strings.Contains(logBuf.String(), ":: Addax version ::") ||
+		!strings.Contains(logBuf.String(), "Job start  at") {
+		t.Fatalf("expected Java-compatible banner/progress/summary log output, got: %q", logBuf.String())
 	}
 }
 

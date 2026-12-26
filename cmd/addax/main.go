@@ -178,8 +178,9 @@ func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
 		reportDur = time.Duration(cfg.ReportInterval) * time.Millisecond
 	}
 
-	stats, err := engine.Run(ctx, cfg, engine.Options{
+	_, err = engine.Run(ctx, cfg, engine.Options{
 		JobID:            *jobID,
+		Version:          version,
 		StateDir:         *stateDir,
 		EnableCheckpoint: *stateDir != "" && *jobID != "",
 		Resume:           *resume,
@@ -193,7 +194,6 @@ func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	printStats(stderr, stats)
 	return 0
 }
 
@@ -283,25 +283,4 @@ func printDryRun(w io.Writer, res *engine.DryRunResult) {
 	for i, sp := range res.Splits {
 		fmt.Fprintf(w, "  [%d] id=%s\n", i, sp.ID)
 	}
-}
-
-func printStats(w io.Writer, s *engine.Stats) {
-	const timeLayout = "2006-01-02 15:04:05"
-	tookStr := fmt.Sprintf("%.3fs", s.Duration.Seconds())
-	bpsStr := fmt.Sprintf("%.2fMB/s", s.MBPerSec)
-	rpsStr := fmt.Sprintf("%.0frec/s", s.RowsPerSec)
-	memStr := fmt.Sprintf("%.2fMB/%.2fMB (gc=%d)", s.HeapAllocMB, s.SysMemMB, s.NumGC)
-	splitStr := fmt.Sprintf("%d (exec=%d skip=%d)", s.TotalSplits, s.ExecutedSplits, s.SkippedSplits)
-
-	fmt.Fprintf(w, "\n")
-	fmt.Fprintf(w, "%-25s : %19s\n", "Job start  at", s.StartTime.Format(timeLayout))
-	fmt.Fprintf(w, "%-25s : %19s\n", "Job end    at", s.EndTime.Format(timeLayout))
-	fmt.Fprintf(w, "%-25s : %19s\n", "Job took secs", tookStr)
-	fmt.Fprintf(w, "%-25s : %19d\n", "Total   bytes", s.TotalBytes)
-	fmt.Fprintf(w, "%-25s : %19s\n", "Average   bps", bpsStr)
-	fmt.Fprintf(w, "%-25s : %19s\n", "Average   rps", rpsStr)
-	fmt.Fprintf(w, "%-25s : %19d\n", "Number of rec", s.TotalRows)
-	fmt.Fprintf(w, "%-25s : %19d\n", "Failed record", s.FailedRows)
-	fmt.Fprintf(w, "%-25s : %19s\n", "Splits", splitStr)
-	fmt.Fprintf(w, "%-25s : %19s\n", "Memory (heap/sys)", memStr)
 }
