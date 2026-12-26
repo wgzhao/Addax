@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -261,20 +262,25 @@ func (r *Reader) ReadSplit(
 		}
 	}()
 
-	for {
-		rowSlice, err := iter.RowData()
-		if err != nil {
-			return fmt.Errorf("cassandrareader: row metadata: %w", err)
-		}
-		if !iter.Scan(rowSlice.Values...) {
-			break
-		}
+	rowData, err := iter.RowData()
+	if err != nil {
+		return fmt.Errorf("cassandrareader: row metadata: %w", err)
+	}
+	// RowData's default scan targets are *T, so gocql writes NULL as the Go zero
+	// value and loses the distinction. Scan through an extra pointer level (**T)
+	// so NULL surfaces as a nil pointer for every column type.
+	nullableDests := make([]interface{}, len(rowData.Values))
+	for i, v := range rowData.Values {
+		nullableDests[i] = reflect.New(reflect.TypeOf(v)).Interface()
+	}
+	for iter.Scan(nullableDests...) {
 		for colIdx := range r.columns {
-			if colIdx >= len(rowSlice.Values) {
+			if colIdx >= len(nullableDests) {
 				batch.Columns[colIdx].AppendNull()
 				continue
 			}
-			s, isNull := formatCQLValue(rowSlice.Values[colIdx])
+			val := reflect.ValueOf(nullableDests[colIdx]).Elem().Interface()
+			s, isNull := formatCQLValue(val)
 			if isNull {
 				batch.Columns[colIdx].AppendNull()
 			} else {
