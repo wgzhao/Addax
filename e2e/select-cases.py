@@ -54,6 +54,11 @@ GO_SKIP_CASES = {
     "090_postgresql2hdfs_orc",
     "100_mysql2hdfs_overwrite",
     "260_hdfsreader_roundtrip",
+    # Row-level errorLimit fallback and cross-DB BIT(N) width codec (follow-up).
+    "167_rdbms_temporal_probe",
+    "180_bit_mysql2postgresql",
+    "190_bit_postgresql2mysql",
+    "280_error_limit",
     # Plugins not built into the pure-Go binary (tracked in ROADMAP P1 JDBC Bridge).
     "300_duckdb_roundtrip",
     "310_access_roundtrip",

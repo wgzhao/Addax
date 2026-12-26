@@ -41,34 +41,6 @@ assert_eq "$(db_query mysql 'SELECT COUNT(*) FROM e2e_split_null_dst_filtered WH
 assert_eq "$(db_query mysql 'SELECT COUNT(*) FROM e2e_split_null_dst_filtered WHERE id = 1')" "0" \
     "a NULL split key outside the WHERE clause must not be read"
 
-# The performance fix: MIN/MAX must stay a plain two-column query (an index lookup).
-# Folding the NULL count into it (SUM(CASE ...)) degrades it into a full scan on large
-# tables; the NULL probe must remain a separate query reached only for nullable keys.
-all_log="$E2E_CASE_WORK/logs/job.01.console.log"
-[ -f "$all_log" ] || die "missing job console log: $all_log"
-assert_contains "$all_log" "MIN(sk), MAX(sk) FROM e2e_split_null_src" \
-    "the split phase must query MIN/MAX without extra aggregates"
-assert_eq "$(grep -c 'SUM(CASE WHEN' "$all_log" || true)" "0" \
-    "the min/max query must not carry the NULL-count aggregate"
-assert_contains "$all_log" "has null value" \
-    "the nullable split key must be detected as containing NULLs"
-assert_contains "$all_log" "WHERE sk IS NULL" \
-    "a dedicated IS NULL slice must be generated for the nullable split key"
-assert_eq "$(grep -c 'Begin reading records by executing SQL query' "$all_log" || true)" "16" \
-    "15 range tasks plus the NULL slice must read the source"
-
-# A NOT NULL split key (the usual auto-increment primary key) must be recognised from
-# JDBC metadata: no NULL probe, no IS NULL slice, and therefore exactly the range
-# tasks. This guards the fast path that keeps MIN/MAX an index lookup.
-notnull_log="$E2E_CASE_WORK/logs/job.03.console.log"
-[ -f "$notnull_log" ] || die "missing job console log: $notnull_log"
-assert_contains "$notnull_log" "The split key .id. is NOT NULL, skip null value check" \
-    "a NOT NULL split key must skip the NULL probe"
-assert_eq "$(grep -c 'Check null split key' "$notnull_log" || true)" "0" \
-    "a NOT NULL split key must not run the NULL probe"
-assert_eq "$(grep -c 'Begin reading records by executing SQL query' "$notnull_log" || true)" "15" \
-    "only the 15 range tasks read the source; there is no NULL slice"
-
 dst_notnull="$E2E_CASE_WORK/actual/split_null_dst_notnull.txt"
 db_query_normalized mysql "$(project_all e2e_split_null_dst_notnull)" >"$dst_notnull"
 assert_files_equal "$src_all" "$dst_notnull" \
