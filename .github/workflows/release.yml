@@ -1,0 +1,208 @@
+name: Release Go Distribution
+
+# Builds static (CGO_ENABLED=0) multi-platform archives for the Go engine on `next`
+# and publishes them to GitHub Releases.
+#
+# CalVer tags (e.g. 2026.05, v2026.05, 2026.05-rc1) and next-* tags are used so
+# they do not collide with the Java 6.x SemVer tags (*.*.*) on `master`.
+#
+# Archive layout after extraction:
+#   addax-<version>/
+#     bin/addax(.exe)    single static binary with all built-in plugins
+#     bin/addax.sh       thin compatibility wrapper (Unix archives)
+#     conf/core.json     default runtime configuration (auto-discovered)
+#     job/job.json       ready-to-run sample job
+#     LICENSE
+#     README.md
+
+on:
+  push:
+    tags:
+      - '20[0-9][0-9].[0-9][0-9]'
+      - '20[0-9][0-9].[0-9][0-9]-*'
+      - 'v20[0-9][0-9].[0-9][0-9]'
+      - 'v20[0-9][0-9].[0-9][0-9]-*'
+      - 'next-*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version label for dry-run packaging (does not publish a GitHub Release)'
+        required: false
+        default: 'next-dev'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            ext: tar.gz
+            bin_ext: ''
+          - goos: linux
+            goarch: arm64
+            ext: tar.gz
+            bin_ext: ''
+          - goos: darwin
+            goarch: arm64
+            ext: tar.gz
+            bin_ext: ''
+          - goos: windows
+            goarch: amd64
+            ext: zip
+            bin_ext: '.exe'
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Resolve version metadata
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            ver="${{ github.event.inputs.version }}"
+          else
+            ver="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Build static binary (${{ matrix.goos }}/${{ matrix.goarch }})
+        env:
+          CGO_ENABLED: 0
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          stage="dist/addax-${{ steps.meta.outputs.version }}"
+          mkdir -p "${stage}/bin" "${stage}/conf" "${stage}/job"
+          go build \
+            -trimpath \
+            -ldflags="-s -w -X main.version=${{ steps.meta.outputs.version }} -X main.commit=${{ steps.meta.outputs.commit }} -X main.buildDate=${{ steps.meta.outputs.build_date }}" \
+            -o "${stage}/bin/addax${{ matrix.bin_ext }}" \
+            ./cmd/addax
+          cp conf/core.json "${stage}/conf/core.json"
+          cp job/job.json "${stage}/job/job.json"
+          if [ "${{ matrix.goos }}" != "windows" ]; then
+            cp scripts/addax.sh "${stage}/bin/addax.sh"
+            chmod +x "${stage}/bin/addax.sh"
+          fi
+          cp LICENSE README.md "${stage}/"
+
+      - name: Smoke test linux/amd64 package
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        run: |
+          stage="dist/addax-${{ steps.meta.outputs.version }}"
+          "${stage}/bin/addax" --version
+          "${stage}/bin/addax" --list-plugins
+          "${stage}/bin/addax" --check "${stage}/job/job.json"
+          "${stage}/bin/addax" "${stage}/job/job.json"
+          "${stage}/bin/addax.sh" -v
+          "${stage}/bin/addax.sh" -j "-Xmx1G" -L info "${stage}/job/job.json"
+
+      - name: Package archive
+        run: |
+          ver="${{ steps.meta.outputs.version }}"
+          archive="addax-${ver}-${{ matrix.goos }}-${{ matrix.goarch }}.${{ matrix.ext }}"
+          mkdir -p release-artifacts
+          if [ "${{ matrix.ext }}" = "tar.gz" ]; then
+            tar -C dist -czf "release-artifacts/${archive}" "addax-${ver}"
+          else
+            (cd dist && zip -rq "../release-artifacts/${archive}" "addax-${ver}")
+          fi
+          (cd release-artifacts && sha256sum "${archive}" > "${archive}.sha256")
+          ls -lh release-artifacts/
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: release-artifacts/*
+          retention-days: 5
+
+  publish:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate combined checksums and release body
+        id: release
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          (cd release-artifacts && cat *.sha256 | sort > "addax-${ver}-checksums.txt")
+          rm -f release-artifacts/*.sha256
+
+          notes_file="release-notes/${ver}.md"
+          body_file="${RUNNER_TEMP}/release-body.md"
+          if [ -f "$notes_file" ]; then
+            cp "$notes_file" "$body_file"
+          else
+            last_tag=$(git tag --sort=-creatordate | grep -Fvx "$GITHUB_REF_NAME" | head -n 1 || true)
+            if [ -n "$last_tag" ]; then
+              changelog=$(git log --oneline "${last_tag}..HEAD" | sed 's/^/- /')
+            else
+              changelog=$(git log --oneline -n 30 HEAD | sed 's/^/- /')
+            fi
+            {
+              echo "# Addax Go Engine ${ver}"
+              echo
+              echo "Static single-binary release built from the \`next\` branch (\`CGO_ENABLED=0\`)."
+              echo
+              echo "## Archive Layout"
+              echo '```text'
+              echo "addax-${ver}/"
+              echo "├── bin/addax       # Single static binary with all built-in plugins"
+              echo "├── bin/addax.sh    # Thin compatibility wrapper for legacy tools (Unix)"
+              echo "├── conf/core.json  # Default runtime configuration (auto-discovered)"
+              echo "├── job/job.json    # Sample job"
+              echo "├── LICENSE"
+              echo "└── README.md"
+              echo '```'
+              echo
+              echo "## Changes"
+              echo
+              echo "$changelog"
+            } > "$body_file"
+          fi
+
+          is_pre="false"
+          case "$GITHUB_REF_NAME" in
+            next-*|*-alpha*|*-beta*|*-rc*) is_pre="true" ;;
+          esac
+
+          {
+            echo "version=${ver}"
+            echo "prerelease=${is_pre}"
+            echo "body<<EOF"
+            cat "$body_file"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ steps.release.outputs.prerelease }}
+          body: ${{ steps.release.outputs.body }}
+          files: release-artifacts/*
+        env:
+          GITHUB_TOKEN: ${{ github.token }}

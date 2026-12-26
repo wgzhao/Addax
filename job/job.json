@@ -1,0 +1,37 @@
+{
+  "job": {
+    "setting": {
+      "speed": {
+        "channel": 1
+      }
+    },
+    "content": {
+      "reader": {
+        "name": "streamreader",
+        "parameter": {
+          "sliceRecordCount": 5,
+          "column": [
+            {
+              "type": "long",
+              "value": "1001"
+            },
+            {
+              "type": "string",
+              "value": "Hello Addax Go Engine"
+            },
+            {
+              "type": "bool",
+              "value": "true"
+            }
+          ]
+        }
+      },
+      "writer": {
+        "name": "streamwriter",
+        "parameter": {
+          "print": true
+        }
+      }
+    }
+  }
+}

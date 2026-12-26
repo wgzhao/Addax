@@ -1,0 +1,37 @@
+{
+  "common": {
+    "column": {
+      "datetimeFormat": "yyyy-MM-dd HH:mm:ss",
+      "timeFormat": "HH:mm:ss",
+      "dateFormat": "yyyy-MM-dd",
+      "extraFormats": [
+        "yyyyMMdd"
+      ],
+      "timeZone": "UTC",
+      "encoding": "utf-8"
+    }
+  },
+  "core": {
+    "server": {
+      "address": "",
+      "timeout": 5
+    },
+    "transport": {
+      "channel": {
+        "speed": {
+          "byte": -1,
+          "record": -1
+        },
+        "byteCapacity": 67108864
+      }
+    },
+    "container": {
+      "job": {
+        "reportInterval": 10000
+      },
+      "taskGroup": {
+        "channel": 5
+      }
+    }
+  }
+}
