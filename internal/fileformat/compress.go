@@ -8,10 +8,11 @@ import (
 
 	"github.com/golang/snappy"
 	"github.com/klauspost/compress/zstd"
+	"github.com/pierrec/lz4/v4"
 )
 
 // NormalizeCompress validates and normalizes a compression codec name.
-// Supported codecs: ""/"none", "gzip"/"gz", "snappy", "zstd"/"zst".
+// Supported codecs: ""/"none", "gzip"/"gz", "snappy", "zstd"/"zst", "lz4".
 func NormalizeCompress(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", "none", "uncompressed":
@@ -22,8 +23,10 @@ func NormalizeCompress(raw string) (string, error) {
 		return "snappy", nil
 	case "zstd", "zst":
 		return "zstd", nil
+	case "lz4", "lz4_raw":
+		return "lz4", nil
 	default:
-		return "", fmt.Errorf("unsupported compression %q (supported: gzip, snappy, zstd)", raw)
+		return "", fmt.Errorf("unsupported compression %q (supported: gzip, snappy, zstd, lz4)", raw)
 	}
 }
 
@@ -36,6 +39,8 @@ func CompressExt(codec string) string {
 		return ".snappy"
 	case "zstd":
 		return ".zst"
+	case "lz4":
+		return ".lz4"
 	default:
 		return ""
 	}
@@ -55,6 +60,8 @@ func DetectCompressFromPath(explicit, filePath string) string {
 		return "snappy"
 	case strings.HasSuffix(lower, ".zst"), strings.HasSuffix(lower, ".zstd"):
 		return "zstd"
+	case strings.HasSuffix(lower, ".lz4"):
+		return "lz4"
 	default:
 		return ""
 	}
@@ -88,6 +95,9 @@ func WrapReader(r io.ReadCloser, compress, filePath string) (io.ReadCloser, erro
 			return nil, err
 		}
 		return &zstdReadCloser{dec: zr, underlying: r}, nil
+	case "lz4":
+		lr := lz4.NewReader(r)
+		return &chainedReadCloser{Reader: lr, closers: []io.Closer{r}}, nil
 	default:
 		return nil, fmt.Errorf("unsupported compression %q", codec)
 	}
@@ -109,6 +119,8 @@ func WrapWriter(w io.Writer, compress string) (io.WriteCloser, error) {
 		return snappy.NewBufferedWriter(w), nil
 	case "zstd":
 		return zstd.NewWriter(w)
+	case "lz4":
+		return lz4.NewWriter(w), nil
 	default:
 		return nil, fmt.Errorf("unsupported compression %q", codec)
 	}

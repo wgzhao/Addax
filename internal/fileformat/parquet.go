@@ -285,7 +285,9 @@ func parquetCodec(c string) (compress.Codec, error) {
 		return &parquet.Gzip, nil
 	case "zstd", "zst":
 		return &parquet.Zstd, nil
+	case "lz4", "lz4_raw":
+		return &parquet.Lz4Raw, nil
 	default:
-		return nil, fmt.Errorf("unsupported parquet compression %q (supported: snappy, gzip, zstd, none)", c)
+		return nil, fmt.Errorf("unsupported parquet compression %q (supported: snappy, gzip, zstd, lz4, none)", c)
 	}
 }

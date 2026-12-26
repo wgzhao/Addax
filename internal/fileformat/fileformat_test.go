@@ -23,7 +23,7 @@ func (s *sliceSink) Send(_ context.Context, b *columnar.Batch) error {
 
 func TestCompressionRoundtrip(t *testing.T) {
 	payload := []byte("Addax pure-Go streaming compression test — 北京 UTF-8 1234567890")
-	for _, codec := range []string{"", "gzip", "snappy", "zstd"} {
+	for _, codec := range []string{"", "gzip", "snappy", "zstd", "lz4"} {
 		var buf bytes.Buffer
 		w, err := WrapWriter(&buf, codec)
 		if err != nil {
@@ -87,7 +87,7 @@ func sampleSchemaAndBatch() (*columnar.Schema, *columnar.Batch) {
 
 func TestParquetRoundtripSnappyAndZstd(t *testing.T) {
 	schema, batch := sampleSchemaAndBatch()
-	for _, codec := range []string{"snappy", "zstd"} {
+	for _, codec := range []string{"snappy", "zstd", "lz4"} {
 		var buf bytes.Buffer
 		pw, err := NewParquetWriter(&buf, schema, codec)
 		if err != nil {
