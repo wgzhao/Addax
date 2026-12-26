@@ -27,23 +27,23 @@
 ## P1：插件生产化加固与 E2E 全覆盖
 
 1. **补齐剩余插件（`databend`）的真实容器 E2E 准确性验证**
-   - `sqlserver`、`oracle`、`starrocks`、`doris`、`ftp`（FTP / SFTP）、`kafka`、`cassandra`、`influxdb2`、`tdengine`、`iotdb` 已完成实机/容器验证，详见 [e2e/ACCURACY_MATRIX.md](e2e/ACCURACY_MATRIX.md)。
-   - 剩余 `databend` 待提供现成镜像后补齐。
+   - [x] `sqlserver`、`oracle`、`starrocks`、`doris`、`ftp`（FTP / SFTP）、`kafka`、`cassandra`、`influxdb2`、`tdengine`、`iotdb` 已完成实机/容器验证，详见 [e2e/ACCURACY_MATRIX.md](e2e/ACCURACY_MATRIX.md)。
+   - [ ] 剩余 `databend` 待提供现成镜像后补齐。
 2. **高频生产特性补齐**
-   - **列式文件格式与压缩**：为 `hdfs`、`s3`、`txtfile` 体系增加纯 Go **Parquet / ORC** 读写，以及 **Snappy / Zstd** 压缩支持（如生产 HDFS 任务常用的 `compress: "SNAPPY"`）。
-   - **企业安全认证**：为 `hdfs` / `hive` 补齐 Kerberos 认证支持。
-   - **RDBMS 分片与边界加固**：完善 `splitPk`（字符串、日期、数据倾斜采样分片）、多库多表并发、各库全类型跨时区边界矩阵回归（对齐 MySQL / PostgreSQL 0 差异标准）。
-   - **轻量化 Transformer**：支持高频内置字段转换（`dx_substr`、`dx_replace`、`dx_filter`、`dx_pad` 等）。
+   - [x] **列式文件格式与压缩**：新增共享 `internal/fileformat` 包，为 `hdfs`、`s3`、`txtfile` 补齐纯 Go **Snappy / Zstd** 压缩，为 `hdfs` 补齐纯 Go **Parquet / ORC** 读写。
+   - [x] **企业安全认证**：为 `hdfs` 补齐纯 Go Kerberos 认证（Keytab / Ticket Cache / SPN / DataTransferProtection，基于 `wgzhao/hdfs` + `gokrb5/v8`）；`hive` 显式校验 `haveKerberos`（纯 Go `hive-go` 暂不支持，需 Kerberos 时走 `addax-jdbc-bridge`）。
+   - [x] **RDBMS 分片与边界加固**：补齐 `splitPk` 整数/日期/字符串分片、抗倾斜分位采样分片（`splitMode: "sample"`）、可空主键独立 `IS NULL` 分片、以及多库多表并发连接池。
+   - [x] **轻量化 Transformer**：新增 `internal/transformer` 流水线，内置 `dx_substr`、`dx_replace`、`dx_filter`、`dx_pad`、`dx_trim`、`dx_lower`、`dx_upper`、`dx_md5`。
 
 ---
 
-## P1：长尾数据源接入 — 共享 `addax-jdbc-bridge`
+## P1：长尾数据源接入 — 共享 `addax-jdbc-bridge` ✅ 已实现基础框架
 
 针对强依赖厂商专有 JDBC 驱动或 CGO 的长尾数据源（达梦 DM、人大金仓 Kingbase、OceanBase 专有特性、DB2、Sybase、HBase/Phoenix 等），避免为单机上百个并发任务拉起上百个 JVM：
 
-1. 设计并实现独立常驻/按需拉起的共享 JVM 守护进程 `addax-jdbc-bridge`（通过 Unix Domain Socket / gRPC 与主进程通信，传输列式 Batch 帧）。
-2. Go 侧提供统一的 `jdbcbridgereader` / `jdbcbridgewriter`（或按插件名透明路由），保持主二进制 `CGO_ENABLED=0` 零污染。
-3. 支持多任务并发复用同一 JVM 连接池与内存隔离。
+1. [x] 实现零外部依赖常驻 JVM 守护进程 [bridge/jdbc-bridge/AddaxJdbcBridge.java](bridge/jdbc-bridge/AddaxJdbcBridge.java)（动态加载 `--drivers-dir` 厂商 JDBC JAR，多任务共享单 JVM）。
+2. [x] Go 侧实现 `internal/plugins/jdbcbridge`（支持 HTTP/TCP 与 Unix Domain Socket `unix://`），注册 `jdbcbridgereader`/`jdbcbridgewriter` 及 `dm`/`kingbase`/`db2`/`sybase`/`oceanbase`/`hana`/`rdbms` 透明路由，保持主二进制 `CGO_ENABLED=0` 零污染。
+3. [ ] 后续生产实测加固：补齐 HikariCP/连接池限流、按需自动拉起守护进程与达梦/金仓实机 E2E。
 
 ---
 
