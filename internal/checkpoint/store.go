@@ -26,10 +26,11 @@ type SplitRecord struct {
 }
 
 type JobState struct {
-	JobID     string        `json:"jobId"`
-	CreatedAt time.Time     `json:"createdAt"`
-	UpdatedAt time.Time     `json:"updatedAt"`
-	Splits    []SplitRecord `json:"splits"`
+	JobID        string        `json:"jobId"`
+	CreatedAt    time.Time     `json:"createdAt"`
+	UpdatedAt    time.Time     `json:"updatedAt"`
+	JobCommitted bool          `json:"jobCommitted,omitempty"`
+	Splits       []SplitRecord `json:"splits"`
 }
 
 // Store persists deterministic split plans and atomic split commits to a local
@@ -110,6 +111,27 @@ func (s *Store) MarkCommitted(splitID string, rows, bytes int64) error {
 		return nil
 	}
 	return s.flushLocked()
+}
+
+// MarkJobCommitted records that Writer.CommitJob succeeded so a subsequent
+// --resume invocation becomes a safe idempotent no-op.
+func (s *Store) MarkJobCommitted() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.state.JobCommitted = true
+	s.state.UpdatedAt = time.Now().UTC()
+	if !s.enabled {
+		return nil
+	}
+	return s.flushLocked()
+}
+
+// IsJobCommitted reports whether the loaded checkpoint already completed CommitJob.
+func (s *Store) IsJobCommitted() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state.JobCommitted
 }
 
 func (s *Store) rebuildIndex() {

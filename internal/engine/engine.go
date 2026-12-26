@@ -2,7 +2,10 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -21,6 +24,10 @@ type Options struct {
 	Resume           bool
 	BatchSize        int
 	MaxMemoryMB      int
+	// ReportInterval controls periodic progress logs.
+	// Zero inherits cfg.ReportInterval; negative disables periodic reporting.
+	ReportInterval time.Duration
+	LogWriter      io.Writer
 }
 
 type Stats struct {
@@ -41,6 +48,15 @@ type Stats struct {
 	ResumedFromDisk bool
 }
 
+// DryRunResult summarizes the planned schema and splits without writing data.
+type DryRunResult struct {
+	ReaderName string
+	WriterName string
+	Channel    int
+	Schema     *columnar.Schema
+	Splits     []spi.Split
+}
+
 type channelSink struct {
 	ch chan<- *columnar.Batch
 }
@@ -54,10 +70,153 @@ func (s channelSink) Send(ctx context.Context, batch *columnar.Batch) error {
 	}
 }
 
+// Check validates that the configured reader and writer plugins exist and
+// initialize cleanly without executing Prepare, Plan, or data transfer.
+func Check(cfg *config.JobConfig, jobID string) error {
+	if len(cfg.Job.Content) == 0 {
+		return fmt.Errorf("job.content must not be empty")
+	}
+	if jobID == "" {
+		jobID = "check"
+	}
+	content := cfg.Job.Content[0]
+
+	reader, err := spi.NewReader(content.Reader.Name)
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+
+	writer, err := spi.NewWriter(content.Writer.Name)
+	if err != nil {
+		return err
+	}
+	defer writer.Close()
+
+	if err := reader.Init(content.Reader.Parameter); err != nil {
+		return fmt.Errorf("init reader %s: %w", content.Reader.Name, err)
+	}
+	if err := writer.Init(content.Writer.Parameter, jobID); err != nil {
+		return fmt.Errorf("init writer %s: %w", content.Writer.Name, err)
+	}
+	return nil
+}
+
+// DryRun initializes reader/writer and executes Reader.Plan to display the
+// resolved schema and split plan without calling Writer.Prepare or transferring data.
+func DryRun(cfg *config.JobConfig, jobID string) (*DryRunResult, error) {
+	if len(cfg.Job.Content) == 0 {
+		return nil, fmt.Errorf("job.content must not be empty")
+	}
+	if jobID == "" {
+		jobID = "dry-run"
+	}
+	content := cfg.Job.Content[0]
+	concurrency := cfg.Job.Setting.Speed.Channel
+	if concurrency <= 0 {
+		concurrency = 1
+	}
+
+	reader, err := spi.NewReader(content.Reader.Name)
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+
+	writer, err := spi.NewWriter(content.Writer.Name)
+	if err != nil {
+		return nil, err
+	}
+	defer writer.Close()
+
+	if err := reader.Init(content.Reader.Parameter); err != nil {
+		return nil, fmt.Errorf("init reader %s: %w", content.Reader.Name, err)
+	}
+	if err := writer.Init(content.Writer.Parameter, jobID); err != nil {
+		return nil, fmt.Errorf("init writer %s: %w", content.Writer.Name, err)
+	}
+
+	splits, err := reader.Plan(concurrency)
+	if err != nil {
+		return nil, fmt.Errorf("plan reader splits: %w", err)
+	}
+
+	return &DryRunResult{
+		ReaderName: content.Reader.Name,
+		WriterName: content.Writer.Name,
+		Channel:    concurrency,
+		Schema:     reader.Schema(),
+		Splits:     splits,
+	}, nil
+}
+
+type errorTracker struct {
+	limit    config.ErrorLimitSpec
+	tolerant bool
+	failed   atomic.Int64
+}
+
+func newErrorTracker(el config.ErrorLimitSpec) *errorTracker {
+	// Default is strict Fail-Fast; tolerance is only active when explicitly
+	// configured with record > 0 or percentage > 0.
+	tolerant := (el.Record != nil && *el.Record > 0) || (el.Percentage != nil && *el.Percentage > 0)
+	return &errorTracker{
+		limit:    el,
+		tolerant: tolerant,
+	}
+}
+
+func (et *errorTracker) recordFailure(batchRows int, err error) error {
+	if !et.tolerant {
+		return err
+	}
+	n := int64(batchRows)
+	var dirtyErr spi.DirtyRecordError
+	if errors.As(err, &dirtyErr) {
+		n = dirtyErr.FailedRows()
+	}
+	if n <= 0 {
+		n = 1
+	}
+	totalFailed := et.failed.Add(n)
+	if et.limit.Record != nil && *et.limit.Record >= 0 && totalFailed > *et.limit.Record {
+		return fmt.Errorf("dirty record count %d exceeds errorLimit.record %d (last error: %w)", totalFailed, *et.limit.Record, err)
+	}
+	return nil
+}
+
+func (et *errorTracker) checkFinalPercentage(successRows int64) error {
+	if et.limit.Percentage == nil || *et.limit.Percentage <= 0 {
+		return nil
+	}
+	failed := et.failed.Load()
+	if failed == 0 {
+		return nil
+	}
+	total := successRows + failed
+	if total <= 0 {
+		return nil
+	}
+	ratio := float64(failed) / float64(total)
+	if ratio > *et.limit.Percentage {
+		return fmt.Errorf("dirty record percentage %.4f (%d/%d) exceeds errorLimit.percentage %.4f", ratio, failed, total, *et.limit.Percentage)
+	}
+	return nil
+}
+
+type runCounters struct {
+	totalRows       atomic.Int64
+	totalBytes      atomic.Int64
+	completedSplits atomic.Int64
+}
+
 // Run executes a single offline batch job using bounded columnar batches,
 // dynamic split scheduling (work stealing), and split-level checkpointing.
 func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, error) {
 	start := time.Now()
+	if len(cfg.Job.Content) == 0 {
+		return nil, fmt.Errorf("job.content must not be empty")
+	}
 	content := cfg.Job.Content[0]
 	concurrency := cfg.Job.Setting.Speed.Channel
 	if concurrency <= 0 {
@@ -66,8 +225,24 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 	if opts.BatchSize <= 0 {
 		opts.BatchSize = 4096
 	}
+	if opts.MaxMemoryMB <= 0 {
+		if cfg.MaxMemoryMB > 0 {
+			opts.MaxMemoryMB = cfg.MaxMemoryMB
+		} else {
+			opts.MaxMemoryMB = 64
+		}
+	}
 	if opts.JobID == "" {
 		opts.JobID = fmt.Sprintf("job-%d", start.UnixNano())
+	}
+	logOut := opts.LogWriter
+	if logOut == nil {
+		logOut = os.Stderr
+	}
+
+	reportInterval := opts.ReportInterval
+	if reportInterval == 0 && cfg.ReportInterval > 0 {
+		reportInterval = time.Duration(cfg.ReportInterval) * time.Millisecond
 	}
 
 	reader, err := spi.NewReader(content.Reader.Name)
@@ -90,10 +265,6 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 	}
 
 	schema := reader.Schema()
-	if err := writer.Prepare(ctx, schema); err != nil {
-		return nil, fmt.Errorf("prepare writer %s: %w", content.Writer.Name, err)
-	}
-
 	splits, err := reader.Plan(concurrency)
 	if err != nil {
 		return nil, fmt.Errorf("plan reader splits: %w", err)
@@ -116,6 +287,30 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 		return nil, err
 	}
 
+	// If resuming a job whose CommitJob already succeeded, return idempotently
+	// without re-running Writer.Prepare (which might truncate committed outputs).
+	if resumed && store.IsJobCommitted() {
+		end := time.Now()
+		var mem runtime.MemStats
+		runtime.ReadMemStats(&mem)
+		return &Stats{
+			StartTime:       start,
+			EndTime:         end,
+			Duration:        end.Sub(start),
+			TotalSplits:     len(splits),
+			SkippedSplits:   len(splits),
+			ExecutedSplits:  0,
+			HeapAllocMB:     float64(mem.HeapAlloc) / (1024 * 1024),
+			SysMemMB:        float64(mem.Sys) / (1024 * 1024),
+			NumGC:           mem.NumGC,
+			ResumedFromDisk: true,
+		}, nil
+	}
+
+	if err := writer.Prepare(ctx, schema); err != nil {
+		return nil, fmt.Errorf("prepare writer %s: %w", content.Writer.Name, err)
+	}
+
 	// Size the bounded batch pool from concurrency and optional MaxMemoryMB cap.
 	poolSlots := concurrency * 4
 	if opts.MaxMemoryMB > 0 {
@@ -130,6 +325,8 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 		}
 	}
 	pool := columnar.NewBoundedPool(schema, poolSlots, opts.BatchSize)
+	limiter := newSpeedLimiter(cfg.Job.Setting.Speed.Byte, cfg.Job.Setting.Speed.Record)
+	errTracker := newErrorTracker(cfg.Job.Setting.ErrorLimit)
 
 	// Shared dynamic split queue: workers claim splits as they become free.
 	splitQueue := make(chan spi.Split, len(pendingRecords))
@@ -147,12 +344,13 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 	defer cancel()
 
 	var (
-		wg        sync.WaitGroup
-		errOnce   sync.Once
-		firstErr  error
-		totalRows atomic.Int64
-		totalByte atomic.Int64
+		wg       sync.WaitGroup
+		errOnce  sync.Once
+		firstErr error
+		counters runCounters
 	)
+	skippedSplits := len(splits) - len(pendingRecords)
+	counters.completedSplits.Store(int64(skippedSplits))
 
 	setErr := func(e error) {
 		if e == nil {
@@ -164,6 +362,44 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 		})
 	}
 
+	var reportStop chan struct{}
+	var reportWg sync.WaitGroup
+	if reportInterval > 0 {
+		reportStop = make(chan struct{})
+		reportWg.Add(1)
+		go func() {
+			defer reportWg.Done()
+			ticker := time.NewTicker(reportInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					elapsed := time.Since(start).Seconds()
+					if elapsed <= 0 {
+						elapsed = 1e-9
+					}
+					rows := counters.totalRows.Load()
+					bytes := counters.totalBytes.Load()
+					failed := errTracker.failed.Load()
+					doneSplits := counters.completedSplits.Load()
+					fmt.Fprintf(logOut,
+						"[%s] Progress: splits=%d/%d | rows=%d (failed=%d) | %.2f MB | %.0f rec/s | %.2f MB/s\n",
+						time.Now().Format("15:04:05"),
+						doneSplits, len(splits),
+						rows, failed,
+						float64(bytes)/(1024*1024),
+						float64(rows)/elapsed,
+						float64(bytes)/(1024*1024)/elapsed,
+					)
+				case <-reportStop:
+					return
+				case <-runCtx.Done():
+					return
+				}
+			}
+		}()
+	}
+
 	for range workerCount {
 		wg.Add(1)
 		go func() {
@@ -172,7 +408,7 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 				if runCtx.Err() != nil {
 					return
 				}
-				rows, bytes, err := executeSplit(runCtx, sp, reader, writer, pool)
+				rows, bytes, err := executeSplit(runCtx, sp, reader, writer, pool, limiter, errTracker, &counters)
 				if err != nil {
 					setErr(fmt.Errorf("split %s failed: %w", sp.ID, err))
 					return
@@ -181,19 +417,32 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 					setErr(fmt.Errorf("checkpoint split %s: %w", sp.ID, err))
 					return
 				}
-				totalRows.Add(rows)
-				totalByte.Add(bytes)
+				counters.completedSplits.Add(1)
 			}
 		}()
 	}
 
 	wg.Wait()
+	if reportStop != nil {
+		close(reportStop)
+		reportWg.Wait()
+	}
+
 	if firstErr != nil {
 		return nil, firstErr
 	}
 
+	rows := counters.totalRows.Load()
+	bytes := counters.totalBytes.Load()
+	if err := errTracker.checkFinalPercentage(rows); err != nil {
+		return nil, err
+	}
+
 	if err := writer.CommitJob(ctx, allSplitIDs); err != nil {
 		return nil, fmt.Errorf("commit job: %w", err)
+	}
+	if err := store.MarkJobCommitted(); err != nil {
+		return nil, fmt.Errorf("checkpoint commit job: %w", err)
 	}
 
 	end := time.Now()
@@ -206,17 +455,15 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
 
-	rows := totalRows.Load()
-	bytes := totalByte.Load()
 	return &Stats{
 		StartTime:       start,
 		EndTime:         end,
 		Duration:        elapsed,
 		TotalSplits:     len(splits),
-		SkippedSplits:   len(splits) - len(pendingRecords),
+		SkippedSplits:   skippedSplits,
 		ExecutedSplits:  len(pendingRecords),
 		TotalRows:       rows,
-		FailedRows:      0,
+		FailedRows:      errTracker.failed.Load(),
 		TotalBytes:      bytes,
 		RowsPerSec:      float64(rows) / secs,
 		MBPerSec:        float64(bytes) / (1024 * 1024) / secs,
@@ -235,6 +482,9 @@ func executeSplit(
 	reader spi.Reader,
 	writer spi.Writer,
 	pool *columnar.BoundedPool,
+	limiter *speedLimiter,
+	errTracker *errorTracker,
+	counters *runCounters,
 ) (int64, int64, error) {
 	sw, err := writer.OpenSplit(ctx, sp.ID)
 	if err != nil {
@@ -257,11 +507,19 @@ func executeSplit(
 
 	for batch := range batchCh {
 		if writeErr == nil {
-			if err := sw.WriteBatch(ctx, batch); err != nil {
+			bRows := int64(batch.NumRows)
+			bBytes := batch.Bytes
+			if err := limiter.Wait(ctx, bRows, bBytes); err != nil {
 				writeErr = err
+			} else if err := sw.WriteBatch(ctx, batch); err != nil {
+				if limitErr := errTracker.recordFailure(batch.NumRows, err); limitErr != nil {
+					writeErr = limitErr
+				}
 			} else {
-				rows += int64(batch.NumRows)
-				bytes += batch.Bytes
+				rows += bRows
+				bytes += bBytes
+				counters.totalRows.Add(bRows)
+				counters.totalBytes.Add(bBytes)
 			}
 		}
 		pool.Release(batch)
