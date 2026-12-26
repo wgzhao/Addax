@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -247,5 +248,96 @@ func TestORCRoundtripCodecs(t *testing.T) {
 		if !got.Columns[1].IsNull(1) || !got.Columns[2].IsNull(1) {
 			t.Fatalf("ORC(%s) row 1 NULL preservation failed", codec)
 		}
+	}
+}
+
+func TestORCRoundtripExtendedTypes(t *testing.T) {
+	schema := &columnar.Schema{
+		Fields: []columnar.Field{
+			{Name: "b", Type: columnar.TypeLong},
+			{Name: "s", Type: columnar.TypeLong},
+			{Name: "i", Type: columnar.TypeLong},
+			{Name: "f", Type: columnar.TypeDouble},
+			{Name: "amt", Type: columnar.TypeString},
+			{Name: "bin", Type: columnar.TypeBytes},
+			{Name: "vc", Type: columnar.TypeString},
+			{Name: "ch", Type: columnar.TypeString},
+		},
+	}
+	specs := []ORCColumnSpec{
+		{Name: "b", Type: "tinyint"},
+		{Name: "s", Type: "smallint"},
+		{Name: "i", Type: "int"},
+		{Name: "f", Type: "float"},
+		{Name: "amt", Type: "decimal(18,4)"},
+		{Name: "bin", Type: "binary"},
+		{Name: "vc", Type: "varchar(32)"},
+		{Name: "ch", Type: "char(8)"},
+	}
+	batch := columnar.NewBatch(schema, 4)
+	batch.Columns[0].AppendInt64(42)
+	batch.Columns[1].AppendInt64(-1234)
+	batch.Columns[2].AppendInt64(987654)
+	batch.Columns[3].AppendFloat64(1.5)
+	batch.Columns[4].AppendString("-12345.6789")
+	batch.Columns[5].AppendBytes([]byte{0xDE, 0xAD, 0xBE, 0xEF})
+	batch.Columns[6].AppendString("hello_orc")
+	batch.Columns[7].AppendString("ABC")
+
+	batch.Columns[0].AppendNull()
+	batch.Columns[1].AppendInt64(0)
+	batch.Columns[2].AppendNull()
+	batch.Columns[3].AppendNull()
+	batch.Columns[4].AppendNull()
+	batch.Columns[5].AppendNull()
+	batch.Columns[6].AppendNull()
+	batch.Columns[7].AppendNull()
+	batch.NumRows = 2
+	batch.RecomputeBytes()
+
+	var buf bytes.Buffer
+	ow, err := NewORCWriterWithColumns(&buf, schema, "lz4", specs)
+	if err != nil {
+		t.Fatalf("NewORCWriterWithColumns: %v", err)
+	}
+	if err := ow.WriteBatch(batch); err != nil {
+		t.Fatalf("WriteBatch: %v", err)
+	}
+	if err := ow.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	data := buf.Bytes()
+	inferred, err := InferORCSchema(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatalf("InferORCSchema: %v", err)
+	}
+	if len(inferred.Fields) != len(schema.Fields) {
+		t.Fatalf("inferred fields = %d, want %d", len(inferred.Fields), len(schema.Fields))
+	}
+
+	pool := columnar.NewBoundedPool(schema, 2, 8)
+	sink := &sliceSink{}
+	if err := ReadORC(context.Background(), bytes.NewReader(data), int64(len(data)), "s0", schema, pool, sink); err != nil {
+		t.Fatalf("ReadORC: %v", err)
+	}
+	if sink.rows != 2 {
+		t.Fatalf("rows = %d, want 2", sink.rows)
+	}
+	got := sink.batches[0]
+	if got.Columns[0].Int64s[0] != 42 || got.Columns[1].Int64s[0] != -1234 || got.Columns[2].Int64s[0] != 987654 || got.Columns[3].Float64s[0] != 1.5 {
+		t.Fatalf("numeric mismatch: b=%d s=%d i=%d f=%v", got.Columns[0].Int64s[0], got.Columns[1].Int64s[0], got.Columns[2].Int64s[0], got.Columns[3].Float64s[0])
+	}
+	if string(got.Columns[4].BytesAt(0)) != "-12345.6789" {
+		t.Fatalf("decimal = %q, want -12345.6789", got.Columns[4].BytesAt(0))
+	}
+	if !bytes.Equal(got.Columns[5].BytesAt(0), []byte{0xDE, 0xAD, 0xBE, 0xEF}) {
+		t.Fatalf("binary = %x, want deadbeef", got.Columns[5].BytesAt(0))
+	}
+	if string(got.Columns[6].BytesAt(0)) != "hello_orc" || strings.TrimRight(string(got.Columns[7].BytesAt(0)), " ") != "ABC" {
+		t.Fatalf("string cols mismatch: vc=%q ch=%q", got.Columns[6].BytesAt(0), got.Columns[7].BytesAt(0))
+	}
+	if !got.Columns[0].IsNull(1) || !got.Columns[4].IsNull(1) || !got.Columns[5].IsNull(1) {
+		t.Fatalf("row 1 NULL preservation failed")
 	}
 }
