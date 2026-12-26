@@ -17,8 +17,10 @@ import (
 
 type readerParam struct {
 	rdbms.ReaderParam
-	DriverClass    string `json:"driverClass"`
-	BridgeEndpoint string `json:"bridgeEndpoint"`
+	DriverClass      string `json:"driverClass"`
+	BridgeEndpoint   string `json:"bridgeEndpoint"`
+	AutoStartBridge  *bool  `json:"autoStartBridge"`
+	BridgeDriversDir string `json:"bridgeDriversDir"`
 }
 
 type probeRequest struct {
@@ -74,7 +76,12 @@ func (r *Reader) Init(raw json.RawMessage) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", r.pluginName, err)
 	}
-	r.client = newBridgeClient(r.param.BridgeEndpoint, 0)
+	r.client = newBridgeClient(r.param.BridgeEndpoint, 0, defaultAutoStartConfig(r.param.AutoStartBridge, r.param.BridgeDriversDir))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := r.client.ensureRunning(ctx); err != nil {
+		return fmt.Errorf("%s: %w", r.pluginName, err)
+	}
 
 	conn := r.param.Connection[0]
 	req := probeRequest{
@@ -94,8 +101,6 @@ func (r *Reader) Init(raw json.RawMessage) error {
 		return fmt.Errorf("%s: either connection.table or connection.querySql is required", r.pluginName)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	var resp probeResponse
 	if err := r.client.postJSON(ctx, "/v1/probe", req, &resp); err != nil {
 		return fmt.Errorf("%s probe: %w", r.pluginName, err)

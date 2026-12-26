@@ -14,8 +14,10 @@ import (
 
 type writerParam struct {
 	rdbms.WriterParam
-	DriverClass    string `json:"driverClass"`
-	BridgeEndpoint string `json:"bridgeEndpoint"`
+	DriverClass      string `json:"driverClass"`
+	BridgeEndpoint   string `json:"bridgeEndpoint"`
+	AutoStartBridge  *bool  `json:"autoStartBridge"`
+	BridgeDriversDir string `json:"bridgeDriversDir"`
 }
 
 type execRequest struct {
@@ -57,7 +59,12 @@ func (w *Writer) Init(raw json.RawMessage, _ string) error {
 	w.jdbcURL = jdbcURL
 	w.table = table
 	w.columns = w.param.Column
-	w.client = newBridgeClient(w.param.BridgeEndpoint, 0)
+	w.client = newBridgeClient(w.param.BridgeEndpoint, 0, defaultAutoStartConfig(w.param.AutoStartBridge, w.param.BridgeDriversDir))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := w.client.ensureRunning(ctx); err != nil {
+		return fmt.Errorf("%s: %w", w.pluginName, err)
+	}
 	return nil
 }
 

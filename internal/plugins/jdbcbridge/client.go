@@ -53,11 +53,12 @@ func init() {
 // bridgeClient talks to the shared addax-jdbc-bridge JVM daemon over HTTP
 // (either Unix Domain Socket `unix:///path/to.sock` or local TCP `http://host:port`).
 type bridgeClient struct {
-	baseURL string
-	httpCl  *http.Client
+	baseURL   string
+	httpCl    *http.Client
+	autoStart bridgeAutoStartConfig
 }
 
-func newBridgeClient(endpoint string, timeout time.Duration) *bridgeClient {
+func newBridgeClient(endpoint string, timeout time.Duration, autoCfg bridgeAutoStartConfig) *bridgeClient {
 	ep := strings.TrimSpace(endpoint)
 	if ep == "" {
 		ep = strings.TrimSpace(os.Getenv("ADDAX_JDBC_BRIDGE"))
@@ -78,46 +79,62 @@ func newBridgeClient(endpoint string, timeout time.Duration) *bridgeClient {
 			},
 		}
 		return &bridgeClient{
-			baseURL: "http://unix",
-			httpCl:  &http.Client{Transport: tr, Timeout: timeout},
+			baseURL:   "http://unix",
+			httpCl:    &http.Client{Transport: tr, Timeout: timeout},
+			autoStart: autoCfg,
 		}
 	}
 
 	return &bridgeClient{
-		baseURL: strings.TrimRight(ep, "/"),
-		httpCl:  &http.Client{Timeout: timeout},
+		baseURL:   strings.TrimRight(ep, "/"),
+		httpCl:    &http.Client{Timeout: timeout},
+		autoStart: autoCfg,
 	}
 }
+
+const maxThrottleRetries = 3
 
 func (c *bridgeClient) postJSON(ctx context.Context, path string, reqBody any, respBody any) error {
 	payload, err := json.Marshal(reqBody)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(payload))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.httpCl.Do(req)
-	if err != nil {
-		return fmt.Errorf("jdbc-bridge request %s: %w", path, err)
-	}
-	defer resp.Body.Close()
-
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return fmt.Errorf("jdbc-bridge read %s response: %w", path, err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("jdbc-bridge %s returned HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(data)))
-	}
-	if respBody != nil && len(bytes.TrimSpace(data)) > 0 {
-		if err := json.Unmarshal(data, respBody); err != nil {
-			return fmt.Errorf("jdbc-bridge decode %s response: %w", path, err)
+	backoff := 200 * time.Millisecond
+	for attempt := 0; attempt <= maxThrottleRetries; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(payload))
+		if err != nil {
+			return err
 		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := c.httpCl.Do(req)
+		if err != nil {
+			return fmt.Errorf("jdbc-bridge request %s: %w", path, err)
+		}
+		data, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return fmt.Errorf("jdbc-bridge read %s response: %w", path, readErr)
+		}
+		if resp.StatusCode == http.StatusTooManyRequests && attempt < maxThrottleRetries {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(backoff):
+				backoff *= 2
+				continue
+			}
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return fmt.Errorf("jdbc-bridge %s returned HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(data)))
+		}
+		if respBody != nil && len(bytes.TrimSpace(data)) > 0 {
+			if err := json.Unmarshal(data, respBody); err != nil {
+				return fmt.Errorf("jdbc-bridge decode %s response: %w", path, err)
+			}
+		}
+		return nil
 	}
-	return nil
+	return fmt.Errorf("jdbc-bridge %s throttled after %d retries", path, maxThrottleRetries)
 }
 
 func (c *bridgeClient) postStream(ctx context.Context, path string, reqBody any) (io.ReadCloser, error) {
@@ -125,21 +142,36 @@ func (c *bridgeClient) postStream(ctx context.Context, path string, reqBody any)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(payload))
-	if err != nil {
-		return nil, err
+	backoff := 200 * time.Millisecond
+	for attempt := 0; attempt <= maxThrottleRetries; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(payload))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := c.httpCl.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("jdbc-bridge stream %s: %w", path, err)
+		}
+		if resp.StatusCode == http.StatusTooManyRequests && attempt < maxThrottleRetries {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(backoff):
+				backoff *= 2
+				continue
+			}
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			data, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			return nil, fmt.Errorf("jdbc-bridge %s returned HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(data)))
+		}
+		return resp.Body, nil
 	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.httpCl.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("jdbc-bridge stream %s: %w", path, err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		data, _ := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		return nil, fmt.Errorf("jdbc-bridge %s returned HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(data)))
-	}
-	return resp.Body, nil
+	return nil, fmt.Errorf("jdbc-bridge stream %s throttled after %d retries", path, maxThrottleRetries)
 }
 
 type schemaFieldDTO struct {

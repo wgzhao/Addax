@@ -17,15 +17,25 @@ import java.sql.DriverPropertyInfo;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
+import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
 import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 import java.util.Properties;
 import java.util.ServiceLoader;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Logger;
 
 /**
@@ -33,39 +43,116 @@ import java.util.logging.Logger;
  * (DM, Kingbase, DB2, Sybase, OceanBase, HBase/Phoenix, SAP HANA, etc.).
  *
  * Zero external dependencies: compiles and runs with plain JDK 17+.
- * Drop vendor JDBC driver JARs into --drivers-dir and start once; dozens of
- * concurrent `addax` Go processes share this single JVM.
+ * Drop vendor JDBC driver JARs into --drivers-dir and start once (or let Addax
+ * auto-start it on demand); dozens of concurrent `addax` Go processes share
+ * this single JVM with per-datasource bounded connection pooling and throttling.
  */
 public final class AddaxJdbcBridge {
+
+    private static volatile BoundedJdbcPool pool;
+    private static final AtomicInteger inflightRequests = new AtomicInteger(0);
+    private static final AtomicLong lastActivityNanos = new AtomicLong(System.nanoTime());
 
     public static void main(String[] args) throws Exception {
         String host = "127.0.0.1";
         int port = 17654;
         String driversDir = "./drivers";
+        int maxPoolSize = 16;
+        int maxTotalConns = 64;
+        long acquireTimeoutMs = 30_000;
+        long idleTimeoutSec = 300;
+        long idleExitSec = 0;
 
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
                 case "--host" -> host = args[++i];
                 case "--port" -> port = Integer.parseInt(args[++i]);
                 case "--drivers-dir" -> driversDir = args[++i];
+                case "--max-pool-size" -> maxPoolSize = Integer.parseInt(args[++i]);
+                case "--max-total-conns" -> maxTotalConns = Integer.parseInt(args[++i]);
+                case "--acquire-timeout-ms" -> acquireTimeoutMs = Long.parseLong(args[++i]);
+                case "--idle-timeout-sec" -> idleTimeoutSec = Long.parseLong(args[++i]);
+                case "--idle-exit-sec" -> idleExitSec = Long.parseLong(args[++i]);
                 default -> { }
             }
         }
 
         loadDrivers(new File(driversDir));
+        pool = new BoundedJdbcPool(maxPoolSize, maxTotalConns, acquireTimeoutMs, idleTimeoutSec);
 
         HttpServer server = HttpServer.create(new InetSocketAddress(host, port), 128);
-        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        int maxWorkers = Math.max(32, maxTotalConns * 2);
+        ExecutorService httpExec = Executors.newFixedThreadPool(maxWorkers, r -> {
+            Thread t = new Thread(r, "addax-bridge-http");
+            t.setDaemon(true);
+            return t;
+        });
+        server.setExecutor(httpExec);
 
-        server.createContext("/health", ex -> respond(ex, 200, "{\"status\":\"ok\"}\n"));
-        server.createContext("/v1/probe", AddaxJdbcBridge::handleProbe);
-        server.createContext("/v1/read", AddaxJdbcBridge::handleRead);
-        server.createContext("/v1/exec", AddaxJdbcBridge::handleExec);
-        server.createContext("/v1/write", AddaxJdbcBridge::handleWrite);
+        server.createContext("/health", AddaxJdbcBridge::handleHealth);
+        server.createContext("/v1/probe", ex -> track(ex, AddaxJdbcBridge::handleProbe));
+        server.createContext("/v1/read", ex -> track(ex, AddaxJdbcBridge::handleRead));
+        server.createContext("/v1/exec", ex -> track(ex, AddaxJdbcBridge::handleExec));
+        server.createContext("/v1/write", ex -> track(ex, AddaxJdbcBridge::handleWrite));
 
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> server.stop(2)));
+        ScheduledExecutorService housekeeper = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "addax-bridge-housekeeper");
+            t.setDaemon(true);
+            return t;
+        });
+        housekeeper.scheduleAtFixedRate(() -> pool.evictIdle(), 30, 30, TimeUnit.SECONDS);
+
+        if (idleExitSec > 0) {
+            final long exitSec = idleExitSec;
+            final long exitNanos = TimeUnit.SECONDS.toNanos(exitSec);
+            housekeeper.scheduleAtFixedRate(() -> {
+                if (inflightRequests.get() == 0 && (System.nanoTime() - lastActivityNanos.get()) >= exitNanos) {
+                    System.err.printf("addax-jdbc-bridge idle for %ds, shutting down%n", exitSec);
+                    server.stop(2);
+                    pool.closeAll();
+                    httpExec.shutdown();
+                    housekeeper.shutdown();
+                    System.exit(0);
+                }
+            }, 15, 15, TimeUnit.SECONDS);
+        }
+
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            server.stop(2);
+            pool.closeAll();
+            httpExec.shutdownNow();
+            housekeeper.shutdownNow();
+        }));
+
         server.start();
-        System.err.printf("addax-jdbc-bridge listening on http://%s:%d (drivers=%s)%n", host, port, driversDir);
+        System.err.printf(
+                "addax-jdbc-bridge listening on http://%s:%d (drivers=%s maxPoolSize=%d maxTotalConns=%d idleExitSec=%d)%n",
+                host, port, driversDir, maxPoolSize, maxTotalConns, idleExitSec);
+    }
+
+    @FunctionalInterface
+    private interface ExchangeHandler {
+        void handle(HttpExchange ex) throws IOException;
+    }
+
+    private static void track(HttpExchange ex, ExchangeHandler fn) throws IOException {
+        inflightRequests.incrementAndGet();
+        lastActivityNanos.set(System.nanoTime());
+        try {
+            fn.handle(ex);
+        } finally {
+            lastActivityNanos.set(System.nanoTime());
+            inflightRequests.decrementAndGet();
+        }
+    }
+
+    private static void handleHealth(HttpExchange ex) throws IOException {
+        lastActivityNanos.set(System.nanoTime());
+        BoundedJdbcPool p = pool;
+        String body = String.format(
+                "{\"status\":\"ok\",\"activeConns\":%d,\"idleConns\":%d,\"pools\":%d,\"maxPoolSize\":%d,\"maxTotalConns\":%d}%n",
+                p.activeCount(), p.idleCount(), p.poolCount(), p.maxPoolSize, p.maxTotalConns);
+        respond(ex, 200, body);
     }
 
     private static void loadDrivers(File dir) throws Exception {
@@ -86,13 +173,6 @@ public final class AddaxJdbcBridge {
         }
     }
 
-    private static Connection openConn(String jdbcUrl, String driverClass, String user, String pass) throws Exception {
-        if (driverClass != null && !driverClass.isBlank()) {
-            Class.forName(driverClass);
-        }
-        return DriverManager.getConnection(jdbcUrl, user, pass);
-    }
-
     private static void handleProbe(HttpExchange ex) throws IOException {
         try {
             String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
@@ -108,8 +188,8 @@ public final class AddaxJdbcBridge {
                     : "SELECT * FROM " + table + " WHERE 1=0";
 
             StringBuilder sb = new StringBuilder("{\"schema\":[");
-            try (Connection conn = openConn(jdbcUrl, driverClass, user, pass);
-                 Statement st = conn.createStatement();
+            try (PooledConnection lease = pool.borrow(jdbcUrl, driverClass, user, pass);
+                 Statement st = lease.conn().createStatement();
                  ResultSet rs = st.executeQuery(probeSql)) {
                 ResultSetMetaData md = rs.getMetaData();
                 int count = md.getColumnCount();
@@ -121,12 +201,15 @@ public final class AddaxJdbcBridge {
             }
             sb.append("],\"splits\":[]}");
             respond(ex, 200, sb.toString());
+        } catch (PoolExhaustedException e) {
+            respond(ex, 429, e.getMessage());
         } catch (Exception e) {
             respond(ex, 500, e.toString());
         }
     }
 
     private static void handleRead(HttpExchange ex) throws IOException {
+        boolean headersSent = false;
         try {
             String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             String jdbcUrl = jsonStr(body, "jdbcUrl");
@@ -134,26 +217,35 @@ public final class AddaxJdbcBridge {
             String user = jsonStr(body, "username");
             String pass = jsonStr(body, "password");
             String query = jsonStr(body, "query");
+            int fetchSize = jsonInt(body, "fetchSize", 0);
 
-            ex.getResponseHeaders().set("Content-Type", "application/x-ndjson");
-            ex.sendResponseHeaders(200, 0);
-            try (Connection conn = openConn(jdbcUrl, driverClass, user, pass);
-                 Statement st = conn.createStatement();
-                 ResultSet rs = st.executeQuery(query);
-                 BufferedWriter bw = new BufferedWriter(new OutputStreamWriter(ex.getResponseBody(), StandardCharsets.UTF_8))) {
-                int cols = rs.getMetaData().getColumnCount();
-                while (rs.next()) {
-                    bw.write('[');
-                    for (int i = 1; i <= cols; i++) {
-                        if (i > 1) bw.write(',');
-                        Object v = rs.getObject(i);
-                        bw.write(encodeJsonValue(v));
+            try (PooledConnection lease = pool.borrow(jdbcUrl, driverClass, user, pass);
+                 Statement st = lease.conn().createStatement()) {
+                if (fetchSize > 0) {
+                    st.setFetchSize(fetchSize);
+                }
+                try (ResultSet rs = st.executeQuery(query)) {
+                    ex.getResponseHeaders().set("Content-Type", "application/x-ndjson");
+                    ex.sendResponseHeaders(200, 0);
+                    headersSent = true;
+                    try (BufferedWriter bw = new BufferedWriter(new OutputStreamWriter(ex.getResponseBody(), StandardCharsets.UTF_8))) {
+                        int cols = rs.getMetaData().getColumnCount();
+                        while (rs.next()) {
+                            bw.write('[');
+                            for (int i = 1; i <= cols; i++) {
+                                if (i > 1) bw.write(',');
+                                Object v = rs.getObject(i);
+                                bw.write(encodeJsonValue(v));
+                            }
+                            bw.write("]\n");
+                        }
                     }
-                    bw.write("]\n");
                 }
             }
+        } catch (PoolExhaustedException e) {
+            if (!headersSent) respond(ex, 429, e.getMessage());
         } catch (Exception e) {
-            respond(ex, 500, e.toString());
+            if (!headersSent) respond(ex, 500, e.toString());
         }
     }
 
@@ -166,8 +258,8 @@ public final class AddaxJdbcBridge {
             String pass = jsonStr(body, "password");
             List<String> sqls = jsonStringArray(body, "sqls");
 
-            try (Connection conn = openConn(jdbcUrl, driverClass, user, pass);
-                 Statement st = conn.createStatement()) {
+            try (PooledConnection lease = pool.borrow(jdbcUrl, driverClass, user, pass);
+                 Statement st = lease.conn().createStatement()) {
                 for (String s : sqls) {
                     if (s != null && !s.isBlank()) {
                         st.execute(s);
@@ -175,6 +267,8 @@ public final class AddaxJdbcBridge {
                 }
             }
             respond(ex, 200, "{\"ok\":true}");
+        } catch (PoolExhaustedException e) {
+            respond(ex, 429, e.getMessage());
         } catch (Exception e) {
             respond(ex, 500, e.toString());
         }
@@ -194,7 +288,8 @@ public final class AddaxJdbcBridge {
             String sql = "INSERT INTO " + table + " (" + String.join(",", cols) + ") VALUES (" + placeholders + ")";
             List<List<Object>> rows = parseRows(body);
 
-            try (Connection conn = openConn(jdbcUrl, driverClass, user, pass)) {
+            try (PooledConnection lease = pool.borrow(jdbcUrl, driverClass, user, pass)) {
+                Connection conn = lease.conn();
                 conn.setAutoCommit(false);
                 try (PreparedStatement ps = conn.prepareStatement(sql)) {
                     for (List<Object> row : rows) {
@@ -206,13 +301,220 @@ public final class AddaxJdbcBridge {
                     ps.executeBatch();
                     conn.commit();
                 } catch (Exception e) {
-                    conn.rollback();
+                    try {
+                        conn.rollback();
+                    } catch (SQLException ignored) {
+                        lease.markBroken();
+                    }
                     throw e;
+                } finally {
+                    try {
+                        conn.setAutoCommit(true);
+                    } catch (SQLException ignored) {
+                        lease.markBroken();
+                    }
                 }
             }
             respond(ex, 200, "{\"written\":" + rows.size() + "}");
+        } catch (PoolExhaustedException e) {
+            respond(ex, 429, e.getMessage());
         } catch (Exception e) {
             respond(ex, 500, e.toString());
+        }
+    }
+
+    // ---- Zero-dependency per-datasource bounded JDBC connection pool ----
+
+    private static final class PoolExhaustedException extends RuntimeException {
+        PoolExhaustedException(String msg) { super(msg); }
+    }
+
+    private record PoolKey(String jdbcUrl, String driverClass, String username) {}
+
+    private static final class IdleEntry {
+        final Connection conn;
+        final long returnedAtNanos;
+
+        IdleEntry(Connection conn) {
+            this.conn = conn;
+            this.returnedAtNanos = System.nanoTime();
+        }
+    }
+
+    private static final class SubPool {
+        final Semaphore permits;
+        final ConcurrentLinkedDeque<IdleEntry> idle = new ConcurrentLinkedDeque<>();
+
+        SubPool(int maxSize) {
+            this.permits = new Semaphore(maxSize, true);
+        }
+    }
+
+    private static final class PooledConnection implements AutoCloseable {
+        private final BoundedJdbcPool owner;
+        private final PoolKey key;
+        private final SubPool sub;
+        private final Connection conn;
+        private boolean broken;
+        private boolean closed;
+
+        PooledConnection(BoundedJdbcPool owner, PoolKey key, SubPool sub, Connection conn) {
+            this.owner = owner;
+            this.key = key;
+            this.sub = sub;
+            this.conn = conn;
+        }
+
+        Connection conn() { return conn; }
+
+        void markBroken() { this.broken = true; }
+
+        @Override
+        public void close() {
+            if (closed) return;
+            closed = true;
+            owner.release(key, sub, conn, broken);
+        }
+    }
+
+    private static final class BoundedJdbcPool {
+        final int maxPoolSize;
+        final int maxTotalConns;
+        final long acquireTimeoutMs;
+        final long idleTimeoutNanos;
+        private final Semaphore globalPermits;
+        private final ConcurrentHashMap<PoolKey, SubPool> pools = new ConcurrentHashMap<>();
+        private final AtomicInteger activeConns = new AtomicInteger(0);
+
+        BoundedJdbcPool(int maxPoolSize, int maxTotalConns, long acquireTimeoutMs, long idleTimeoutSec) {
+            this.maxPoolSize = Math.max(1, maxPoolSize);
+            this.maxTotalConns = Math.max(this.maxPoolSize, maxTotalConns);
+            this.acquireTimeoutMs = Math.max(100, acquireTimeoutMs);
+            this.idleTimeoutNanos = TimeUnit.SECONDS.toNanos(Math.max(10, idleTimeoutSec));
+            this.globalPermits = new Semaphore(this.maxTotalConns, true);
+        }
+
+        PooledConnection borrow(String jdbcUrl, String driverClass, String user, String pass) throws Exception {
+            PoolKey key = new PoolKey(
+                    Objects.toString(jdbcUrl, ""),
+                    Objects.toString(driverClass, ""),
+                    Objects.toString(user, ""));
+            SubPool sub = pools.computeIfAbsent(key, k -> new SubPool(maxPoolSize));
+
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(acquireTimeoutMs);
+            if (!globalPermits.tryAcquire(acquireTimeoutMs, TimeUnit.MILLISECONDS)) {
+                throw new PoolExhaustedException("global JDBC connection pool exhausted (maxTotalConns=" + maxTotalConns + ")");
+            }
+            boolean gotSub = false;
+            try {
+                long remMs = Math.max(1, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
+                if (!sub.permits.tryAcquire(remMs, TimeUnit.MILLISECONDS)) {
+                    throw new PoolExhaustedException("datasource JDBC connection pool exhausted (maxPoolSize=" + maxPoolSize + ")");
+                }
+                gotSub = true;
+
+                Connection conn = takeValidIdle(sub);
+                if (conn == null) {
+                    if (driverClass != null && !driverClass.isBlank()) {
+                        Class.forName(driverClass);
+                    }
+                    conn = DriverManager.getConnection(jdbcUrl, user, pass);
+                }
+                activeConns.incrementAndGet();
+                return new PooledConnection(this, key, sub, conn);
+            } catch (Exception e) {
+                if (gotSub) sub.permits.release();
+                globalPermits.release();
+                throw e;
+            }
+        }
+
+        private Connection takeValidIdle(SubPool sub) {
+            long now = System.nanoTime();
+            long validateAfterNanos = TimeUnit.SECONDS.toNanos(30);
+            IdleEntry entry;
+            while ((entry = sub.idle.pollFirst()) != null) {
+                Connection c = entry.conn;
+                try {
+                    if (c.isClosed()) {
+                        continue;
+                    }
+                    if ((now - entry.returnedAtNanos) > idleTimeoutNanos) {
+                        closeQuietly(c);
+                        continue;
+                    }
+                    if ((now - entry.returnedAtNanos) > validateAfterNanos && !c.isValid(2)) {
+                        closeQuietly(c);
+                        continue;
+                    }
+                    return c;
+                } catch (SQLException ignored) {
+                    closeQuietly(c);
+                }
+            }
+            return null;
+        }
+
+        void release(PoolKey key, SubPool sub, Connection conn, boolean broken) {
+            try {
+                boolean reusable = !broken;
+                if (reusable) {
+                    try {
+                        reusable = !conn.isClosed() && conn.getAutoCommit();
+                    } catch (SQLException ignored) {
+                        reusable = false;
+                    }
+                }
+                if (reusable && sub.idle.size() < maxPoolSize) {
+                    sub.idle.offerFirst(new IdleEntry(conn));
+                } else {
+                    closeQuietly(conn);
+                }
+            } finally {
+                activeConns.decrementAndGet();
+                sub.permits.release();
+                globalPermits.release();
+            }
+        }
+
+        void evictIdle() {
+            long now = System.nanoTime();
+            for (SubPool sub : pools.values()) {
+                IdleEntry tail;
+                while ((tail = sub.idle.peekLast()) != null && (now - tail.returnedAtNanos) > idleTimeoutNanos) {
+                    if (sub.idle.remove(tail)) {
+                        closeQuietly(tail.conn);
+                    }
+                }
+            }
+        }
+
+        void closeAll() {
+            for (SubPool sub : pools.values()) {
+                IdleEntry entry;
+                while ((entry = sub.idle.pollFirst()) != null) {
+                    closeQuietly(entry.conn);
+                }
+            }
+            pools.clear();
+        }
+
+        int activeCount() { return activeConns.get(); }
+
+        int idleCount() {
+            int total = 0;
+            for (SubPool sub : pools.values()) {
+                total += sub.idle.size();
+            }
+            return total;
+        }
+
+        int poolCount() { return pools.size(); }
+
+        private static void closeQuietly(Connection c) {
+            if (c != null) {
+                try { c.close(); } catch (SQLException ignored) { }
+            }
         }
     }
 
@@ -281,6 +583,25 @@ public final class AddaxJdbcBridge {
             }
         }
         return "";
+    }
+
+    private static int jsonInt(String json, String key, int defVal) {
+        String needle = "\"" + key + "\"";
+        int idx = json.indexOf(needle);
+        if (idx < 0) return defVal;
+        int colon = json.indexOf(':', idx + needle.length());
+        if (colon < 0) return defVal;
+        int i = colon + 1;
+        while (i < json.length() && Character.isWhitespace(json.charAt(i))) i++;
+        int start = i;
+        if (i < json.length() && json.charAt(i) == '-') i++;
+        while (i < json.length() && Character.isDigit(json.charAt(i))) i++;
+        if (i == start) return defVal;
+        try {
+            return Integer.parseInt(json.substring(start, i));
+        } catch (NumberFormatException e) {
+            return defVal;
+        }
     }
 
     private static List<String> jsonStringArray(String json, String key) {
@@ -378,9 +699,9 @@ public final class AddaxJdbcBridge {
     }
 
     private record DriverShim(Driver delegate) implements Driver {
-        @Override public Connection connect(String u, Properties p) throws java.sql.SQLException { return delegate.connect(u, p); }
-        @Override public boolean acceptsURL(String u) throws java.sql.SQLException { return delegate.acceptsURL(u); }
-        @Override public DriverPropertyInfo[] getPropertyInfo(String u, Properties p) throws java.sql.SQLException { return delegate.getPropertyInfo(u, p); }
+        @Override public Connection connect(String u, Properties p) throws SQLException { return delegate.connect(u, p); }
+        @Override public boolean acceptsURL(String u) throws SQLException { return delegate.acceptsURL(u); }
+        @Override public DriverPropertyInfo[] getPropertyInfo(String u, Properties p) throws SQLException { return delegate.getPropertyInfo(u, p); }
         @Override public int getMajorVersion() { return delegate.getMajorVersion(); }
         @Override public int getMinorVersion() { return delegate.getMinorVersion(); }
         @Override public boolean jdbcCompliant() { return delegate.jdbcCompliant(); }

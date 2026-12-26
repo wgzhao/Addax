@@ -11,12 +11,26 @@ mkdir -p drivers
 cp /path/to/DmJdbcDriver18.jar drivers/
 ```
 
-2. Compile and start the shared daemon (requires JDK 21+):
+2. Compile and start the shared daemon (requires JDK 17+; optional because `addax` can also auto-start it on demand for local endpoints):
 
 ```bash
 javac AddaxJdbcBridge.java
-java AddaxJdbcBridge --host 127.0.0.1 --port 17654 --drivers-dir ./drivers
+java AddaxJdbcBridge \
+  --host 127.0.0.1 \
+  --port 17654 \
+  --drivers-dir ./drivers \
+  --max-pool-size 16 \
+  --max-total-conns 64 \
+  --acquire-timeout-ms 30000 \
+  --idle-timeout-sec 300 \
+  --idle-exit-sec 0
 ```
+
+### On-Demand Auto-Start & Connection Pooling
+
+- **Per-datasource bounded pool & throttling**: Each `(jdbcUrl, driverClass, username)` gets a fair bounded connection pool (`--max-pool-size`, default `16`) capped by a global limit (`--max-total-conns`, default `64`). Exhausted pools return HTTP `429` after `--acquire-timeout-ms`, and the Go client automatically retries with exponential backoff.
+- **On-demand auto-start**: When `bridgeEndpoint` points to localhost (`127.0.0.1` / `localhost`) and `/health` is unreachable, `addax` coordinates via a cross-process lock file to launch a single shared `AddaxJdbcBridge` daemon (with `--idle-exit-sec 600` by default). Disable with `"autoStartBridge": false` or `ADDAX_JDBC_BRIDGE_AUTOSTART=0`.
+- **Health metrics**: `GET /health` reports `activeConns`, `idleConns`, `pools`, `maxPoolSize`, and `maxTotalConns`.
 
 3. Run `addax` using `jdbcbridgereader`/`jdbcbridgewriter` or transparent aliases (`dmreader`, `kingbasereader`, `db2reader`, `sybasereader`, `oceanbasereader`, `rdbmsreader`, etc.):
 
