@@ -1,0 +1,103 @@
+GO        ?= $(shell command -v go 2>/dev/null || echo /usr/local/go/bin/go)
+GOFMT     ?= $(shell command -v gofmt 2>/dev/null || echo /usr/local/go/bin/gofmt)
+
+GOOS      ?= $(shell $(GO) env GOOS)
+GOARCH    ?= $(shell $(GO) env GOARCH)
+CGO_ENABLED ?= 0
+
+VERSION   ?= $(patsubst v%,%,$(shell git describe --tags --exact-match 2>/dev/null || echo next-dev))
+COMMIT    ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+
+PREFIX    ?= /opt/app/addax
+BIN_DIR   := bin
+DIST_DIR  := dist
+
+BIN_EXT   := $(if $(filter windows,$(GOOS)),.exe,)
+LDFLAGS   := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.buildDate=$(BUILD_DATE)
+
+.PHONY: all build build-linux test check install dist dist-linux clean help
+
+all: build
+
+## build: Compile native binary into bin/addax
+build:
+	@mkdir -p $(BIN_DIR)
+	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/addax$(BIN_EXT) ./cmd/addax
+
+## build-linux: Cross-compile static Linux amd64 binary into bin/addax-linux
+build-linux:
+	@mkdir -p $(BIN_DIR)
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/addax-linux ./cmd/addax
+
+## test: Run unit tests across all packages
+test:
+	$(GO) test ./...
+
+## check: Run gofmt check, go vet, and race-enabled unit tests
+check:
+	@unformatted=$$($(GOFMT) -l cmd internal); \
+	if [ -n "$$unformatted" ]; then \
+		echo "Files not formatted with gofmt:"; \
+		echo "$$unformatted"; \
+		exit 1; \
+	fi
+	$(GO) vet ./...
+	$(GO) test -race ./...
+
+## install: Build and install Addax layout into PREFIX (default: /opt/app/addax)
+install: build
+	@mkdir -p "$(PREFIX)/bin" "$(PREFIX)/conf" "$(PREFIX)/job"
+	install -m 0755 $(BIN_DIR)/addax$(BIN_EXT) "$(PREFIX)/bin/addax$(BIN_EXT)"
+	@if [ "$(GOOS)" != "windows" ]; then \
+		install -m 0755 scripts/addax.sh "$(PREFIX)/bin/addax.sh"; \
+	fi
+	@if [ -f "$(PREFIX)/conf/core.json" ]; then \
+		echo "Preserving existing $(PREFIX)/conf/core.json (new default saved to conf/core.json.default)"; \
+		install -m 0644 conf/core.json "$(PREFIX)/conf/core.json.default"; \
+	else \
+		install -m 0644 conf/core.json "$(PREFIX)/conf/core.json"; \
+	fi
+	install -m 0644 job/job.json "$(PREFIX)/job/job.json"
+	install -m 0644 LICENSE README.md "$(PREFIX)/"
+	@echo "Installed Addax $(VERSION) to $(PREFIX)"
+
+## dist: Package static release archive into dist/ (override GOOS/GOARCH/VERSION as needed)
+dist:
+	@stage="$(DIST_DIR)/addax-$(VERSION)"; \
+	archive="addax-$(VERSION)-$(GOOS)-$(GOARCH)"; \
+	rm -rf "$$stage"; \
+	mkdir -p "$$stage/bin" "$$stage/conf" "$$stage/job"; \
+	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o "$$stage/bin/addax$(BIN_EXT)" ./cmd/addax; \
+	if [ "$(GOOS)" != "windows" ]; then \
+		install -m 0755 scripts/addax.sh "$$stage/bin/addax.sh"; \
+	fi; \
+	install -m 0644 conf/core.json "$$stage/conf/core.json"; \
+	install -m 0644 job/job.json "$$stage/job/job.json"; \
+	install -m 0644 LICENSE README.md "$$stage/"; \
+	if [ "$(GOOS)" = "windows" ]; then \
+		(cd $(DIST_DIR) && rm -f "$$archive.zip" && zip -rq "$$archive.zip" "addax-$(VERSION)"); \
+		out="$(DIST_DIR)/$$archive.zip"; \
+	else \
+		tar -C $(DIST_DIR) -czf "$(DIST_DIR)/$$archive.tar.gz" "addax-$(VERSION)"; \
+		out="$(DIST_DIR)/$$archive.tar.gz"; \
+	fi; \
+	rm -rf "$$stage"; \
+	if command -v sha256sum >/dev/null 2>&1; then \
+		(cd $(DIST_DIR) && sha256sum "$$(basename "$$out")" > "$$(basename "$$out").sha256"); \
+	else \
+		(cd $(DIST_DIR) && shasum -a 256 "$$(basename "$$out")" > "$$(basename "$$out").sha256"); \
+	fi; \
+	ls -lh "$$out" "$$out.sha256"
+
+## dist-linux: Shortcut to package static Linux amd64 tar.gz for server deployment
+dist-linux:
+	$(MAKE) dist GOOS=linux GOARCH=amd64
+
+## clean: Remove build and packaging outputs
+clean:
+	rm -rf $(BIN_DIR) $(DIST_DIR) target
+
+## help: Show available make targets
+help:
+	@grep -E '^## ' $(MAKEFILE_LIST) | sed 's/^## //' | awk '{idx=index($$0, ": "); printf "  %-14s %s\n", substr($$0, 1, idx-1), substr($$0, idx+2)}'

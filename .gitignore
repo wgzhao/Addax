@@ -9,6 +9,8 @@
 
 # Go build outputs & local checkpoint states
 bin/
+dist/
+target/
 *.state.json
 *.log
 
