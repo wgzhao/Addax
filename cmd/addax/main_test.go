@@ -154,4 +154,34 @@ func TestCLIJobLogFilePersistence(t *testing.T) {
 	if _, err := os.Stat(disabledDir); !os.IsNotExist(err) {
 		t.Fatalf("expected %s not to be created when --no-log-file is set", disabledDir)
 	}
+
+	// Verify -L debug emits DEBUG diagnostics.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI([]string{"-L", "debug", "--no-log-file", jobPath}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("-L debug exited %d: %s", code, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "DEBUG") || !strings.Contains(errBuf.String(), "starting split=") {
+		t.Fatalf("-L debug missing DEBUG diagnostics:\n%s", errBuf.String())
+	}
+
+	// Verify -L error suppresses INFO output on successful run.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI([]string{"-L", "error", "--no-log-file", jobPath}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("-L error exited %d: %s", code, errBuf.String())
+	}
+	if strings.Contains(errBuf.String(), "INFO") {
+		t.Fatalf("-L error unexpectedly emitted INFO logs:\n%s", errBuf.String())
+	}
+
+	// Verify invalid -L fails fast with exit code 2.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI([]string{"-L", "verbose", "--no-log-file", jobPath}, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("invalid -L exited %d, want 2", code)
+	}
 }

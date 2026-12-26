@@ -66,9 +66,12 @@ func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
 		reportInterval = fs.Int("report-interval", 0, "progress report interval in ms (-1 disables, 0 uses config)")
 		logDir         = fs.String("log-dir", "", "directory for job log files (default: <addax_home>/log or ./log; 'none' disables)")
 		noLogFile      = fs.Bool("no-log-file", false, "disable writing job logs to a file")
+		logLevelStr    string
 		params         stringSliceFlag
 		defines        stringSliceFlag
 	)
+	fs.StringVar(&logLevelStr, "log-level", "", "log level: debug, info, warn, error, off (default: info)")
+	fs.StringVar(&logLevelStr, "L", "", "shorthand for --log-level")
 	fs.Var(&params, "p", `job parameters, e.g. -p "-Ddt=20260101 -Denv=prod" or -p k=v (repeatable)`)
 	fs.Var(&params, "params", "alias for -p")
 	fs.Var(&defines, "D", "define a job variable as key=value (repeatable)")
@@ -180,6 +183,15 @@ func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
 		reportDur = time.Duration(cfg.ReportInterval) * time.Millisecond
 	}
 
+	if strings.TrimSpace(logLevelStr) == "" {
+		logLevelStr = os.Getenv("ADDAX_LOG_LEVEL")
+	}
+	logLevel, err := engine.ParseLogLevel(logLevelStr)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 2
+	}
+
 	logOut := stderr
 	explicitLogDir := strings.TrimSpace(*logDir) != ""
 	logFile, logPath, logErr := openJobLogFile(*logDir, jobPath, *noLogFile)
@@ -188,14 +200,18 @@ func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "ERROR: %v\n", logErr)
 			return 1
 		}
-		fmt.Fprintf(stderr, "%s WARN  log        - %v (continuing with console output only)\n",
-			time.Now().Format("2006-01-02 15:04:05.000"), logErr)
+		if logLevel <= engine.LevelWarn {
+			fmt.Fprintf(stderr, "%s WARN  log        - %v (continuing with console output only)\n",
+				time.Now().Format("2006-01-02 15:04:05.000"), logErr)
+		}
 	}
 	if logFile != nil {
 		defer logFile.Close()
 		logOut = io.MultiWriter(stderr, logFile)
-		fmt.Fprintf(logOut, "%s INFO  log        - writing job log to %s\n",
-			time.Now().Format("2006-01-02 15:04:05.000"), logPath)
+		if logLevel <= engine.LevelInfo {
+			fmt.Fprintf(logOut, "%s INFO  log        - writing job log to %s\n",
+				time.Now().Format("2006-01-02 15:04:05.000"), logPath)
+		}
 	}
 
 	_, err = engine.Run(ctx, cfg, engine.Options{
@@ -208,6 +224,7 @@ func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
 		MaxMemoryMB:      cfg.MaxMemoryMB,
 		ReportInterval:   reportDur,
 		LogWriter:        logOut,
+		LogLevel:         logLevel,
 	})
 	if err != nil {
 		fmt.Fprintf(logOut, "JOB FAILED: %v\n", err)

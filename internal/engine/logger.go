@@ -3,9 +3,57 @@ package engine
 import (
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 )
+
+// LogLevel controls runtime log verbosity. Zero value is LevelInfo so
+// engine.Options{} defaults to INFO without extra initialization.
+type LogLevel int
+
+const (
+	LevelDebug LogLevel = -1
+	LevelInfo  LogLevel = 0
+	LevelWarn  LogLevel = 1
+	LevelError LogLevel = 2
+	LevelOff   LogLevel = 3
+)
+
+func (l LogLevel) String() string {
+	switch l {
+	case LevelDebug:
+		return "debug"
+	case LevelInfo:
+		return "info"
+	case LevelWarn:
+		return "warn"
+	case LevelError:
+		return "error"
+	case LevelOff:
+		return "off"
+	default:
+		return "info"
+	}
+}
+
+// ParseLogLevel parses a case-insensitive log level string. Empty string defaults to LevelInfo.
+func ParseLogLevel(s string) (LogLevel, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "info":
+		return LevelInfo, nil
+	case "debug", "trace", "all":
+		return LevelDebug, nil
+	case "warn", "warning":
+		return LevelWarn, nil
+	case "error":
+		return LevelError, nil
+	case "off", "none":
+		return LevelOff, nil
+	default:
+		return LevelInfo, fmt.Errorf("unsupported log level %q (supported: debug, info, warn, error, off)", s)
+	}
+}
 
 const addaxBanner = `
   ___      _     _            
@@ -20,34 +68,43 @@ const addaxBanner = `
 type jobLogger struct {
 	mu    sync.Mutex
 	w     io.Writer
+	level LogLevel
 	quiet bool
 }
 
-func newJobLogger(w io.Writer, quiet bool) *jobLogger {
-	return &jobLogger{w: w, quiet: quiet}
+func newJobLogger(w io.Writer, level LogLevel, quiet bool) *jobLogger {
+	return &jobLogger{w: w, level: level, quiet: quiet}
 }
 
-func (l *jobLogger) logf(level, component, format string, args ...any) {
-	if l == nil || l.quiet || l.w == nil {
+func (l *jobLogger) Enabled(lvl LogLevel) bool {
+	return l != nil && !l.quiet && l.w != nil && lvl >= l.level
+}
+
+func (l *jobLogger) logf(lvl LogLevel, label, component, format string, args ...any) {
+	if !l.Enabled(lvl) {
 		return
 	}
 	msg := fmt.Sprintf(format, args...)
 	ts := time.Now().Format("2006-01-02 15:04:05.000")
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	fmt.Fprintf(l.w, "%s %-5s %-10s - %s\n", ts, level, component, msg)
+	fmt.Fprintf(l.w, "%s %-5s %-10s - %s\n", ts, label, component, msg)
+}
+
+func (l *jobLogger) Debug(component, format string, args ...any) {
+	l.logf(LevelDebug, "DEBUG", component, format, args...)
 }
 
 func (l *jobLogger) Info(component, format string, args ...any) {
-	l.logf("INFO", component, format, args...)
+	l.logf(LevelInfo, "INFO", component, format, args...)
 }
 
 func (l *jobLogger) Warn(component, format string, args ...any) {
-	l.logf("WARN", component, format, args...)
+	l.logf(LevelWarn, "WARN", component, format, args...)
 }
 
 func (l *jobLogger) Error(component, format string, args ...any) {
-	l.logf("ERROR", component, format, args...)
+	l.logf(LevelError, "ERROR", component, format, args...)
 }
 
 func (l *jobLogger) PrintBanner(version string) {

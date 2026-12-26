@@ -7,9 +7,9 @@
 #   -p / --params <args>   forwarded directly to `addax -p` (no shell eval)
 #   -v / --version         forwarded to `addax --version`
 #   -j / --jvm <opts>      ignored (Go engine has no JVM)
-#   -d / --debug           ignored
-#   -l / --logdir <dir>    ignored (Go engine logs to stderr)
-#   -L / --loglevel <lvl>  ignored
+#   -d / --debug           mapped to `addax -L debug`
+#   -l / --logdir <dir>    mapped to `addax --log-dir <dir>`
+#   -L / --loglevel <lvl>  mapped to `addax -L <lvl>`
 #   gen -l [...]           mapped to `addax --list-plugins`
 # All other flags and arguments are passed through unchanged to `addax`.
 
@@ -52,15 +52,34 @@ while [ "$1" != "__ADDAX_END__" ]; do
     arg="$1"
     shift
     case "$arg" in
-        -j|--jvm|-l|--logdir|-L|--loglevel)
-            # Consume deprecated option and its value.
+        -j|--jvm)
+            # Consume deprecated JVM option and its value.
             if [ "$1" != "__ADDAX_END__" ]; then
                 shift
             fi
             ;;
-        -j*|--jvm=*|--logdir=*|--loglevel=*)
+        -j*|--jvm=*)
+            ;;
+        -l|--logdir)
+            if [ "$1" != "__ADDAX_END__" ]; then
+                set -- "$@" "--log-dir" "$1"
+                shift
+            fi
+            ;;
+        --logdir=*)
+            set -- "$@" "--log-dir" "${arg#--logdir=}"
+            ;;
+        -L|--loglevel)
+            if [ "$1" != "__ADDAX_END__" ]; then
+                set -- "$@" "-L" "$1"
+                shift
+            fi
+            ;;
+        --loglevel=*)
+            set -- "$@" "-L" "${arg#--loglevel=}"
             ;;
         -d|--debug)
+            set -- "$@" "-L" "debug"
             ;;
         -p|--params)
             if [ "$1" != "__ADDAX_END__" ]; then

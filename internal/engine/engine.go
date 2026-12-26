@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,6 +31,7 @@ type Options struct {
 	// Zero inherits cfg.ReportInterval; negative disables periodic reporting.
 	ReportInterval time.Duration
 	LogWriter      io.Writer
+	LogLevel       LogLevel
 	Quiet          bool
 }
 
@@ -245,7 +247,7 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 	if logOut == nil {
 		logOut = os.Stderr
 	}
-	logger := newJobLogger(logOut, opts.Quiet)
+	logger := newJobLogger(logOut, opts.LogLevel, opts.Quiet)
 	logger.PrintBanner(opts.Version)
 	logger.PrintRedactedJob(config.RedactedJSON(cfg))
 	logger.Info("engine", "starting job=%s reader=%s writer=%s channel=%d batchSize=%d maxMemory=%dMB",
@@ -331,10 +333,22 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 
 	logger.Info("plan", "columns=%d splits=%d pending=%d skipped=%d resumed=%v",
 		len(schema.Fields), len(splits), len(pendingRecords), len(splits)-len(pendingRecords), resumed)
+	if logger.Enabled(LevelDebug) {
+		colDescs := make([]string, len(schema.Fields))
+		for i, f := range schema.Fields {
+			colDescs[i] = fmt.Sprintf("[%d]%s:%s", i, f.Name, f.Type.String())
+		}
+		logger.Debug("schema", "%s", strings.Join(colDescs, ", "))
+		for i, sp := range splits {
+			logger.Debug("plan", "split[%d] id=%s payload=%s", i, sp.ID, string(sp.Payload))
+		}
+	}
 
+	prepStart := time.Now()
 	if err := writer.Prepare(ctx, schema); err != nil {
 		return nil, fmt.Errorf("prepare writer %s: %w", content.Writer.Name, err)
 	}
+	logger.Debug("writer", "prepare completed in %s", time.Since(prepStart).Round(time.Millisecond))
 
 	// Size the bounded batch pool from concurrency and optional MaxMemoryMB cap.
 	poolSlots := concurrency * 4
@@ -350,6 +364,8 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 		}
 	}
 	pool := columnar.NewBoundedPool(schema, poolSlots, opts.BatchSize)
+	logger.Debug("engine", "initialized poolSlots=%d batchSize=%d maxMemory=%dMB workers=%d",
+		poolSlots, opts.BatchSize, opts.MaxMemoryMB, min(concurrency, len(pendingRecords)))
 	limiter := newSpeedLimiter(cfg.Job.Setting.Speed.Byte, cfg.Job.Setting.Speed.Record)
 	errTracker := newErrorTracker(cfg.Job.Setting.ErrorLimit)
 
@@ -441,11 +457,15 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 				if runCtx.Err() != nil {
 					return
 				}
+				splitStart := time.Now()
+				logger.Debug("split", "starting split=%s", sp.ID)
 				rows, bytes, err := executeSplit(runCtx, sp, reader, writer, pool, limiter, errTracker, txChain, &counters)
 				if err != nil {
 					setErr(fmt.Errorf("split %s failed: %w", sp.ID, err))
 					return
 				}
+				logger.Debug("split", "finished split=%s rows=%d bytes=%d took=%s",
+					sp.ID, rows, bytes, time.Since(splitStart).Round(time.Millisecond))
 				if err := store.MarkCommitted(sp.ID, rows, bytes); err != nil {
 					setErr(fmt.Errorf("checkpoint split %s: %w", sp.ID, err))
 					return
