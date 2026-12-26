@@ -288,8 +288,9 @@ github.com/twpayne/go-geom v1.6.1 h1:iLE+Opv0Ihm/ABIcvQFGIiFBXd76oBIar9drAwHFhR4
 github.com/twpayne/go-geom v1.6.1/go.mod h1:Kr+Nly6BswFsKM5sd31YaoWS5PeDDH2NftJTK7Gd028=
 github.com/wgzhao/hive-go v0.8.1 h1:OD7baWZpZi2ORKBUMP3ugyRlnB9qHt7tPboAAcGtjAM=
 github.com/wgzhao/hive-go v0.8.1/go.mod h1:Rni/hikaH/Or3zOVf/pb0v6IZKWkC9yErg8VUJdRIOs=
-github.com/wgzhao/orc-go v0.2.0 h1:l6p4+XdIfFOkn+b2agQRJzS+W2UUCxsr87Bx5aKWsZY=
 github.com/wgzhao/orc-go v0.2.0/go.mod h1:lPuaaTWUm98NxY0sc0sX3F2+gxxpFZ+nlJ82MS0Qiyk=
+github.com/wgzhao/orc-go v0.2.1-0.20261226111834-434b288948be h1:tRIaKH2WFg16PTsP14E2Y7xgx1oxndbq9FMoPABZwZE=
+github.com/wgzhao/orc-go v0.2.1-0.20261226111834-434b288948be/go.mod h1:lPuaaTWUm98NxY0sc0sX3F2+gxxpFZ+nlJ82MS0Qiyk=
 github.com/xdg-go/scram v1.4.0 h1:3/wY9vMc786lAsuowR1CGxl0oVQDUWnCliDnWKhiZJs=
 github.com/xdg-go/scram v1.4.0/go.mod h1:rWC+ac5XyfRhG8rI7Css3P9K+/sjzldRjM9PI7VPlNM=
 github.com/xdg-go/stringprep v1.0.4 h1:XLI/Ng3O1Atzq0oBs3TWm+5ZVgkq2aqdlvP9JtoZ6c8=
