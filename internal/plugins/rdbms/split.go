@@ -19,12 +19,13 @@ func (r *Reader) planSplitsForTable(
 	db *sql.DB,
 	quotedTable string,
 	selectExpr string,
+	splitPk string,
 	targetSplits int,
 ) ([]string, bool, error) {
 	if targetSplits <= 1 {
 		return nil, false, nil
 	}
-	pk := r.dialect.QuoteIdent(r.param.SplitPk)
+	pk := r.dialect.QuoteIdent(splitPk)
 	pkType := r.probeSplitPkType(ctx, db, quotedTable, pk)
 
 	mode := strings.ToLower(strings.TrimSpace(r.param.SplitMode))

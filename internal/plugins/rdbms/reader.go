@@ -208,8 +208,12 @@ func (r *Reader) Plan(concurrency int) ([]spi.Split, error) {
 			selectExpr := strings.Join(r.selects, ", ")
 			for _, table := range conn.Table {
 				quotedTable := r.dialect.QuoteIdent(table)
-				if strings.TrimSpace(r.param.SplitPk) != "" && concurrency > 1 {
-					rangeQueries, ok, err := r.planSplitsForTable(ctx, db, quotedTable, selectExpr, concurrency*splitsPerCh)
+				splitPk := strings.TrimSpace(r.param.SplitPk)
+				if splitPk == "" && (r.param.AutoPk || r.param.AutoKey) && concurrency > 1 {
+					splitPk = r.detectPrimaryKey(ctx, db, table)
+				}
+				if splitPk != "" && concurrency > 1 {
+					rangeQueries, ok, err := r.planSplitsForTable(ctx, db, quotedTable, selectExpr, splitPk, concurrency*splitsPerCh)
 					if err != nil {
 						return nil, err
 					}

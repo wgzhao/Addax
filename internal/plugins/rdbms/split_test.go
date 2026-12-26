@@ -150,3 +150,122 @@ func TestSplitPkStringDateSkewAndMultiDB(t *testing.T) {
 		})
 	}
 }
+
+func TestAutoPkDetectionAndSplitting(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "autopk.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// 1. Single integer PK table.
+	// 2. Composite PK table (should NOT split on composite PK).
+	// 3. Text PK + integer UNIQUE index (should prefer integer UNIQUE key).
+	// 4. Second table with different PK name (order_id) for multi-table autoPk.
+	stmts := []string{
+		`CREATE TABLE t_single_pk (id INTEGER PRIMARY KEY, name TEXT)`,
+		`CREATE TABLE t_comp_pk (a INTEGER, b INTEGER, val TEXT, PRIMARY KEY (a, b))`,
+		`CREATE TABLE t_multi_cand (uuid TEXT PRIMARY KEY, seq_no INTEGER UNIQUE, note TEXT)`,
+		`CREATE TABLE t_orders (order_id INTEGER PRIMARY KEY, name TEXT)`,
+	}
+	for _, s := range stmts {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatalf("exec %q: %v", s, err)
+		}
+	}
+	for i := 1; i <= 20; i++ {
+		if _, err := db.Exec(`INSERT INTO t_single_pk VALUES (?, ?)`, i, fmt.Sprintf("u%d", i)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO t_comp_pk VALUES (?, ?, ?)`, i, i*10, "v"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO t_multi_cand VALUES (?, ?, ?)`, fmt.Sprintf("uuid-%03d", i), i*100, "n"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO t_orders VALUES (?, ?)`, i+1000, fmt.Sprintf("o%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runCase := func(t *testing.T, param map[string]any, wantRows, minSplits, maxSplits int) string {
+		t.Helper()
+		raw, _ := json.Marshal(param)
+		r := rdbms.NewReader(&sqlite.Dialect{})
+		if err := r.Init(raw); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		defer r.Close()
+		splits, err := r.Plan(4)
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		if len(splits) < minSplits || (maxSplits > 0 && len(splits) > maxSplits) {
+			t.Fatalf("got %d splits, want [%d, %d]", len(splits), minSplits, maxSplits)
+		}
+		pool := columnar.NewBoundedPool(r.Schema(), 4, 16)
+		col := &rowCollector{pool: pool}
+		for _, sp := range splits {
+			if err := r.ReadSplit(context.Background(), sp, pool, col); err != nil {
+				t.Fatalf("ReadSplit %s: %v", sp.ID, err)
+			}
+		}
+		if col.rows != wantRows {
+			t.Fatalf("rows = %d, want %d", col.rows, wantRows)
+		}
+		return string(splits[0].Payload)
+	}
+
+	t.Run("autoPk single integer PK", func(t *testing.T) {
+		p := runCase(t, map[string]any{
+			"column":     []string{"id", "name"},
+			"autoPk":     true,
+			"connection": []map[string]any{{"jdbcUrl": []string{"jdbc:sqlite:" + dbPath}, "table": []string{"t_single_pk"}}},
+		}, 20, 4, 0)
+		if !containsStr(p, `WHERE \"id\"`) {
+			t.Fatalf("expected split query to use id, got %s", p)
+		}
+	})
+
+	t.Run("autoPk skips composite PK", func(t *testing.T) {
+		runCase(t, map[string]any{
+			"column":     []string{"a", "b", "val"},
+			"autoPk":     true,
+			"connection": []map[string]any{{"jdbcUrl": []string{"jdbc:sqlite:" + dbPath}, "table": []string{"t_comp_pk"}}},
+		}, 20, 1, 1)
+	})
+
+	t.Run("autoKey alias prefers numeric unique over text PK", func(t *testing.T) {
+		p := runCase(t, map[string]any{
+			"column":     []string{"uuid", "seq_no", "note"},
+			"autoKey":    true,
+			"connection": []map[string]any{{"jdbcUrl": []string{"jdbc:sqlite:" + dbPath}, "table": []string{"t_multi_cand"}}},
+		}, 20, 4, 0)
+		if !containsStr(p, `WHERE \"seq_no\"`) {
+			t.Fatalf("expected numeric unique key seq_no to be chosen, got %s", p)
+		}
+	})
+
+	t.Run("autoPk per-table in multi-table job", func(t *testing.T) {
+		runCase(t, map[string]any{
+			"column":     []string{"*"},
+			"autoPk":     true,
+			"connection": []map[string]any{{"jdbcUrl": []string{"jdbc:sqlite:" + dbPath}, "table": []string{"t_single_pk", "t_orders"}}},
+		}, 40, 8, 0)
+	})
+}
+
+func containsStr(s, sub string) bool {
+	return len(sub) == 0 || (len(s) >= len(sub) && indexStr(s, sub) >= 0)
+}
+
+func indexStr(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
+}
