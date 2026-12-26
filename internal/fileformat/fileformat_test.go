@@ -124,7 +124,11 @@ func TestParquetRoundtripSnappyAndZstd(t *testing.T) {
 		if got.Columns[0].Int64s[0] != 1 || string(got.Columns[1].BytesAt(0)) != "北京_UTF8" || got.Columns[2].Float64s[0] != -3.25 || !got.Columns[3].Bools[0] {
 			t.Fatalf("Parquet(%s) row 0 mismatch", codec)
 		}
-		if !got.Columns[1].IsNull(1) || !got.Columns[2].IsNull(1) || !got.Columns[4].IsNull(1) {
+		if got.Columns[4].Int64s[0] != batch.Columns[4].Int64s[0] || got.Columns[5].Int64s[0] != batch.Columns[5].Int64s[0] {
+			t.Fatalf("Parquet(%s) row 0 temporal mismatch: dt=%d/%d ts=%d/%d",
+				codec, got.Columns[4].Int64s[0], batch.Columns[4].Int64s[0], got.Columns[5].Int64s[0], batch.Columns[5].Int64s[0])
+		}
+		if !got.Columns[1].IsNull(1) || !got.Columns[2].IsNull(1) || !got.Columns[4].IsNull(1) || !got.Columns[5].IsNull(1) {
 			t.Fatalf("Parquet(%s) row 1 NULL preservation failed", codec)
 		}
 	}

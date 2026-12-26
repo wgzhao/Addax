@@ -9,6 +9,7 @@ import (
 
 	"github.com/parquet-go/parquet-go"
 	"github.com/parquet-go/parquet-go/compress"
+	"github.com/parquet-go/parquet-go/deprecated"
 	"github.com/parquet-go/parquet-go/format"
 	"github.com/pierrec/lz4/v4"
 
@@ -68,12 +69,19 @@ func (w *ParquetWriter) WriteBatch(batch *columnar.Batch) error {
 			}
 			var v parquet.Value
 			switch col.Type {
-			case columnar.TypeLong, columnar.TypeTimestamp, columnar.TypeTimestampTZ:
+			case columnar.TypeLong:
 				v = parquet.Int64Value(col.Int64s[row])
+			case columnar.TypeTimestamp, columnar.TypeTimestampTZ:
+				// Write timestamps as INT96 for Hive 3.1 compatibility (Hive 3.1 rejects INT64
+				// TIMESTAMP_MICROS with ClassCastException: LongWritable -> TimestampWritableV2).
+				v = parquet.Int96Value(microsToInt96(col.Int64s[row]))
 			case columnar.TypeDate:
 				// Parquet DATE logical type stores days since 1970-01-01.
-				days := int32(col.Int64s[row] / 86_400_000_000)
-				v = parquet.Int32Value(days)
+				days := col.Int64s[row] / microsPerDay
+				if col.Int64s[row]%microsPerDay < 0 {
+					days--
+				}
+				v = parquet.Int32Value(int32(days))
 			case columnar.TypeDouble:
 				v = parquet.DoubleValue(col.Float64s[row])
 			case columnar.TypeBool:
@@ -203,7 +211,11 @@ func appendParquetValue(cv *columnar.ColumnVector, v parquet.Value) {
 			cv.AppendInt64(v.Int64())
 		}
 	case columnar.TypeTimestamp, columnar.TypeTimestampTZ:
-		cv.AppendInt64(v.Int64())
+		if v.Kind() == parquet.Int96 {
+			cv.AppendInt64(int96ToMicros(v.Int96()))
+		} else {
+			cv.AppendInt64(v.Int64())
+		}
 	case columnar.TypeDouble:
 		switch v.Kind() {
 		case parquet.Float:
@@ -255,7 +267,7 @@ func columnarToParquetSchema(schema *columnar.Schema) *parquet.Schema {
 		case columnar.TypeDate:
 			node = parquet.Leaf(noLengthType{parquet.Date().Type()})
 		case columnar.TypeTimestamp, columnar.TypeTimestampTZ:
-			node = parquet.Leaf(noLengthType{parquet.Timestamp(parquet.Microsecond).Type()})
+			node = parquet.Leaf(noLengthType{parquet.Int96Type})
 		case columnar.TypeBytes:
 			node = parquet.Leaf(parquet.ByteArrayType)
 		default:
@@ -293,6 +305,8 @@ func parquetFieldToDataType(f parquet.Field) columnar.DataType {
 	switch t.Kind() {
 	case parquet.Int32, parquet.Int64:
 		return columnar.TypeLong
+	case parquet.Int96:
+		return columnar.TypeTimestamp
 	case parquet.Float, parquet.Double:
 		return columnar.TypeDouble
 	case parquet.Boolean:
@@ -422,4 +436,30 @@ func (*hadoopLZ4Codec) Decode(dst, src []byte) ([]byte, error) {
 		}
 	}
 	return out, nil
+}
+
+const (
+	julianDayUnixEpoch = 2440588
+	microsPerDay       = 86_400_000_000
+)
+
+func microsToInt96(micros int64) deprecated.Int96 {
+	days := micros / microsPerDay
+	rem := micros % microsPerDay
+	if rem < 0 {
+		rem += microsPerDay
+		days--
+	}
+	nanos := uint64(rem) * 1000
+	return deprecated.Int96{
+		uint32(nanos),
+		uint32(nanos >> 32),
+		uint32(julianDayUnixEpoch + days),
+	}
+}
+
+func int96ToMicros(v deprecated.Int96) int64 {
+	nanos := uint64(v[0]) | (uint64(v[1]) << 32)
+	days := int64(v[2]) - julianDayUnixEpoch
+	return days*microsPerDay + int64(nanos/1000)
 }
