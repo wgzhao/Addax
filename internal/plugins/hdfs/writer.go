@@ -2,7 +2,6 @@ package hdfsplugin
 
 import (
 	"bufio"
-	"compress/gzip"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/fileformat"
 	"github.com/wgzhao/addax/internal/spi"
 )
 
@@ -23,21 +23,27 @@ func init() {
 }
 
 type writerRawParam struct {
-	DefaultFS      string            `json:"defaultFS"`
-	HdfsSitePath   string            `json:"hdfsSitePath"`
-	HadoopConfig   map[string]string `json:"hadoopConfig"`
-	Username       string            `json:"username"`
-	HadoopUser     string            `json:"hadoopUser"`
-	Path           string            `json:"path"`
-	FileName       string            `json:"fileName"`
-	FileType       string            `json:"fileType"`
-	WriteMode      string            `json:"writeMode"`
-	FieldDelimiter string            `json:"fieldDelimiter"`
-	NullFormat     *string           `json:"nullFormat"`
-	DateFormat     string            `json:"dateFormat"`
-	Format         string            `json:"format"`
-	Compress       string            `json:"compress"`
-	Header         []string          `json:"header"`
+	DefaultFS                string            `json:"defaultFS"`
+	HdfsSitePath             string            `json:"hdfsSitePath"`
+	HadoopConfig             map[string]string `json:"hadoopConfig"`
+	Username                 string            `json:"username"`
+	HadoopUser               string            `json:"hadoopUser"`
+	HaveKerberos             bool              `json:"haveKerberos"`
+	KerberosKeytabFilePath   string            `json:"kerberosKeytabFilePath"`
+	KerberosPrincipal        string            `json:"kerberosPrincipal"`
+	KerberosKrb5ConfPath     string            `json:"kerberosKrb5ConfPath"`
+	KerberosServicePrincipal string            `json:"kerberosServicePrincipal"`
+	KerberosCCachePath       string            `json:"kerberosCCachePath"`
+	Path                     string            `json:"path"`
+	FileName                 string            `json:"fileName"`
+	FileType                 string            `json:"fileType"`
+	WriteMode                string            `json:"writeMode"`
+	FieldDelimiter           string            `json:"fieldDelimiter"`
+	NullFormat               *string           `json:"nullFormat"`
+	DateFormat               string            `json:"dateFormat"`
+	Format                   string            `json:"format"`
+	Compress                 string            `json:"compress"`
+	Header                   []string          `json:"header"`
 }
 
 type Writer struct {
@@ -55,6 +61,7 @@ type Writer struct {
 	compress       string
 	headerLine     string
 	stagingDir     string
+	schema         *columnar.Schema
 }
 
 func (w *Writer) Init(raw json.RawMessage, jobID string) error {
@@ -71,6 +78,19 @@ func (w *Writer) Init(raw json.RawMessage, jobID string) error {
 	cfg, err := parseHDFSConfig(p.DefaultFS, user, p.HdfsSitePath, p.HadoopConfig)
 	if err != nil {
 		return fmt.Errorf("hdfswriter: %w", err)
+	}
+	if p.HaveKerberos {
+		cfg.Kerberos.Enabled = true
+		cfg.Kerberos.KeytabPath = p.KerberosKeytabFilePath
+		cfg.Kerberos.Principal = p.KerberosPrincipal
+		cfg.Kerberos.Krb5ConfPath = p.KerberosKrb5ConfPath
+		cfg.Kerberos.CCachePath = p.KerberosCCachePath
+		if strings.TrimSpace(p.KerberosServicePrincipal) != "" {
+			cfg.Kerberos.ServicePrincipal = resolveServicePrincipal(p.KerberosServicePrincipal, nil)
+		}
+		if err := cfg.Kerberos.validate(); err != nil {
+			return fmt.Errorf("hdfswriter: %w", err)
+		}
 	}
 	w.connCfg = cfg
 	if w.openFS == nil {
@@ -115,10 +135,11 @@ func (w *Writer) Init(raw json.RawMessage, jobID string) error {
 	}
 	w.dateLayout = javaDateFormatToGo(df)
 
-	w.compress = strings.ToLower(strings.TrimSpace(p.Compress))
-	if w.compress != "" && w.compress != "gzip" && w.compress != "gz" {
-		return fmt.Errorf("hdfswriter: unsupported compress %q (supported: gzip/gz)", p.Compress)
+	normComp, err := fileformat.NormalizeCompress(p.Compress)
+	if err != nil {
+		return fmt.Errorf("hdfswriter: %w", err)
 	}
+	w.compress = normComp
 	if len(p.Header) > 0 {
 		w.headerLine = strings.Join(p.Header, w.fieldDelimiter) + "\n"
 	}
@@ -140,19 +161,25 @@ func (w *Writer) ensureFS() (hdfsFS, error) {
 func (w *Writer) outputFileName(splitID string) string {
 	base := fmt.Sprintf("%s__%s", w.fileName, splitID)
 	if !strings.Contains(w.fileName, ".") {
-		if w.fileType == "CSV" {
+		switch w.fileType {
+		case "CSV":
 			base += ".csv"
-		} else {
+		case "PARQUET":
+			base += ".parquet"
+		case "ORC":
+			base += ".orc"
+		default:
 			base += ".txt"
 		}
 	}
-	if w.compress == "gzip" || w.compress == "gz" {
-		base += ".gz"
+	if w.fileType != "PARQUET" && w.fileType != "ORC" {
+		base += fileformat.CompressExt(w.compress)
 	}
 	return base
 }
 
-func (w *Writer) Prepare(_ context.Context, _ *columnar.Schema) error {
+func (w *Writer) Prepare(_ context.Context, schema *columnar.Schema) error {
+	w.schema = schema
 	fs, err := w.ensureFS()
 	if err != nil {
 		return fmt.Errorf("hdfswriter: %w", err)
@@ -199,16 +226,60 @@ func (w *Writer) OpenSplit(_ context.Context, splitID string) (spi.SplitWriter, 
 		return nil, fmt.Errorf("hdfswriter: create %s: %w", tmpPath, err)
 	}
 	bw := bufio.NewWriterSize(f, 256*1024)
+	if w.fileType == "PARQUET" {
+		pw, err := fileformat.NewParquetWriter(bw, w.schema, w.compress)
+		if err != nil {
+			_ = f.Close()
+			_ = fs.Remove(tmpPath)
+			return nil, fmt.Errorf("hdfswriter: %w", err)
+		}
+		return &splitWriter{
+			parent:    w,
+			fs:        fs,
+			file:      f,
+			bw:        bw,
+			pqWriter:  pw,
+			tmpPath:   tmpPath,
+			finalPath: finalPath,
+		}, nil
+	}
+	if w.fileType == "ORC" {
+		ow, err := fileformat.NewORCWriter(bw, w.schema, w.compress)
+		if err != nil {
+			_ = f.Close()
+			_ = fs.Remove(tmpPath)
+			return nil, fmt.Errorf("hdfswriter: %w", err)
+		}
+		return &splitWriter{
+			parent:    w,
+			fs:        fs,
+			file:      f,
+			bw:        bw,
+			orcWriter: ow,
+			tmpPath:   tmpPath,
+			finalPath: finalPath,
+		}, nil
+	}
+
 	var (
-		out io.Writer = bw
-		gz  *gzip.Writer
+		out  io.Writer = bw
+		comp io.WriteCloser
 	)
-	if w.compress == "gzip" || w.compress == "gz" {
-		gz = gzip.NewWriter(bw)
-		out = gz
+	if w.compress != "" {
+		cw, err := fileformat.WrapWriter(bw, w.compress)
+		if err != nil {
+			_ = f.Close()
+			_ = fs.Remove(tmpPath)
+			return nil, err
+		}
+		comp = cw
+		out = cw
 	}
 	if w.headerLine != "" {
 		if _, err := io.WriteString(out, w.headerLine); err != nil {
+			if comp != nil {
+				_ = comp.Close()
+			}
 			_ = f.Close()
 			_ = fs.Remove(tmpPath)
 			return nil, err
@@ -219,7 +290,7 @@ func (w *Writer) OpenSplit(_ context.Context, splitID string) (spi.SplitWriter, 
 		fs:        fs,
 		file:      f,
 		bw:        bw,
-		gz:        gz,
+		comp:      comp,
 		out:       out,
 		tmpPath:   tmpPath,
 		finalPath: finalPath,
@@ -258,7 +329,9 @@ type splitWriter struct {
 	fs        hdfsFS
 	file      io.WriteCloser
 	bw        *bufio.Writer
-	gz        *gzip.Writer
+	comp      io.WriteCloser
+	pqWriter  *fileformat.ParquetWriter
+	orcWriter *fileformat.ORCWriter
 	out       io.Writer
 	tmpPath   string
 	finalPath string
@@ -266,6 +339,12 @@ type splitWriter struct {
 }
 
 func (s *splitWriter) WriteBatch(_ context.Context, batch *columnar.Batch) error {
+	if s.pqWriter != nil {
+		return s.pqWriter.WriteBatch(batch)
+	}
+	if s.orcWriter != nil {
+		return s.orcWriter.WriteBatch(batch)
+	}
 	delim := s.parent.fieldDelimiter
 	nullFmt := s.parent.nullFormat
 	dateLayout := s.parent.dateLayout
@@ -290,8 +369,20 @@ func (s *splitWriter) WriteBatch(_ context.Context, batch *columnar.Batch) error
 }
 
 func (s *splitWriter) Commit(_ context.Context) error {
-	if s.gz != nil {
-		if err := s.gz.Close(); err != nil {
+	if s.pqWriter != nil {
+		if err := s.pqWriter.Close(); err != nil {
+			_ = s.file.Close()
+			return err
+		}
+	}
+	if s.orcWriter != nil {
+		if err := s.orcWriter.Close(); err != nil {
+			_ = s.file.Close()
+			return err
+		}
+	}
+	if s.comp != nil {
+		if err := s.comp.Close(); err != nil {
 			_ = s.file.Close()
 			return err
 		}
@@ -307,8 +398,14 @@ func (s *splitWriter) Commit(_ context.Context) error {
 }
 
 func (s *splitWriter) Abort(_ context.Context) error {
-	if s.gz != nil {
-		_ = s.gz.Close()
+	if s.pqWriter != nil {
+		_ = s.pqWriter.Close()
+	}
+	if s.orcWriter != nil {
+		_ = s.orcWriter.Close()
+	}
+	if s.comp != nil {
+		_ = s.comp.Close()
 	}
 	_ = s.file.Close()
 	if s.tmpPath != "" {

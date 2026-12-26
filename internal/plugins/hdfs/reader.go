@@ -3,7 +3,6 @@ package hdfsplugin
 import (
 	"bufio"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/csv"
 	"encoding/json"
@@ -15,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/fileformat"
 	"github.com/wgzhao/addax/internal/spi"
 )
 
@@ -25,19 +25,25 @@ func init() {
 }
 
 type readerRawParam struct {
-	DefaultFS      string            `json:"defaultFS"`
-	HdfsSitePath   string            `json:"hdfsSitePath"`
-	HadoopConfig   map[string]string `json:"hadoopConfig"`
-	Username       string            `json:"username"`
-	HadoopUser     string            `json:"hadoopUser"`
-	Path           json.RawMessage   `json:"path"`
-	FileType       string            `json:"fileType"`
-	FieldDelimiter string            `json:"fieldDelimiter"`
-	SkipHeader     bool              `json:"skipHeader"`
-	NullFormat     *string           `json:"nullFormat"`
-	Compress       string            `json:"compress"`
-	DateFormat     string            `json:"dateFormat"`
-	Column         []json.RawMessage `json:"column"`
+	DefaultFS                string            `json:"defaultFS"`
+	HdfsSitePath             string            `json:"hdfsSitePath"`
+	HadoopConfig             map[string]string `json:"hadoopConfig"`
+	Username                 string            `json:"username"`
+	HadoopUser               string            `json:"hadoopUser"`
+	HaveKerberos             bool              `json:"haveKerberos"`
+	KerberosKeytabFilePath   string            `json:"kerberosKeytabFilePath"`
+	KerberosPrincipal        string            `json:"kerberosPrincipal"`
+	KerberosKrb5ConfPath     string            `json:"kerberosKrb5ConfPath"`
+	KerberosServicePrincipal string            `json:"kerberosServicePrincipal"`
+	KerberosCCachePath       string            `json:"kerberosCCachePath"`
+	Path                     json.RawMessage   `json:"path"`
+	FileType                 string            `json:"fileType"`
+	FieldDelimiter           string            `json:"fieldDelimiter"`
+	SkipHeader               bool              `json:"skipHeader"`
+	NullFormat               *string           `json:"nullFormat"`
+	Compress                 string            `json:"compress"`
+	DateFormat               string            `json:"dateFormat"`
+	Column                   []json.RawMessage `json:"column"`
 }
 
 type rawColumn struct {
@@ -93,6 +99,19 @@ func (r *Reader) Init(raw json.RawMessage) error {
 	if err != nil {
 		return fmt.Errorf("hdfsreader: %w", err)
 	}
+	if p.HaveKerberos {
+		cfg.Kerberos.Enabled = true
+		cfg.Kerberos.KeytabPath = p.KerberosKeytabFilePath
+		cfg.Kerberos.Principal = p.KerberosPrincipal
+		cfg.Kerberos.Krb5ConfPath = p.KerberosKrb5ConfPath
+		cfg.Kerberos.CCachePath = p.KerberosCCachePath
+		if strings.TrimSpace(p.KerberosServicePrincipal) != "" {
+			cfg.Kerberos.ServicePrincipal = resolveServicePrincipal(p.KerberosServicePrincipal, nil)
+		}
+		if err := cfg.Kerberos.validate(); err != nil {
+			return fmt.Errorf("hdfsreader: %w", err)
+		}
+	}
 	r.connCfg = cfg
 	if r.openFS == nil {
 		r.openFS = openHDFS
@@ -122,10 +141,11 @@ func (r *Reader) Init(raw json.RawMessage) error {
 		r.nullFormat = *p.NullFormat
 		r.hasNullFormat = true
 	}
-	r.compress = strings.ToLower(strings.TrimSpace(p.Compress))
-	if r.compress != "" && r.compress != "gzip" && r.compress != "gz" {
-		return fmt.Errorf("hdfsreader: unsupported compress %q (supported: gzip/gz)", p.Compress)
+	normComp, err := fileformat.NormalizeCompress(p.Compress)
+	if err != nil {
+		return fmt.Errorf("hdfsreader: %w", err)
 	}
+	r.compress = normComp
 
 	cols, wildcard, err := parseReadColumns(p.Column, javaDateFormatToGo(p.DateFormat))
 	if err != nil {
@@ -232,6 +252,18 @@ func (r *Reader) ReadSplit(
 		return fmt.Errorf("hdfsreader: open %s: %w", pl.Path, err)
 	}
 	defer rawStream.Close()
+
+	if r.fileType == "PARQUET" || r.fileType == "ORC" {
+		data, err := io.ReadAll(rawStream)
+		if err != nil {
+			return fmt.Errorf("hdfsreader: read %s: %w", pl.Path, err)
+		}
+		ra := bytes.NewReader(data)
+		if r.fileType == "PARQUET" {
+			return fileformat.ReadParquet(ctx, ra, int64(len(data)), sp.ID, r.schema, pool, sink)
+		}
+		return fileformat.ReadORC(ctx, ra, int64(len(data)), sp.ID, r.schema, pool, sink)
+	}
 
 	rc, err := wrapMaybeGzip(rawStream, pl.Path, r.compress)
 	if err != nil {
@@ -434,6 +466,27 @@ func (r *Reader) inferSchema(fs hdfsFS, filePath string) ([]columnar.Field, []co
 	}
 	defer rawStream.Close()
 
+	if r.fileType == "PARQUET" || r.fileType == "ORC" {
+		data, err := io.ReadAll(rawStream)
+		if err != nil {
+			return nil, nil, err
+		}
+		var schema *columnar.Schema
+		if r.fileType == "PARQUET" {
+			schema, err = fileformat.InferParquetSchema(bytes.NewReader(data), int64(len(data)))
+		} else {
+			schema, err = fileformat.InferORCSchema(bytes.NewReader(data), int64(len(data)))
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		cols := make([]columnSpec, len(schema.Fields))
+		for i, f := range schema.Fields {
+			cols[i] = columnSpec{name: f.Name, index: i, hasIndex: true, dataType: f.Type}
+		}
+		return schema.Fields, cols, nil
+	}
+
 	rc, err := wrapMaybeGzip(rawStream, filePath, r.compress)
 	if err != nil {
 		return nil, nil, err
@@ -548,14 +601,11 @@ func (d *delimLineReader) Read() ([]string, error) {
 
 func wrapMaybeGzip(r io.Reader, filePath, compress string) (io.ReadCloser, error) {
 	br := bufio.NewReaderSize(r, 256*1024)
-	useGzip := compress == "gzip" || compress == "gz" || strings.HasSuffix(strings.ToLower(filePath), ".gz")
-	if !useGzip {
+	codec := fileformat.DetectCompressFromPath(compress, filePath)
+	if codec == "" {
 		if hdr, err := br.Peek(2); err == nil && bytes.Equal(hdr, []byte{0x1f, 0x8b}) {
-			useGzip = true
+			codec = "gzip"
 		}
 	}
-	if !useGzip {
-		return io.NopCloser(br), nil
-	}
-	return gzip.NewReader(br)
+	return fileformat.WrapReader(io.NopCloser(br), codec, filePath)
 }

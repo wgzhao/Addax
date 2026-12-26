@@ -32,11 +32,13 @@ type hdfsFS interface {
 }
 
 type hdfsConnConfig struct {
-	DefaultFS           string
-	User                string
-	Addresses           []string
-	UseDatanodeHostname bool
-	IsLocal             bool
+	DefaultFS              string
+	User                   string
+	Addresses              []string
+	UseDatanodeHostname    bool
+	DataTransferProtection string
+	Kerberos               kerberosConfig
+	IsLocal                bool
 }
 
 type hadoopXMLConfig struct {
@@ -113,6 +115,8 @@ func parseHDFSConfig(defaultFS, user, hdfsSitePath string, hadoopConfig map[stri
 		return hdfsConnConfig{}, err
 	}
 	useDNHost := strings.EqualFold(props["dfs.client.use.datanode.hostname"], "true")
+	dtp := strings.TrimSpace(props["dfs.data.transfer.protection"])
+	spn := resolveServicePrincipal("", props)
 
 	if strings.Contains(dfs, "://") {
 		parsed, err := url.Parse(dfs)
@@ -129,19 +133,23 @@ func parseHDFSConfig(defaultFS, user, hdfsSitePath string, hadoopConfig map[stri
 		if !strings.Contains(host, ":") {
 			if haAddrs := resolveHANamenodes(host, props); len(haAddrs) > 0 {
 				return hdfsConnConfig{
-					DefaultFS:           dfs,
-					User:                u,
-					Addresses:           haAddrs,
-					UseDatanodeHostname: useDNHost,
+					DefaultFS:              dfs,
+					User:                   u,
+					Addresses:              haAddrs,
+					UseDatanodeHostname:    useDNHost,
+					DataTransferProtection: dtp,
+					Kerberos:               kerberosConfig{ServicePrincipal: spn},
 				}, nil
 			}
 			host += ":8020"
 		}
 		return hdfsConnConfig{
-			DefaultFS:           dfs,
-			User:                u,
-			Addresses:           []string{host},
-			UseDatanodeHostname: useDNHost,
+			DefaultFS:              dfs,
+			User:                   u,
+			Addresses:              []string{host},
+			UseDatanodeHostname:    useDNHost,
+			DataTransferProtection: dtp,
+			Kerberos:               kerberosConfig{ServicePrincipal: spn},
 		}, nil
 	}
 
@@ -158,10 +166,12 @@ func parseHDFSConfig(defaultFS, user, hdfsSitePath string, hadoopConfig map[stri
 		return hdfsConnConfig{}, fmt.Errorf("invalid defaultFS %q", dfs)
 	}
 	return hdfsConnConfig{
-		DefaultFS:           dfs,
-		User:                u,
-		Addresses:           addrs,
-		UseDatanodeHostname: useDNHost,
+		DefaultFS:              dfs,
+		User:                   u,
+		Addresses:              addrs,
+		UseDatanodeHostname:    useDNHost,
+		DataTransferProtection: dtp,
+		Kerberos:               kerberosConfig{ServicePrincipal: spn},
 	}, nil
 }
 
@@ -169,12 +179,30 @@ func openHDFS(cfg hdfsConnConfig) (hdfsFS, error) {
 	if cfg.IsLocal {
 		return &localHDFS{}, nil
 	}
-	client, err := hdfs.NewClient(hdfs.ClientOptions{
-		Addresses:           cfg.Addresses,
-		User:                cfg.User,
-		UseDatanodeHostname: cfg.UseDatanodeHostname,
-	})
+	opts := hdfs.ClientOptions{
+		Addresses:              cfg.Addresses,
+		User:                   cfg.User,
+		UseDatanodeHostname:    cfg.UseDatanodeHostname,
+		DataTransferProtection: cfg.DataTransferProtection,
+	}
+	if cfg.Kerberos.Enabled {
+		krbCl, err := cfg.Kerberos.buildClient()
+		if err != nil {
+			return nil, fmt.Errorf("hdfs kerberos auth: %w", err)
+		}
+		opts.User = "" // KerberosClient overrides User in wgzhao/hdfs
+		opts.KerberosClient = krbCl
+		spn := cfg.Kerberos.ServicePrincipal
+		if spn == "" {
+			spn = "nn/_HOST"
+		}
+		opts.KerberosServicePrincipleName = spn
+	}
+	client, err := hdfs.NewClient(opts)
 	if err != nil {
+		if opts.KerberosClient != nil {
+			opts.KerberosClient.Destroy()
+		}
 		return nil, fmt.Errorf("connect hdfs %v: %w", cfg.Addresses, err)
 	}
 	return &remoteHDFS{client: client}, nil
@@ -237,10 +265,10 @@ func validateFileType(ft string) (string, error) {
 		return "TEXT", nil
 	}
 	switch norm {
-	case "TEXT", "CSV":
+	case "TEXT", "CSV", "PARQUET", "ORC":
 		return norm, nil
 	default:
-		return "", fmt.Errorf("unsupported fileType %q in pure-Go HDFS plugin (supported: TEXT, CSV)", ft)
+		return "", fmt.Errorf("unsupported fileType %q in pure-Go HDFS plugin (supported: TEXT, CSV, PARQUET, ORC)", ft)
 	}
 }
 
