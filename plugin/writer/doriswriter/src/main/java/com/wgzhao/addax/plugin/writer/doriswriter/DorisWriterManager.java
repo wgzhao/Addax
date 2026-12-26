@@ -38,6 +38,7 @@ import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /** Doris Writer Manager. */
 public class DorisWriterManager {
@@ -46,6 +47,8 @@ public class DorisWriterManager {
 
     private final DorisStreamLoadObserver visitor;
     private final DorisKey options;
+    private final int taskId;
+    private final AtomicLong labelSequence = new AtomicLong();
     private final List<byte[]> buffer = new ArrayList<> ();
     private final LinkedBlockingDeque< WriterTuple > flushQueue;
     private final ScheduledExecutorService scheduler;
@@ -58,8 +61,9 @@ public class DorisWriterManager {
     private Thread flushThread;
 
     /** Doriswritermanager. */
-    public DorisWriterManager( DorisKey options) {
+    public DorisWriterManager(DorisKey options, int taskId) {
         this.options = options;
+        this.taskId = taskId;
         this.visitor = new DorisStreamLoadObserver (options);
         flushQueue = new LinkedBlockingDeque<>(options.getFlushQueueLength());
         BasicThreadFactory basicThreadFactory = BasicThreadFactory.builder().namingPattern("Doris-interval-flush").daemon(true).build();
@@ -212,6 +216,9 @@ public class DorisWriterManager {
 
     /** Createbatchlabel. */
     public String createBatchLabel() {
+        if (options.isSequentialLabels()) {
+            return options.getLabelPrefix() + taskId + "_" + labelSequence.incrementAndGet();
+        }
         return options.getLabelPrefix() + UUID.randomUUID();
     }
 

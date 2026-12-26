@@ -34,6 +34,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 import static com.wgzhao.addax.core.base.Constant.DEFAULT_BATCH_BYTE_SIZE;
 import static com.wgzhao.addax.core.base.Constant.DEFAULT_BATCH_SIZE;
@@ -72,7 +73,11 @@ public class DorisKey
     private static final String CONNECTION_REQUEST_TIMEOUT = "connectionRequestTimeout";
     private static final String HOST_COOLDOWN_MS = "hostCooldownMs";
     private static final String DEFAULT_LABEL_PREFIX = "addax_doris_writer_";
+    private static final String LABEL_PREFIX = "labelPrefix";
+    private static final String SEQUENTIAL_LABELS = "sequentialLabels";
     private static final String STRICT_LOAD_RESULT = "strictLoadResult";
+    // Doris allows these characters and 128 of them in a label; a random UUID takes 36
+    private static final Pattern LABEL_PREFIX_PATTERN = Pattern.compile("[-_A-Za-z0-9:]{1,90}");
 
     private final Configuration loadProps;
     private final Configuration options;
@@ -138,6 +143,20 @@ public class DorisKey
     {
         validateStreamLoadUrl();
         getMaxRetries();
+        validateLabels();
+    }
+
+    private void validateLabels()
+    {
+        if (!LABEL_PREFIX_PATTERN.matcher(getLabelPrefix()).matches()) {
+            throw AddaxException.asAddaxException(CONFIG_ERROR,
+                    "labelPrefix may only contain letters, digits, '-', '_' and ':' and be at most 90 characters long");
+        }
+        if (isSequentialLabels() && !isStrictLoadResult()) {
+            // the lenient check takes a label that is already visible for success, so a second run
+            // under the same prefix would report success without having written a single row
+            throw AddaxException.asAddaxException(CONFIG_ERROR, "sequentialLabels requires strictLoadResult");
+        }
     }
 
     /** Returns the jdbcurl. */
@@ -170,10 +189,21 @@ public class DorisKey
         return options.getString(PASSWORD);
     }
 
-    /** Returns the labelprefix. */
+    /** Returns the prefix of every batch label. */
     public String getLabelPrefix()
     {
-        return DEFAULT_LABEL_PREFIX;
+        return options.getString(LABEL_PREFIX, DEFAULT_LABEL_PREFIX);
+    }
+
+    /**
+     * Whether batches are labelled {@code <labelPrefix><taskId>_<n>}, with n counting the batches
+     * of the task from 1, instead of the prefix plus a random UUID.  With a prefix per run the
+     * caller knows every label of the run, and Doris rejects the batches of a run that is started
+     * twice instead of loading the rows again.
+     */
+    public boolean isSequentialLabels()
+    {
+        return options.getBool(SEQUENTIAL_LABELS, false);
     }
 
     /**
