@@ -406,6 +406,7 @@ func (r *Reader) readTableSplit(ctx context.Context, splitID, sqlStr string, poo
 		Message     string   `json:"message"`
 		ColumnNames []string `json:"column_names"`
 		Dataset     [][]any  `json:"dataset"`
+		Values      [][]any  `json:"values"`
 	}
 	if err := dec.Decode(&res); err != nil {
 		return fmt.Errorf("iotdbreader: decode table response: %w", err)
@@ -413,19 +414,24 @@ func (r *Reader) readTableSplit(ctx context.Context, splitID, sqlStr string, poo
 	if res.Code != 0 && res.Code != 200 {
 		return fmt.Errorf("iotdbreader: table query error code=%d message=%q", res.Code, res.Message)
 	}
-	if len(res.Dataset) == 0 {
+	// REST table v1 renamed dataset to values in IoTDB 2.x; accept both.
+	dataset := res.Dataset
+	if len(dataset) == 0 {
+		dataset = res.Values
+	}
+	if len(dataset) == 0 {
 		return nil
 	}
 
 	maxRows := pool.BatchSize()
-	for start := 0; start < len(res.Dataset); start += maxRows {
-		end := min(start+maxRows, len(res.Dataset))
+	for start := 0; start < len(dataset); start += maxRows {
+		end := min(start+maxRows, len(dataset))
 		batch, err := pool.Acquire(ctx)
 		if err != nil {
 			return err
 		}
 		batch.SplitID = splitID
-		for _, row := range res.Dataset[start:end] {
+		for _, row := range dataset[start:end] {
 			for colIdx := range batch.Columns {
 				if colIdx >= len(row) || row[colIdx] == nil {
 					batch.Columns[colIdx].AppendNull()
@@ -674,6 +680,7 @@ func (s *iotdbSplitWriter) flushTree(ctx context.Context) error {
 		"measurements": s.parent.measurements,
 		"data_types":   s.dataTypes,
 		"values":       s.colValues,
+		"is_aligned":   false,
 	}
 	s.timestamps = nil
 	s.colValues = make([][]any, len(s.parent.measurements))
