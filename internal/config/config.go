@@ -197,15 +197,13 @@ func normalizeSettingLocations(cfg *JobConfig) {
 }
 
 func mergePrecedence(cfg *JobConfig, coreCfg *CoreConfig, opts LoadOptions) {
-	// Channel: CLI > Job > core.json > default (1).
+	// Channel: CLI > Job > default (1).
+	// core.container.taskGroup.channel in Java Addax only sizes TaskGroup buckets
+	// (e.g. ceil(13/5)=3 groups for 13 tasks) and is not a default job concurrency.
 	if opts.ChannelOverride > 0 {
 		cfg.Job.Setting.Speed.Channel = opts.ChannelOverride
 	} else if cfg.Job.Setting.Speed.Channel <= 0 {
-		if coreCfg != nil && coreCfg.Core.Container.TaskGroup.Channel > 0 {
-			cfg.Job.Setting.Speed.Channel = coreCfg.Core.Container.TaskGroup.Channel
-		} else {
-			cfg.Job.Setting.Speed.Channel = 1
-		}
+		cfg.Job.Setting.Speed.Channel = 1
 	}
 
 	// Speed byte limit: CLI > Job > core.json > unlimited (-1 / 0).

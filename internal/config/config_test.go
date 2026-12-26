@@ -233,8 +233,8 @@ func TestCoreConfigPrecedenceAndDeprecatedFields(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadFileWithOptions: %v", err)
 	}
-	if cfg.Job.Setting.Speed.Channel != 5 {
-		t.Fatalf("channel = %d, want 5 from core.json", cfg.Job.Setting.Speed.Channel)
+	if cfg.Job.Setting.Speed.Channel != 1 {
+		t.Fatalf("channel = %d, want 1 (core.json taskGroup.channel must not override unset job channel)", cfg.Job.Setting.Speed.Channel)
 	}
 	if cfg.Job.Setting.Speed.Byte != 1048576 {
 		t.Fatalf("speed.byte = %d, want 1048576 from core.json", cfg.Job.Setting.Speed.Byte)
