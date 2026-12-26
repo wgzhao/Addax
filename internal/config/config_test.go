@@ -338,6 +338,9 @@ func TestSettingFallbackLocationsAndFormatting(t *testing.T) {
 			if strings.Contains(pretty, "\t") {
 				t.Fatalf("RedactedJSON should use 2-space indentation, found tab:\n%s", pretty)
 			}
+			if !strings.Contains(pretty, `"content": {`) {
+				t.Fatalf("RedactedJSON should serialize single content as object, got:\n%s", pretty)
+			}
 		})
 	}
 }

@@ -101,6 +101,15 @@ func (c *ContentList) UnmarshalJSON(data []byte) error {
 	return fmt.Errorf("empty content field")
 }
 
+// MarshalJSON emits a single content entry as an object (modern Addax format)
+// while still supporting multi-entry slices if present.
+func (c ContentList) MarshalJSON() ([]byte, error) {
+	if len(c) == 1 {
+		return json.Marshal(c[0])
+	}
+	return json.Marshal([]ContentSpec(c))
+}
+
 // LoadFile loads a job file with default options (auto-discovering conf/core.json
 // and expanding environment variables and ${enc:...} secrets).
 func LoadFile(path string) (*JobConfig, error) {
