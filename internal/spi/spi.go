@@ -45,6 +45,28 @@ type SplitFactorAware interface {
 	SetDefaultSplitFactor(factor int)
 }
 
+// Logger is the minimal leveled logger injected into plugins by the engine.
+type Logger interface {
+	Debug(component, format string, args ...any)
+	Info(component, format string, args ...any)
+	Warn(component, format string, args ...any)
+	Error(component, format string, args ...any)
+}
+
+// LogAware is an optional hook a Reader or Writer can implement to receive
+// the job's leveled logger.
+type LogAware interface {
+	SetLogger(l Logger)
+}
+
+// NopLogger discards all log messages when no engine logger is injected.
+type NopLogger struct{}
+
+func (NopLogger) Debug(string, string, ...any) {}
+func (NopLogger) Info(string, string, ...any)  {}
+func (NopLogger) Warn(string, string, ...any)  {}
+func (NopLogger) Error(string, string, ...any) {}
+
 // SplitWriter writes all batches belonging to a single split and commits them
 // atomically/idempotently on Commit.
 type SplitWriter interface {

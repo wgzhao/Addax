@@ -253,6 +253,16 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 	logger := newJobLogger(logOut, opts.LogLevel, opts.Quiet)
 	logger.PrintBanner(opts.Version)
 	logger.PrintRedactedJob(config.RedactedJSON(cfg))
+	logger.Debug("env", "os=%s/%s cpus=%d gomaxprocs=%d go=%s",
+		runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), runtime.GOMAXPROCS(0), runtime.Version())
+	if cfg.CoreConfigPath != "" {
+		tgCh := 0
+		if cfg.Core != nil {
+			tgCh = cfg.Core.Core.Container.TaskGroup.Channel
+		}
+		logger.Info("config", "loaded core config %s (taskGroup.channel=%d reportInterval=%dms)",
+			cfg.CoreConfigPath, tgCh, cfg.ReportInterval)
+	}
 	logger.Info("engine", "starting job=%s reader=%s writer=%s channel=%d batchSize=%d maxMemory=%dMB",
 		opts.JobID, content.Reader.Name, content.Writer.Name, concurrency, opts.BatchSize, opts.MaxMemoryMB)
 
@@ -272,6 +282,13 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 		return nil, err
 	}
 	defer writer.Close()
+
+	if la, ok := reader.(spi.LogAware); ok {
+		la.SetLogger(logger)
+	}
+	if la, ok := writer.(spi.LogAware); ok {
+		la.SetLogger(logger)
+	}
 
 	if err := reader.Init(content.Reader.Parameter); err != nil {
 		return nil, fmt.Errorf("init reader %s: %w", content.Reader.Name, err)
@@ -499,9 +516,11 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 		return nil, err
 	}
 
+	commitStart := time.Now()
 	if err := writer.CommitJob(ctx, allSplitIDs); err != nil {
 		return nil, fmt.Errorf("commit job: %w", err)
 	}
+	logger.Debug("writer", "commitJob completed in %s", time.Since(commitStart).Round(time.Millisecond))
 	if err := store.MarkJobCommitted(); err != nil {
 		return nil, fmt.Errorf("checkpoint commit job: %w", err)
 	}

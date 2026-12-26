@@ -58,6 +58,20 @@ type Writer struct {
 	sqlBatchSize       int
 	stagingDir         string
 	devNullMode        bool
+	logger             spi.Logger
+}
+
+func (w *Writer) SetLogger(l spi.Logger) {
+	if l != nil {
+		w.logger = l
+	}
+}
+
+func (w *Writer) log() spi.Logger {
+	if w.logger != nil {
+		return w.logger
+	}
+	return spi.NopLogger{}
 }
 
 func (w *Writer) Init(raw json.RawMessage, jobID string) error {
@@ -153,6 +167,7 @@ func (w *Writer) Prepare(_ context.Context, _ *columnar.Schema) error {
 		return fmt.Errorf("txtfilewriter: read dir %q: %w", w.path, err)
 	}
 
+	cleaned := 0
 	switch w.writeMode {
 	case "truncate", "overwrite":
 		for _, entry := range entries {
@@ -160,6 +175,8 @@ func (w *Writer) Prepare(_ context.Context, _ *columnar.Schema) error {
 				if err := os.RemoveAll(filepath.Join(w.path, entry.Name())); err != nil {
 					return fmt.Errorf("txtfilewriter: clean existing file %s: %w", entry.Name(), err)
 				}
+				w.log().Debug("txtfile", "deleted existing file %s", entry.Name())
+				cleaned++
 			}
 		}
 	case "nonconflict":
@@ -169,6 +186,8 @@ func (w *Writer) Prepare(_ context.Context, _ *columnar.Schema) error {
 			}
 		}
 	}
+	w.log().Info("txtfile", "prepared dir=%s format=%s compress=%s writeMode=%s cleaned=%d",
+		w.path, w.fileFormat, w.compress, w.writeMode, cleaned)
 
 	w.stagingDir = filepath.Join(w.path, ".staging-"+w.jobID)
 	if err := os.MkdirAll(w.stagingDir, 0o755); err != nil {
@@ -256,6 +275,8 @@ func (w *Writer) CommitJob(_ context.Context, splitIDs []string) error {
 		return nil
 	}
 	single := len(splitIDs) == 1
+	published := 0
+	skipped := 0
 	for _, id := range splitIDs {
 		name := w.outputFileName(id)
 		dstName := name
@@ -264,6 +285,7 @@ func (w *Writer) CommitJob(_ context.Context, splitIDs []string) error {
 		}
 		src := filepath.Join(w.stagingDir, name)
 		if _, err := os.Stat(src); os.IsNotExist(err) {
+			skipped++
 			continue
 		}
 		dst := filepath.Join(w.path, dstName)
@@ -273,17 +295,23 @@ func (w *Writer) CommitJob(_ context.Context, splitIDs []string) error {
 					return fmt.Errorf("txtfilewriter: append split file %s -> %s: %w", src, dst, err)
 				}
 				_ = os.Remove(src)
+				w.log().Debug("txtfile", "appended %s", dst)
+				published++
 				continue
 			}
 		}
 		if err := os.Rename(src, dst); err != nil {
 			if os.IsNotExist(err) {
+				skipped++
 				continue
 			}
 			return fmt.Errorf("txtfilewriter: publish split file %s -> %s: %w", src, dst, err)
 		}
+		w.log().Debug("txtfile", "published %s", dst)
+		published++
 	}
 	_ = os.RemoveAll(w.stagingDir)
+	w.log().Info("txtfile", "published %d file(s) to %s (skipped %d empty split(s))", published, w.path, skipped)
 	return nil
 }
 

@@ -57,9 +57,12 @@ func (r *Reader) planSplitsForTable(
 	if err != nil || !ok {
 		return queries, ok, err
 	}
-	if !knownNotNull && colNullable {
+	includeNull := !knownNotNull && colNullable
+	if includeNull {
 		queries = append(queries, fmt.Sprintf("SELECT %s FROM %s WHERE %s", selectExpr, quotedTable, r.appendWhere(pk+" IS NULL")))
 	}
+	r.log().Info(r.dialect.Name(), "split table=%s key=%s type=%s nullable=%v -> %d split(s)",
+		quotedTable, splitPk, pkType.String(), includeNull, len(queries))
 	return queries, true, nil
 }
 
@@ -100,10 +103,13 @@ func (r *Reader) planIntRangeSplits(
 		minMaxSQL += " WHERE " + where
 	}
 
+	minMaxStart := time.Now()
 	var minVal, maxVal sql.NullInt64
 	if err := db.QueryRowContext(ctx, minMaxSQL).Scan(&minVal, &maxVal); err != nil {
 		return nil, false, nil
 	}
+	r.log().Debug(r.dialect.Name(), "min/max query (%s) took %s: min=%v max=%v",
+		minMaxSQL, time.Since(minMaxStart).Round(time.Millisecond), minVal.Int64, maxVal.Int64)
 	if !minVal.Valid || !maxVal.Valid || minVal.Int64 >= maxVal.Int64 {
 		return nil, false, nil
 	}

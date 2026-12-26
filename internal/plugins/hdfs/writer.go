@@ -68,6 +68,20 @@ type Writer struct {
 	schema         *columnar.Schema
 	emptyMu        sync.Mutex
 	emptySplits    map[string]bool
+	logger         spi.Logger
+}
+
+func (w *Writer) SetLogger(l spi.Logger) {
+	if l != nil {
+		w.logger = l
+	}
+}
+
+func (w *Writer) log() spi.Logger {
+	if w.logger != nil {
+		return w.logger
+	}
+	return spi.NopLogger{}
 }
 
 func (w *Writer) Init(raw json.RawMessage, jobID string) error {
@@ -195,6 +209,7 @@ func (w *Writer) Prepare(_ context.Context, schema *columnar.Schema) error {
 		return fmt.Errorf("hdfswriter: mkdir %s: %w", w.dirPath, err)
 	}
 
+	cleaned := 0
 	if w.writeMode != "append" {
 		infos, err := fs.ReadDir(w.dirPath)
 		if err != nil {
@@ -208,9 +223,13 @@ func (w *Writer) Prepare(_ context.Context, schema *columnar.Schema) error {
 				if err := fs.Remove(joinHDFSPath(w.connCfg.IsLocal, w.dirPath, info.Name())); err != nil {
 					return fmt.Errorf("hdfswriter: remove existing %s: %w", info.Name(), err)
 				}
+				w.log().Debug("hdfswriter", "deleted existing file %s", info.Name())
+				cleaned++
 			}
 		}
 	}
+	w.log().Info("hdfswriter", "prepared dir=%s fileType=%s compress=%s writeMode=%s cleaned=%d",
+		w.dirPath, w.fileType, w.compress, w.writeMode, cleaned)
 
 	w.stagingDir = joinHDFSPath(w.connCfg.IsLocal, w.dirPath, ".staging-"+w.jobID)
 	if err := fs.MkdirAll(w.stagingDir, 0o755); err != nil {
@@ -328,8 +347,11 @@ func (w *Writer) CommitJob(_ context.Context, splitIDs []string) error {
 	if err != nil {
 		return fmt.Errorf("hdfswriter: %w", err)
 	}
+	published := 0
+	skipped := 0
 	for _, id := range splitIDs {
 		if w.isEmptySplit(id) {
+			skipped++
 			continue
 		}
 		name := w.outputFileName(id)
@@ -337,12 +359,16 @@ func (w *Writer) CommitJob(_ context.Context, splitIDs []string) error {
 		dst := joinHDFSPath(w.connCfg.IsLocal, w.dirPath, name)
 		if err := fs.Rename(src, dst); err != nil {
 			if os.IsNotExist(err) {
+				skipped++
 				continue
 			}
 			return fmt.Errorf("hdfswriter: publish %s -> %s: %w", src, dst, err)
 		}
+		w.log().Debug("hdfswriter", "published %s", dst)
+		published++
 	}
 	_ = fs.Remove(w.stagingDir)
+	w.log().Info("hdfswriter", "published %d file(s) to %s (skipped %d empty split(s))", published, w.dirPath, skipped)
 	return nil
 }
 
@@ -411,6 +437,7 @@ func (s *splitWriter) Commit(_ context.Context) error {
 	if s.rowsWritten == 0 {
 		_ = s.Abort(context.Background())
 		s.parent.markEmptySplit(s.splitID)
+		s.parent.log().Debug("hdfswriter", "split=%s wrote 0 rows; discarded empty file", s.splitID)
 		return nil
 	}
 	if s.pqWriter != nil {

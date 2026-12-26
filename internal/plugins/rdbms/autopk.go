@@ -23,10 +23,11 @@ func (r *Reader) detectPrimaryKey(ctx context.Context, db *sql.DB, rawTable stri
 	if query == "" {
 		return "", false
 	}
+	r.log().Debug(r.dialect.Name(), "autoPk probe SQL for %s: %s", rawTable, strings.Join(strings.Fields(query), " "))
 
 	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
-		// Metadata probe failure falls back safely to a single split.
+		r.log().Warn(r.dialect.Name(), "autoPk metadata query failed for %s: %v", rawTable, err)
 		return "", false
 	}
 	defer rows.Close()
@@ -46,6 +47,9 @@ func (r *Reader) detectPrimaryKey(ctx context.Context, db *sql.DB, rawTable stri
 			colType: strings.TrimSpace(colType.String),
 			keyType: strings.ToUpper(strings.TrimSpace(keyType.String)),
 		})
+	}
+	if len(candidates) > 0 {
+		r.log().Debug(r.dialect.Name(), "autoPk candidates for %s: %+v", rawTable, candidates)
 	}
 	chosen, ok := chooseBestCandidate(candidates)
 	if !ok {

@@ -23,6 +23,21 @@ type Reader struct {
 	schema             *columnar.Schema
 	selects            []string // resolved column expressions
 	defaultSplitFactor int
+	logger             spi.Logger
+}
+
+// SetLogger attaches the engine's leveled logger to this RDBMS reader.
+func (r *Reader) SetLogger(l spi.Logger) {
+	if l != nil {
+		r.logger = l
+	}
+}
+
+func (r *Reader) log() spi.Logger {
+	if r.logger != nil {
+		return r.logger
+	}
+	return spi.NopLogger{}
 }
 
 // SetDefaultSplitFactor sets the per-channel split multiplier from conf/core.json
@@ -248,6 +263,15 @@ func (r *Reader) Plan(concurrency int) ([]spi.Split, error) {
 				knownNotNull := false
 				if splitPk == "" && (r.param.AutoPk || r.param.AutoKey) && eachTableSplits > 1 {
 					splitPk, knownNotNull = r.detectPrimaryKey(ctx, db, table)
+					if splitPk != "" {
+						keyKind := "UNI"
+						if knownNotNull {
+							keyKind = "PRI"
+						}
+						r.log().Info(r.dialect.Name(), "autoPk selected %q (%s) for table %s", splitPk, keyKind, table)
+					} else {
+						r.log().Warn(r.dialect.Name(), "autoPk found no single-column primary/unique key for table %s; falling back to single split", table)
+					}
 				}
 				if splitPk != "" && eachTableSplits > 1 {
 					rangeQueries, ok, err := r.planSplitsForTable(ctx, db, quotedTable, selectExpr, splitPk, knownNotNull, eachTableSplits)

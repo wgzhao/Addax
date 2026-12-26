@@ -21,6 +21,20 @@ type Writer struct {
 	colDBTypes []string
 	batchSize  int
 	db         *sql.DB
+	logger     spi.Logger
+}
+
+func (w *Writer) SetLogger(l spi.Logger) {
+	if l != nil {
+		w.logger = l
+	}
+}
+
+func (w *Writer) log() spi.Logger {
+	if w.logger != nil {
+		return w.logger
+	}
+	return spi.NopLogger{}
 }
 
 func NewWriter(d Dialect) *Writer {
@@ -86,19 +100,29 @@ func (w *Writer) Prepare(ctx context.Context, _ *columnar.Schema) error {
 
 	// Execute preSql before resolving target columns so jobs can create or
 	// recreate the target table in preSql.
+	preCount := 0
+	preStart := time.Now()
 	for _, sqlStr := range w.param.PreSQL {
 		sqlStr = strings.TrimSpace(strings.ReplaceAll(sqlStr, "@table", w.table))
 		if sqlStr == "" {
 			continue
 		}
+		t0 := time.Now()
 		if _, err := w.db.ExecContext(ctx, sqlStr); err != nil {
 			return fmt.Errorf("%s writer preSql %q: %w", w.dialect.Name(), sqlStr, err)
 		}
+		w.log().Debug(w.dialect.Name(), "preSql executed in %s: %s", time.Since(t0).Round(time.Millisecond), sqlStr)
+		preCount++
+	}
+	if preCount > 0 {
+		w.log().Info(w.dialect.Name(), "executed %d preSql statement(s) in %s", preCount, time.Since(preStart).Round(time.Millisecond))
 	}
 
 	if err := w.resolveColumns(ctx); err != nil {
 		return err
 	}
+	w.log().Info(w.dialect.Name(), "prepared writer table=%s columns=%d writeMode=%q batchSize=%d",
+		w.table, len(w.columns), w.param.WriteMode, w.batchSize)
 	return nil
 }
 
@@ -169,14 +193,22 @@ func (w *Writer) OpenSplit(_ context.Context, _ string) (spi.SplitWriter, error)
 }
 
 func (w *Writer) CommitJob(ctx context.Context, _ []string) error {
+	postCount := 0
+	postStart := time.Now()
 	for _, sqlStr := range w.param.PostSQL {
 		sqlStr = strings.TrimSpace(strings.ReplaceAll(sqlStr, "@table", w.table))
 		if sqlStr == "" {
 			continue
 		}
+		t0 := time.Now()
 		if _, err := w.db.ExecContext(ctx, sqlStr); err != nil {
 			return fmt.Errorf("%s writer postSql %q: %w", w.dialect.Name(), sqlStr, err)
 		}
+		w.log().Debug(w.dialect.Name(), "postSql executed in %s: %s", time.Since(t0).Round(time.Millisecond), sqlStr)
+		postCount++
+	}
+	if postCount > 0 {
+		w.log().Info(w.dialect.Name(), "executed %d postSql statement(s) in %s", postCount, time.Since(postStart).Round(time.Millisecond))
 	}
 	return nil
 }
