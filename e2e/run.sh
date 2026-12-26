@@ -309,11 +309,12 @@ set -a
 . "${SCRIPT_DIR}/db.env"
 set +a
 
-ADDAX_HOME="$(resolve_addax_home)" || die "no Addax distribution found.
+ADDAX_HOME="$(resolve_addax_home)" || die "no Addax Go distribution found.
 Build one first:
-  mvn -B -T 1C clean package -DskipTests -Dgpg.skip=true
-  mvn -B -T 1 package -Pdistribution -DskipTests -Dgpg.skip=true
-or point ADDAX_HOME at an existing distribution."
+  ./e2e/assemble.sh
+or:
+  go build -o bin/addax ./cmd/addax
+or point ADDAX_HOME at a directory containing bin/addax."
 ADDAX_HOME="$(cd "$ADDAX_HOME" && pwd -P)"
 export ADDAX_HOME
 

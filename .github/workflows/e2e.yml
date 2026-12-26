@@ -1,0 +1,236 @@
+name: E2E
+
+# Runs the compiled Go binary against throwaway databases and plugin targets.
+#
+# Trigger policy on `next`:
+# - Every non-documentation push / pull_request runs the Go core E2E suite.
+# - Plugin-tier E2E cases (local and containerized services) run only when
+#   their corresponding plugin package, case, service, or harness files change.
+# - Weekly schedule runs the full Go-compatible suite to guard against bit-rot.
+
+on:
+  push:
+    branches: [ next ]
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+      - 'NOTICE'
+      - 'CITATION.cff'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/pull_request_template.md'
+  pull_request:
+    branches: [ next ]
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+      - 'NOTICE'
+      - 'CITATION.cff'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/pull_request_template.md'
+  schedule:
+    - cron: '0 2 * * 0'
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: 'suite selection (auto, core, plugins, all)'
+        type: choice
+        options:
+          - all
+          - auto
+          - core
+          - plugins
+        required: false
+        default: 'all'
+      cases:
+        description: 'case globs to run (space/comma separated, empty = suite default)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      run_core: ${{ steps.select.outputs.run_core }}
+      core_cases: ${{ steps.select.outputs.core_cases }}
+      local_plugin_cases: ${{ steps.select.outputs.local_plugin_cases }}
+      service_plugin_matrix: ${{ steps.select.outputs.service_plugin_matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select E2E cases
+        id: select
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            plan_json=$(python3 e2e/select-cases.py \
+              --mode auto \
+              --base "${{ github.event.pull_request.base.sha }}" \
+              --head "${{ github.event.pull_request.head.sha }}" \
+              --github-output "$GITHUB_OUTPUT")
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            plan_json=$(python3 e2e/select-cases.py \
+              --mode auto \
+              --base "${{ github.event.before }}" \
+              --head "${{ github.sha }}" \
+              --github-output "$GITHUB_OUTPUT")
+          elif [ "${{ github.event_name }}" = "schedule" ]; then
+            plan_json=$(python3 e2e/select-cases.py \
+              --mode all \
+              --github-output "$GITHUB_OUTPUT")
+          else
+            plan_json=$(python3 e2e/select-cases.py \
+              --mode "${{ github.event.inputs.suite || 'all' }}" \
+              --cases "${{ github.event.inputs.cases || '' }}" \
+              --github-output "$GITHUB_OUTPUT")
+          fi
+          {
+            echo "## E2E Routing Plan"
+            echo '```json'
+            echo "$plan_json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  core-e2e:
+    needs: plan
+    if: needs.plan.outputs.run_core == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      E2E_WORK_DIR: /tmp/addax-e2e
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Assemble Go distribution
+        run: e2e/assemble.sh --out target/addax-go-e2e
+
+      - name: Start databases
+        run: e2e/start-db.sh --dbs mysql,postgres
+
+      - name: Run core E2E cases
+        run: ADDAX_HOME="$(pwd)/target/addax-go-e2e" e2e/run.sh --tier core --dbs mysql,postgres ${{ needs.plan.outputs.core_cases }}
+
+      - name: Case logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-core-logs
+          path: ${{ env.E2E_WORK_DIR }}
+          retention-days: 5
+          if-no-files-found: ignore
+
+      - name: Database container logs
+        if: failure()
+        run: |
+          for c in addax-e2e-mysql addax-e2e-postgres; do
+            echo "===== $c ====="
+            docker logs --tail 200 "$c" 2>&1 || true
+          done
+
+      - name: Stop databases
+        if: always()
+        run: e2e/stop-db.sh --dbs mysql,postgres || true
+
+  plugin-e2e:
+    needs: plan
+    if: needs.plan.outputs.local_plugin_cases != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      E2E_WORK_DIR: /tmp/addax-e2e
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Assemble Go distribution
+        run: e2e/assemble.sh --out target/addax-go-e2e
+
+      - name: Run local plugin E2E cases
+        run: ADDAX_HOME="$(pwd)/target/addax-go-e2e" e2e/run.sh --tier plugin ${{ needs.plan.outputs.local_plugin_cases }}
+
+      - name: Case logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-plugin-logs
+          path: ${{ env.E2E_WORK_DIR }}
+          retention-days: 5
+          if-no-files-found: ignore
+
+  service-plugin-e2e:
+    needs: plan
+    if: needs.plan.outputs.service_plugin_matrix != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      E2E_WORK_DIR: /tmp/addax-e2e
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.service_plugin_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Assemble Go distribution
+        run: e2e/assemble.sh --out target/addax-go-e2e
+
+      - name: Start service (${{ matrix.service }})
+        run: e2e/start-service.sh "${{ matrix.service }}"
+
+      - name: Run service plugin E2E cases
+        run: ADDAX_HOME="$(pwd)/target/addax-go-e2e" e2e/run.sh --tier plugin --services "${{ matrix.service }}" ${{ matrix.cases }}
+
+      - name: Case logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-service-${{ matrix.service }}-logs
+          path: ${{ env.E2E_WORK_DIR }}
+          retention-days: 5
+          if-no-files-found: ignore
+
+      - name: Service container logs
+        if: failure()
+        run: |
+          docker logs --tail 200 "addax-e2e-${{ matrix.service }}" 2>&1 || true
+
+      - name: Stop service (${{ matrix.service }})
+        if: always()
+        run: e2e/stop-service.sh "${{ matrix.service }}"
+
+  e2e-gate:
+    needs: [plan, core-e2e, plugin-e2e, service-plugin-e2e]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check suite results
+        run: |
+          echo "plan=${{ needs.plan.result }}"
+          echo "core-e2e=${{ needs.core-e2e.result }}"
+          echo "plugin-e2e=${{ needs.plugin-e2e.result }}"
+          echo "service-plugin-e2e=${{ needs.service-plugin-e2e.result }}"
+          for res in "${{ needs.plan.result }}" "${{ needs.core-e2e.result }}" "${{ needs.plugin-e2e.result }}" "${{ needs.service-plugin-e2e.result }}"; do
+            if [ "$res" = "failure" ] || [ "$res" = "cancelled" ]; then
+              exit 1
+            fi
+          done
