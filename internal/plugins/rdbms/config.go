@@ -62,6 +62,31 @@ func (c *ConnectionList) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// FlexBool unmarshals both JSON booleans (true/false) and legacy stringified
+// booleans ("true"/"false") found in existing Addax job files.
+type FlexBool bool
+
+func (b *FlexBool) UnmarshalJSON(data []byte) error {
+	s := strings.TrimSpace(string(data))
+	if s == "" || s == "null" {
+		*b = false
+		return nil
+	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	switch strings.ToLower(s) {
+	case "true", "1", "yes":
+		*b = true
+		return nil
+	case "false", "0", "no", "":
+		*b = false
+		return nil
+	default:
+		return fmt.Errorf("invalid boolean value %q", string(data))
+	}
+}
+
 type ReaderParam struct {
 	Username         string         `json:"username"`
 	Password         string         `json:"password"`
@@ -69,8 +94,8 @@ type ReaderParam struct {
 	Where            string         `json:"where"`
 	SplitPk          string         `json:"splitPk"`
 	SplitMode        string         `json:"splitMode"` // "range" (default) or "sample" (skew-resistant quantile sampling)
-	AutoPk           bool           `json:"autoPk"`
-	AutoKey          bool           `json:"autoKey"` // alias for autoPk
+	AutoPk           FlexBool       `json:"autoPk"`
+	AutoKey          FlexBool       `json:"autoKey"` // alias for autoPk
 	PreSQL           []string       `json:"preSql"`
 	Session          []string       `json:"session"`
 	FetchSize        int            `json:"fetchSize"`
