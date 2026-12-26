@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wgzhao/addax/internal/columnar"
@@ -64,6 +66,8 @@ type Writer struct {
 	columns        []fileformat.ColumnSpec
 	stagingDir     string
 	schema         *columnar.Schema
+	emptyMu        sync.Mutex
+	emptySplits    map[string]bool
 }
 
 func (w *Writer) Init(raw json.RawMessage, jobID string) error {
@@ -238,6 +242,7 @@ func (w *Writer) OpenSplit(_ context.Context, splitID string) (spi.SplitWriter, 
 		}
 		return &splitWriter{
 			parent:    w,
+			splitID:   splitID,
 			fs:        fs,
 			file:      f,
 			bw:        bw,
@@ -255,6 +260,7 @@ func (w *Writer) OpenSplit(_ context.Context, splitID string) (spi.SplitWriter, 
 		}
 		return &splitWriter{
 			parent:    w,
+			splitID:   splitID,
 			fs:        fs,
 			file:      f,
 			bw:        bw,
@@ -290,6 +296,7 @@ func (w *Writer) OpenSplit(_ context.Context, splitID string) (spi.SplitWriter, 
 	}
 	return &splitWriter{
 		parent:    w,
+		splitID:   splitID,
 		fs:        fs,
 		file:      f,
 		bw:        bw,
@@ -301,16 +308,37 @@ func (w *Writer) OpenSplit(_ context.Context, splitID string) (spi.SplitWriter, 
 	}, nil
 }
 
+func (w *Writer) markEmptySplit(splitID string) {
+	w.emptyMu.Lock()
+	if w.emptySplits == nil {
+		w.emptySplits = make(map[string]bool)
+	}
+	w.emptySplits[splitID] = true
+	w.emptyMu.Unlock()
+}
+
+func (w *Writer) isEmptySplit(splitID string) bool {
+	w.emptyMu.Lock()
+	defer w.emptyMu.Unlock()
+	return w.emptySplits[splitID]
+}
+
 func (w *Writer) CommitJob(_ context.Context, splitIDs []string) error {
 	fs, err := w.ensureFS()
 	if err != nil {
 		return fmt.Errorf("hdfswriter: %w", err)
 	}
 	for _, id := range splitIDs {
+		if w.isEmptySplit(id) {
+			continue
+		}
 		name := w.outputFileName(id)
 		src := joinHDFSPath(w.connCfg.IsLocal, w.stagingDir, name)
 		dst := joinHDFSPath(w.connCfg.IsLocal, w.dirPath, name)
 		if err := fs.Rename(src, dst); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
 			return fmt.Errorf("hdfswriter: publish %s -> %s: %w", src, dst, err)
 		}
 	}
@@ -328,20 +356,26 @@ func (w *Writer) Close() error {
 }
 
 type splitWriter struct {
-	parent    *Writer
-	fs        hdfsFS
-	file      io.WriteCloser
-	bw        *bufio.Writer
-	comp      io.WriteCloser
-	pqWriter  *fileformat.ParquetWriter
-	orcWriter *fileformat.ORCWriter
-	out       io.Writer
-	tmpPath   string
-	finalPath string
-	buf       []byte
+	parent      *Writer
+	splitID     string
+	fs          hdfsFS
+	file        io.WriteCloser
+	bw          *bufio.Writer
+	comp        io.WriteCloser
+	pqWriter    *fileformat.ParquetWriter
+	orcWriter   *fileformat.ORCWriter
+	out         io.Writer
+	tmpPath     string
+	finalPath   string
+	buf         []byte
+	rowsWritten int64
 }
 
 func (s *splitWriter) WriteBatch(_ context.Context, batch *columnar.Batch) error {
+	if batch.NumRows == 0 {
+		return nil
+	}
+	s.rowsWritten += int64(batch.NumRows)
 	if s.pqWriter != nil {
 		return s.pqWriter.WriteBatch(batch)
 	}
@@ -372,6 +406,13 @@ func (s *splitWriter) WriteBatch(_ context.Context, batch *columnar.Batch) error
 }
 
 func (s *splitWriter) Commit(_ context.Context) error {
+	// Skip publishing 0-row splits (e.g. empty IS NULL or sparse key range slices)
+	// so HDFS/Hive directories never accumulate empty files.
+	if s.rowsWritten == 0 {
+		_ = s.Abort(context.Background())
+		s.parent.markEmptySplit(s.splitID)
+		return nil
+	}
 	if s.pqWriter != nil {
 		if err := s.pqWriter.Close(); err != nil {
 			_ = s.file.Close()

@@ -263,6 +263,9 @@ func (w *Writer) CommitJob(_ context.Context, splitIDs []string) error {
 			dstName = w.singleOutputFileName()
 		}
 		src := filepath.Join(w.stagingDir, name)
+		if _, err := os.Stat(src); os.IsNotExist(err) {
+			continue
+		}
 		dst := filepath.Join(w.path, dstName)
 		if w.writeMode == "append" {
 			if _, err := os.Stat(dst); err == nil {
@@ -274,6 +277,9 @@ func (w *Writer) CommitJob(_ context.Context, splitIDs []string) error {
 			}
 		}
 		if err := os.Rename(src, dst); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
 			return fmt.Errorf("txtfilewriter: publish split file %s -> %s: %w", src, dst, err)
 		}
 	}
@@ -303,18 +309,23 @@ func (w *Writer) Close() error {
 }
 
 type splitWriter struct {
-	parent    *Writer
-	file      *os.File
-	bw        *bufio.Writer
-	comp      io.WriteCloser
-	out       io.Writer
-	tmpPath   string
-	finalPath string
-	devNull   bool
-	buf       []byte
+	parent      *Writer
+	file        *os.File
+	bw          *bufio.Writer
+	comp        io.WriteCloser
+	out         io.Writer
+	tmpPath     string
+	finalPath   string
+	devNull     bool
+	buf         []byte
+	rowsWritten int64
 }
 
 func (s *splitWriter) WriteBatch(_ context.Context, batch *columnar.Batch) error {
+	if batch.NumRows == 0 {
+		return nil
+	}
+	s.rowsWritten += int64(batch.NumRows)
 	if s.parent.fileFormat == "sql" {
 		return s.writeSQLBatch(batch)
 	}
@@ -439,6 +450,10 @@ func (s *splitWriter) Commit(_ context.Context) error {
 		return err
 	}
 	if s.devNull {
+		return nil
+	}
+	if s.rowsWritten == 0 {
+		_ = os.Remove(s.tmpPath)
 		return nil
 	}
 	return os.Rename(s.tmpPath, s.finalPath)

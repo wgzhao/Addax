@@ -166,6 +166,74 @@ func TestHDFSLocalFileSchemeRoundtrip(t *testing.T) {
 	}
 }
 
+func TestHDFSWriterSkipsEmptySplits(t *testing.T) {
+	ctx := context.Background()
+	schema := &columnar.Schema{
+		Fields: []columnar.Field{
+			{Name: "id", Type: columnar.TypeLong},
+			{Name: "name", Type: columnar.TypeString},
+		},
+	}
+
+	for _, ft := range []string{"TEXT", "ORC", "PARQUET"} {
+		t.Run(ft, func(t *testing.T) {
+			dir := t.TempDir()
+			wParam, _ := json.Marshal(map[string]any{
+				"defaultFS": "file:///",
+				"path":      dir,
+				"fileName":  "part",
+				"fileType":  ft,
+				"writeMode": "truncate",
+			})
+			w := &Writer{}
+			if err := w.Init(wParam, "job-empty-"+ft); err != nil {
+				t.Fatalf("Init: %v", err)
+			}
+			defer w.Close()
+			if err := w.Prepare(ctx, schema); err != nil {
+				t.Fatalf("Prepare: %v", err)
+			}
+
+			// Split 0 writes 1 row.
+			sw0, err := w.OpenSplit(ctx, "split-0000")
+			if err != nil {
+				t.Fatalf("OpenSplit 0: %v", err)
+			}
+			b := columnar.NewBatch(schema, 2)
+			b.Columns[0].AppendInt64(1)
+			b.Columns[1].AppendString("ok")
+			b.NumRows = 1
+			if err := sw0.WriteBatch(ctx, b); err != nil {
+				t.Fatalf("WriteBatch 0: %v", err)
+			}
+			if err := sw0.Commit(ctx); err != nil {
+				t.Fatalf("Commit 0: %v", err)
+			}
+
+			// Split 1 writes 0 rows (e.g. empty IS NULL or sparse key range).
+			sw1, err := w.OpenSplit(ctx, "split-0001")
+			if err != nil {
+				t.Fatalf("OpenSplit 1: %v", err)
+			}
+			if err := sw1.Commit(ctx); err != nil {
+				t.Fatalf("Commit 1: %v", err)
+			}
+
+			if err := w.CommitJob(ctx, []string{"split-0000", "split-0001"}); err != nil {
+				t.Fatalf("CommitJob: %v", err)
+			}
+
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatalf("ReadDir: %v", err)
+			}
+			if len(entries) != 1 {
+				t.Fatalf("%s: expected 1 published file (skipping 0-row split), got %d", ft, len(entries))
+			}
+		})
+	}
+}
+
 var (
 	_ spi.Reader = (*Reader)(nil)
 	_ spi.Writer = (*Writer)(nil)

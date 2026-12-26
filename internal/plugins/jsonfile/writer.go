@@ -218,6 +218,9 @@ func (w *Writer) CommitJob(_ context.Context, splitIDs []string) error {
 		src := filepath.Join(w.stagingDir, name)
 		dst := filepath.Join(w.path, name)
 		if err := os.Rename(src, dst); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
 			return fmt.Errorf("jsonfilewriter: publish split file %s -> %s: %w", src, dst, err)
 		}
 	}
@@ -333,6 +336,10 @@ func (s *splitWriter) Commit(_ context.Context) error {
 		return err
 	}
 	if s.devNull {
+		return nil
+	}
+	if !s.wroteRows {
+		_ = os.Remove(s.tmpPath)
 		return nil
 	}
 	return os.Rename(s.tmpPath, s.finalPath)

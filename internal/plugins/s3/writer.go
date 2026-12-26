@@ -240,16 +240,21 @@ func (w *Writer) Close() error {
 }
 
 type splitWriter struct {
-	parent  *Writer
-	key     string
-	tmpFile *os.File
-	bw      *bufio.Writer
-	comp    io.WriteCloser
-	out     io.Writer
-	buf     []byte
+	parent      *Writer
+	key         string
+	tmpFile     *os.File
+	bw          *bufio.Writer
+	comp        io.WriteCloser
+	out         io.Writer
+	buf         []byte
+	rowsWritten int64
 }
 
 func (s *splitWriter) WriteBatch(_ context.Context, batch *columnar.Batch) error {
+	if batch.NumRows == 0 {
+		return nil
+	}
+	s.rowsWritten += int64(batch.NumRows)
 	delim := s.parent.fieldDelimiter
 	nullFmt := s.parent.nullFormat
 	dateLayout := s.parent.dateLayout
@@ -276,6 +281,15 @@ func (s *splitWriter) WriteBatch(_ context.Context, batch *columnar.Batch) error
 func (s *splitWriter) Commit(ctx context.Context) error {
 	tmpName := s.tmpFile.Name()
 	defer os.Remove(tmpName)
+
+	// Skip uploading 0-row splits so S3 buckets do not accumulate empty objects.
+	if s.rowsWritten == 0 {
+		if s.comp != nil {
+			_ = s.comp.Close()
+		}
+		_ = s.tmpFile.Close()
+		return nil
+	}
 
 	if s.comp != nil {
 		if err := s.comp.Close(); err != nil {
