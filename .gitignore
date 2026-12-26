@@ -11,6 +11,7 @@
 bin/
 dist/
 target/
+log/
 *.state.json
 *.log
 

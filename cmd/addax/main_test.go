@@ -86,3 +86,72 @@ func TestCLICheckDryRunAndAttachedParams(t *testing.T) {
 		t.Fatalf("unexpected --dry-run output: %q", out.String())
 	}
 }
+
+func TestCLIJobLogFilePersistence(t *testing.T) {
+	dir := t.TempDir()
+	logDir := filepath.Join(dir, "logs")
+	jobPath := filepath.Join(dir, "mysql2hdfs.json")
+	job := `{
+  "job": {
+    "setting": { "speed": { "channel": 1 } },
+    "content": {
+      "reader": {
+        "name": "streamreader",
+        "parameter": {
+          "sliceRecordCount": 5,
+          "column": [{ "type": "long", "value": "1" }]
+        }
+      },
+      "writer": {
+        "name": "streamwriter",
+        "parameter": { "print": false }
+      }
+    }
+  }
+}`
+	if err := os.WriteFile(jobPath, []byte(job), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	code := runCLI([]string{"--log-dir", logDir, jobPath}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("run exited %d: %s", code, errBuf.String())
+	}
+	entries, err := os.ReadDir(logDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", logDir, err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 log file in %s, got %d", logDir, len(entries))
+	}
+	name := entries[0].Name()
+	if !strings.HasPrefix(name, "addax_mysql2hdfs_") || !strings.HasSuffix(name, ".log") {
+		t.Fatalf("unexpected log filename: %q", name)
+	}
+	data, err := os.ReadFile(filepath.Join(logDir, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	logText := string(data)
+	for _, want := range []string{":: Addax version ::", "resolved job configuration", "Job start  at", "Number of rec"} {
+		if !strings.Contains(logText, want) {
+			t.Fatalf("log file missing %q:\n%s", want, logText)
+		}
+	}
+	if !strings.Contains(errBuf.String(), "Number of rec") {
+		t.Fatalf("console stderr missing summary:\n%s", errBuf.String())
+	}
+
+	// Verify --no-log-file creates no files.
+	disabledDir := filepath.Join(dir, "disabled-logs")
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI([]string{"--log-dir", disabledDir, "--no-log-file", jobPath}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("--no-log-file run exited %d: %s", code, errBuf.String())
+	}
+	if _, err := os.Stat(disabledDir); !os.IsNotExist(err) {
+		t.Fatalf("expected %s not to be created when --no-log-file is set", disabledDir)
+	}
+}

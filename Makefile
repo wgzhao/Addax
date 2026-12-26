@@ -47,7 +47,7 @@ check:
 
 ## install: Build and install Addax layout into PREFIX (default: /opt/app/addax)
 install: build
-	@mkdir -p "$(PREFIX)/bin" "$(PREFIX)/conf" "$(PREFIX)/job"
+	@mkdir -p "$(PREFIX)/bin" "$(PREFIX)/conf" "$(PREFIX)/job" "$(PREFIX)/log"
 	install -m 0755 $(BIN_DIR)/addax$(BIN_EXT) "$(PREFIX)/bin/addax$(BIN_EXT)"
 	@if [ "$(GOOS)" != "windows" ]; then \
 		install -m 0755 scripts/addax.sh "$(PREFIX)/bin/addax.sh"; \
@@ -67,7 +67,7 @@ dist:
 	@stage="$(DIST_DIR)/addax-$(VERSION)"; \
 	archive="addax-$(VERSION)-$(GOOS)-$(GOARCH)"; \
 	rm -rf "$$stage"; \
-	mkdir -p "$$stage/bin" "$$stage/conf" "$$stage/job"; \
+	mkdir -p "$$stage/bin" "$$stage/conf" "$$stage/job" "$$stage/log"; \
 	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o "$$stage/bin/addax$(BIN_EXT)" ./cmd/addax; \
 	if [ "$(GOOS)" != "windows" ]; then \
 		install -m 0755 scripts/addax.sh "$$stage/bin/addax.sh"; \

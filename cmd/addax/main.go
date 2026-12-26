@@ -64,6 +64,8 @@ func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
 		speedByteOvr   = fs.Int64("speed-byte", 0, "override byte/s rate limit if > 0")
 		speedRecOvr    = fs.Int64("speed-record", 0, "override record/s rate limit if > 0")
 		reportInterval = fs.Int("report-interval", 0, "progress report interval in ms (-1 disables, 0 uses config)")
+		logDir         = fs.String("log-dir", "", "directory for job log files (default: <addax_home>/log or ./log; 'none' disables)")
+		noLogFile      = fs.Bool("no-log-file", false, "disable writing job logs to a file")
 		params         stringSliceFlag
 		defines        stringSliceFlag
 	)
@@ -178,6 +180,24 @@ func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
 		reportDur = time.Duration(cfg.ReportInterval) * time.Millisecond
 	}
 
+	logOut := stderr
+	explicitLogDir := strings.TrimSpace(*logDir) != ""
+	logFile, logPath, logErr := openJobLogFile(*logDir, jobPath, *noLogFile)
+	if logErr != nil {
+		if explicitLogDir {
+			fmt.Fprintf(stderr, "ERROR: %v\n", logErr)
+			return 1
+		}
+		fmt.Fprintf(stderr, "%s WARN  log        - %v (continuing with console output only)\n",
+			time.Now().Format("2006-01-02 15:04:05.000"), logErr)
+	}
+	if logFile != nil {
+		defer logFile.Close()
+		logOut = io.MultiWriter(stderr, logFile)
+		fmt.Fprintf(logOut, "%s INFO  log        - writing job log to %s\n",
+			time.Now().Format("2006-01-02 15:04:05.000"), logPath)
+	}
+
 	_, err = engine.Run(ctx, cfg, engine.Options{
 		JobID:            *jobID,
 		Version:          version,
@@ -187,10 +207,10 @@ func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
 		BatchSize:        *batchSize,
 		MaxMemoryMB:      cfg.MaxMemoryMB,
 		ReportInterval:   reportDur,
-		LogWriter:        stderr,
+		LogWriter:        logOut,
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "JOB FAILED: %v\n", err)
+		fmt.Fprintf(logOut, "JOB FAILED: %v\n", err)
 		return 1
 	}
 

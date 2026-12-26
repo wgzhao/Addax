@@ -85,7 +85,7 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
         run: |
           stage="dist/addax-${{ steps.meta.outputs.version }}"
-          mkdir -p "${stage}/bin" "${stage}/conf" "${stage}/job"
+          mkdir -p "${stage}/bin" "${stage}/conf" "${stage}/job" "${stage}/log"
           go build \
             -trimpath \
             -ldflags="-s -w -X main.version=${{ steps.meta.outputs.version }} -X main.commit=${{ steps.meta.outputs.commit }} -X main.buildDate=${{ steps.meta.outputs.build_date }}" \
@@ -109,6 +109,7 @@ jobs:
           "${stage}/bin/addax" "${stage}/job/job.json"
           "${stage}/bin/addax.sh" -v
           "${stage}/bin/addax.sh" -j "-Xmx1G" -L info "${stage}/job/job.json"
+          rm -rf "${stage}/log"/*
 
       - name: Package archive
         run: |
