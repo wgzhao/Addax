@@ -14,6 +14,12 @@
 
 <p align="center"><b>简体中文</b> | <a href="README_en.md">English</a></p>
 
+> [!IMPORTANT]
+> **你当前位于 `next` 长期演进分支（Go 下一代离线批量采集引擎）。**
+> 本分支与 `master` 分支的 Java 稳定版长期并行维护并分别发版。关于 Go 引擎的设计说明、构建运行方式与基线评测数据，请参阅：
+> - Go 引擎说明：[go-engine/README.md](go-engine/README.md)
+> - 精度与性能基线评测报告：[go-engine/REPORT.md](go-engine/REPORT.md)（相较 Java 6.4.1 纯数据面提速 **2.7x–6.3x**、RSS 内存降低 **1–2 个数量级**，MySQL / PostgreSQL 全边界日期时间与跨时区验证 0 误差）
+
 Addax 是阿里开源 [DataX](https://github.com/alibaba/datax) 的活跃维护继任者—— 一个快速、通用的开源 ETL 工具，支持 30+ 关系型与非关系型数据源。在此基础上经过了大量的改进，持续活跃维护，并提供了更多的读写插件，详细情况可参考[与DataX的主要区别](difference.md)
 
 <p align="center"><b>需要可视化界面？</b> 配套的 <a href="https://github.com/wgzhao/addax-admin"><b>Addax Admin</b></a> 是面向 T+1 ODS 采集的 Web 管理控制台，在同一个界面里完成采集表管理、调度执行、历史补数、数据对账与告警。</p>
