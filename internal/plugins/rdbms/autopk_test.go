@@ -49,8 +49,9 @@ func TestChooseBestCandidate(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := chooseBestCandidate(tc.in); got != tc.want {
-				t.Fatalf("chooseBestCandidate() = %q, want %q", got, tc.want)
+			got, _ := chooseBestCandidate(tc.in)
+			if got.column != tc.want {
+				t.Fatalf("chooseBestCandidate() = %q, want %q", got.column, tc.want)
 			}
 		})
 	}

@@ -12,55 +12,73 @@ import (
 
 // planSplitsForTable selects the appropriate split strategy based on the
 // splitPk column type and configured splitMode ("range" vs "sample").
-// Supports integer, date/timestamp, string, and skew-resistant quantile sampling,
-// always appending a dedicated IS NULL split so nullable split keys never drop rows.
+// Supports integer, date/timestamp, string, and skew-resistant quantile sampling.
+// Appends a dedicated IS NULL split only when the split key may contain NULLs
+// (omitted for PRIMARY KEYs and columns reported NOT NULL by the driver).
 func (r *Reader) planSplitsForTable(
 	ctx context.Context,
 	db *sql.DB,
 	quotedTable string,
 	selectExpr string,
 	splitPk string,
+	knownNotNull bool,
 	targetSplits int,
 ) ([]string, bool, error) {
 	if targetSplits <= 1 {
 		return nil, false, nil
 	}
 	pk := r.dialect.QuoteIdent(splitPk)
-	pkType := r.probeSplitPkType(ctx, db, quotedTable, pk)
+	pkType, colNullable := r.probeSplitPkMeta(ctx, db, quotedTable, pk)
 
 	mode := strings.ToLower(strings.TrimSpace(r.param.SplitMode))
+	var (
+		queries []string
+		ok      bool
+		err     error
+	)
 	if mode == "sample" {
-		return r.planSampledSplits(ctx, db, quotedTable, selectExpr, pk, pkType, targetSplits)
-	}
-
-	switch pkType {
-	case columnar.TypeLong:
-		return r.planIntRangeSplits(ctx, db, quotedTable, selectExpr, pk, targetSplits)
-	case columnar.TypeDate, columnar.TypeTimestamp, columnar.TypeTimestampTZ:
-		return r.planTimeRangeSplits(ctx, db, quotedTable, selectExpr, pk, pkType, targetSplits)
-	case columnar.TypeString:
-		return r.planSampledSplits(ctx, db, quotedTable, selectExpr, pk, pkType, targetSplits)
-	default:
-		// Try integer range first; fall back to sampled splits for non-integer keys.
-		if q, ok, err := r.planIntRangeSplits(ctx, db, quotedTable, selectExpr, pk, targetSplits); ok || err != nil {
-			return q, ok, err
+		queries, ok, err = r.planSampledSplits(ctx, db, quotedTable, selectExpr, pk, pkType, targetSplits)
+	} else {
+		switch pkType {
+		case columnar.TypeLong:
+			queries, ok, err = r.planIntRangeSplits(ctx, db, quotedTable, selectExpr, pk, targetSplits)
+		case columnar.TypeDate, columnar.TypeTimestamp, columnar.TypeTimestampTZ:
+			queries, ok, err = r.planTimeRangeSplits(ctx, db, quotedTable, selectExpr, pk, pkType, targetSplits)
+		case columnar.TypeString:
+			queries, ok, err = r.planSampledSplits(ctx, db, quotedTable, selectExpr, pk, pkType, targetSplits)
+		default:
+			// Try integer range first; fall back to sampled splits for non-integer keys.
+			queries, ok, err = r.planIntRangeSplits(ctx, db, quotedTable, selectExpr, pk, targetSplits)
+			if !ok && err == nil {
+				queries, ok, err = r.planSampledSplits(ctx, db, quotedTable, selectExpr, pk, columnar.TypeString, targetSplits)
+			}
 		}
-		return r.planSampledSplits(ctx, db, quotedTable, selectExpr, pk, columnar.TypeString, targetSplits)
 	}
+	if err != nil || !ok {
+		return queries, ok, err
+	}
+	if !knownNotNull && colNullable {
+		queries = append(queries, fmt.Sprintf("SELECT %s FROM %s WHERE %s", selectExpr, quotedTable, r.appendWhere(pk+" IS NULL")))
+	}
+	return queries, true, nil
 }
 
-func (r *Reader) probeSplitPkType(ctx context.Context, db *sql.DB, quotedTable, quotedPK string) columnar.DataType {
+func (r *Reader) probeSplitPkMeta(ctx context.Context, db *sql.DB, quotedTable, quotedPK string) (columnar.DataType, bool) {
 	probeSQL := fmt.Sprintf("SELECT %s FROM %s WHERE 1=0", quotedPK, quotedTable)
 	rows, err := db.QueryContext(ctx, probeSQL)
 	if err != nil {
-		return columnar.TypeLong
+		return columnar.TypeLong, true
 	}
 	defer rows.Close()
 	cts, err := rows.ColumnTypes()
 	if err != nil || len(cts) == 0 {
-		return columnar.TypeLong
+		return columnar.TypeLong, true
 	}
-	return r.dialect.MapSQLType(cts[0].DatabaseTypeName())
+	nullable := true
+	if n, ok := cts[0].Nullable(); ok {
+		nullable = n
+	}
+	return r.dialect.MapSQLType(cts[0].DatabaseTypeName()), nullable
 }
 
 func (r *Reader) appendWhere(cond string) string {
@@ -119,7 +137,6 @@ func (r *Reader) planIntRangeSplits(
 		queries = append(queries, fmt.Sprintf("SELECT %s FROM %s WHERE %s", selectExpr, quotedTable, r.appendWhere(cond)))
 		cur = upper
 	}
-	queries = append(queries, fmt.Sprintf("SELECT %s FROM %s WHERE %s", selectExpr, quotedTable, r.appendWhere(pk+" IS NULL")))
 	return queries, true, nil
 }
 
@@ -267,9 +284,6 @@ func (r *Reader) buildBoundaryQueries(quotedTable, selectExpr, pk string, bounda
 	// Final range: pk >= b[last]
 	queries = append(queries, fmt.Sprintf("SELECT %s FROM %s WHERE %s",
 		selectExpr, quotedTable, r.appendWhere(fmt.Sprintf("%s >= %s", pk, boundaries[len(boundaries)-1]))))
-	// Dedicated NULL slice
-	queries = append(queries, fmt.Sprintf("SELECT %s FROM %s WHERE %s",
-		selectExpr, quotedTable, r.appendWhere(pk+" IS NULL")))
 	return queries
 }
 

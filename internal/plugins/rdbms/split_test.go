@@ -218,12 +218,13 @@ func TestAutoPkDetectionAndSplitting(t *testing.T) {
 		return string(splits[0].Payload)
 	}
 
-	t.Run("autoPk single integer PK", func(t *testing.T) {
+	t.Run("autoPk single integer PK omits IS NULL split", func(t *testing.T) {
+		// concurrency=4, default splitsPerChannel=4 => exactly 16 splits (no IS NULL split for PRIMARY KEY).
 		p := runCase(t, map[string]any{
 			"column":     []string{"id", "name"},
 			"autoPk":     true,
 			"connection": []map[string]any{{"jdbcUrl": []string{"jdbc:sqlite:" + dbPath}, "table": []string{"t_single_pk"}}},
-		}, 20, 4, 0)
+		}, 20, 16, 16)
 		if !containsStr(p, `WHERE \"id\"`) {
 			t.Fatalf("expected split query to use id, got %s", p)
 		}

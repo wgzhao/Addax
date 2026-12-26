@@ -16,17 +16,18 @@ type pkCandidate struct {
 // detectPrimaryKey probes database metadata to find the best single-column
 // primary key or unique key for parallel splitting, mirroring Java Addax's
 // GetPrimaryKeyUtil behavior (single-column keys only, numeric preferred).
-func (r *Reader) detectPrimaryKey(ctx context.Context, db *sql.DB, rawTable string) string {
+// Returns the selected column name and whether it is a PRIMARY KEY (guaranteed NOT NULL).
+func (r *Reader) detectPrimaryKey(ctx context.Context, db *sql.DB, rawTable string) (string, bool) {
 	schema, tableName, tableQuoted := splitSchemaAndTable(rawTable)
 	query := buildPrimaryKeyQuery(r.dialect.Name(), schema, tableName, tableQuoted, r.param.Username)
 	if query == "" {
-		return ""
+		return "", false
 	}
 
 	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
 		// Metadata probe failure falls back safely to a single split.
-		return ""
+		return "", false
 	}
 	defer rows.Close()
 
@@ -46,7 +47,11 @@ func (r *Reader) detectPrimaryKey(ctx context.Context, db *sql.DB, rawTable stri
 			keyType: strings.ToUpper(strings.TrimSpace(keyType.String)),
 		})
 	}
-	return chooseBestCandidate(candidates)
+	chosen, ok := chooseBestCandidate(candidates)
+	if !ok {
+		return "", false
+	}
+	return chosen.column, chosen.keyType == "PRI"
 }
 
 func splitSchemaAndTable(raw string) (schema, table string, tableQuoted bool) {
@@ -219,12 +224,12 @@ ORDER BY type ASC`, schemaExpr, escTable)
 // 1. If only one candidate exists, return it.
 // 2. Otherwise prefer numeric types (integer > decimal/float), preferring PRI over UNI.
 // 3. Fall back to the first candidate (PRI ordered ahead of UNI).
-func chooseBestCandidate(candidates []pkCandidate) string {
+func chooseBestCandidate(candidates []pkCandidate) (pkCandidate, bool) {
 	if len(candidates) == 0 {
-		return ""
+		return pkCandidate{}, false
 	}
 	if len(candidates) == 1 {
-		return candidates[0].column
+		return candidates[0], true
 	}
 
 	bestIdx := -1
@@ -245,9 +250,9 @@ func chooseBestCandidate(candidates []pkCandidate) string {
 		}
 	}
 	if bestIdx >= 0 {
-		return candidates[bestIdx].column
+		return candidates[bestIdx], true
 	}
-	return candidates[0].column
+	return candidates[0], true
 }
 
 // numericTypeRank scores SQL type names for split key suitability (0 = non-numeric).
