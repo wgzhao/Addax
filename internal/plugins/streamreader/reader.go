@@ -65,6 +65,7 @@ type compiledColumn struct {
 	// Increment parameters.
 	startVal int64
 	stepVal  int64
+	dateUnit string // "M" (month) or "y" (year) for calendar-aware increments
 }
 
 type splitPayload struct {
@@ -261,6 +262,20 @@ func fillColumn(
 		}
 
 	case ruleIncr:
+		if cc.dateUnit == "M" || cc.dateUnit == "y" {
+			base := time.UnixMicro(cc.startVal).UTC()
+			for i := range n {
+				off := int((startOrdinal + int64(i)) * cc.stepVal)
+				var t time.Time
+				if cc.dateUnit == "M" {
+					t = base.AddDate(0, off, 0)
+				} else {
+					t = base.AddDate(off, 0, 0)
+				}
+				cv.Int64s = append(cv.Int64s, t.UnixMicro())
+			}
+			return
+		}
 		cur := cc.startVal + startOrdinal*cc.stepVal
 		step := cc.stepVal
 		for range n {
@@ -444,28 +459,76 @@ func parseRandom(cc *compiledColumn, spec string) error {
 }
 
 func parseIncr(cc *compiledColumn, spec string) error {
-	if cc.dataType != columnar.TypeLong {
-		return fmt.Errorf("incr currently supports long column, got %s", cc.dataType)
-	}
 	parts := strings.Split(spec, ",")
-	if len(parts) < 1 || len(parts) > 2 {
-		return fmt.Errorf("invalid incr spec %q", spec)
-	}
-	startV, err := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
-	if err != nil {
-		return fmt.Errorf("parse incr start: %w", err)
-	}
-	stepV := int64(1)
-	if len(parts) == 2 {
-		stepV, err = strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
-		if err != nil {
-			return fmt.Errorf("parse incr step: %w", err)
+	switch cc.dataType {
+	case columnar.TypeLong:
+		if len(parts) < 1 || len(parts) > 2 {
+			return fmt.Errorf("invalid incr spec %q", spec)
 		}
+		startV, err := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
+		if err != nil {
+			return fmt.Errorf("parse incr start: %w", err)
+		}
+		stepV := int64(1)
+		if len(parts) == 2 {
+			stepV, err = strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+			if err != nil {
+				return fmt.Errorf("parse incr step: %w", err)
+			}
+		}
+		cc.kind = ruleIncr
+		cc.startVal = startV
+		cc.stepVal = stepV
+		return nil
+
+	case columnar.TypeDate, columnar.TypeTimestamp, columnar.TypeTimestampTZ:
+		if len(parts) < 1 || len(parts) > 3 {
+			return fmt.Errorf("invalid date incr spec %q", spec)
+		}
+		startUs, err := parseTimestampMicros(strings.TrimSpace(parts[0]))
+		if err != nil {
+			return fmt.Errorf("parse date incr start: %w", err)
+		}
+		stepV := int64(1)
+		if len(parts) >= 2 && strings.TrimSpace(parts[1]) != "" {
+			stepV, err = strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+			if err != nil {
+				return fmt.Errorf("parse date incr step: %w", err)
+			}
+		}
+		unit := "d"
+		if len(parts) == 3 && strings.TrimSpace(parts[2]) != "" {
+			unit = strings.TrimSpace(parts[2])
+		}
+		cc.kind = ruleIncr
+		cc.startVal = startUs
+		switch unit {
+		case "d", "D", "day", "days":
+			cc.stepVal = stepV * 86_400_000_000
+		case "h", "H", "hour", "hours":
+			cc.stepVal = stepV * 3_600_000_000
+		case "m", "min", "minute", "minutes":
+			cc.stepVal = stepV * 60_000_000
+		case "s", "S", "sec", "second", "seconds":
+			cc.stepVal = stepV * 1_000_000
+		case "ms":
+			cc.stepVal = stepV * 1_000
+		case "us":
+			cc.stepVal = stepV
+		case "M", "month", "months":
+			cc.dateUnit = "M"
+			cc.stepVal = stepV
+		case "y", "Y", "year", "years":
+			cc.dateUnit = "y"
+			cc.stepVal = stepV
+		default:
+			return fmt.Errorf("unsupported date incr unit %q", unit)
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("incr currently supports long/date columns, got %s", cc.dataType)
 	}
-	cc.kind = ruleIncr
-	cc.startVal = startV
-	cc.stepVal = stepV
-	return nil
 }
 
 func rawValueToString(raw json.RawMessage) string {

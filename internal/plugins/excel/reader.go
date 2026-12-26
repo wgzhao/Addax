@@ -277,6 +277,13 @@ func (r *Reader) ReadSplit(
 				continue
 			}
 			val := rec[srcIdx]
+			if spec.dataType == columnar.TypeString && (val == "TRUE" || val == "FALSE") {
+				if cellName, cerr := excelize.CoordinatesToCellName(srcIdx+1, rowIdx); cerr == nil {
+					if ct, terr := f.GetCellType(sheetName, cellName); terr == nil && ct == excelize.CellTypeBool {
+						val = strings.ToLower(val)
+					}
+				}
+			}
 			if r.trim {
 				val = strings.TrimSpace(val)
 			}

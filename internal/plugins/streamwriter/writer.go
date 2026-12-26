@@ -267,7 +267,18 @@ func appendFormattedRow(dst []byte, batch *columnar.Batch, row int, delim, nullF
 		case columnar.TypeLong:
 			dst = strconv.AppendInt(dst, col.Int64s[row], 10)
 		case columnar.TypeDouble:
+			startIdx := len(dst)
 			dst = strconv.AppendFloat(dst, col.Float64s[row], 'f', -1, 64)
+			hasDot := false
+			for _, b := range dst[startIdx:] {
+				if b == '.' || b == 'e' || b == 'E' {
+					hasDot = true
+					break
+				}
+			}
+			if !hasDot {
+				dst = append(dst, '.', '0')
+			}
 		case columnar.TypeBool:
 			dst = strconv.AppendBool(dst, col.Bools[row])
 		case columnar.TypeDate, columnar.TypeTimestamp, columnar.TypeTimestampTZ:

@@ -133,7 +133,8 @@ func dbfFieldToColumnarType(f fieldDesc) columnar.DataType {
 		if f.Scale == 0 {
 			return columnar.TypeLong
 		}
-		return columnar.TypeDouble
+		// Preserve exact fixed-point decimal string (e.g. 0.00, 100.50).
+		return columnar.TypeString
 	case 'I':
 		return columnar.TypeLong
 	case 'L':

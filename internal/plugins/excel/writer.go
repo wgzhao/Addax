@@ -170,10 +170,15 @@ func (w *Writer) OpenSplit(_ context.Context, splitID string) (spi.SplitWriter, 
 }
 
 func (w *Writer) CommitJob(_ context.Context, splitIDs []string) error {
+	single := len(splitIDs) == 1
 	for _, id := range splitIDs {
 		name := w.outputFileName(id)
+		dstName := name
+		if single {
+			dstName = strings.TrimSuffix(w.fileName, ".xlsx") + ".xlsx"
+		}
 		src := filepath.Join(w.stagingDir, name)
-		dst := filepath.Join(w.path, name)
+		dst := filepath.Join(w.path, dstName)
 		if err := os.Rename(src, dst); err != nil {
 			return fmt.Errorf("excelwriter: publish split file %s -> %s: %w", src, dst, err)
 		}

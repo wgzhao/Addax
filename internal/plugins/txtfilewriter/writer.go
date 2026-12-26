@@ -35,21 +35,29 @@ type rawParam struct {
 	Format         string   `json:"format"`
 	Compress       string   `json:"compress"`
 	Header         []string `json:"header"`
+	Table          string   `json:"table"`
+	Column         []string `json:"column"`
+	BatchSize      int      `json:"batchSize"`
 }
 
 type Writer struct {
-	jobID          string
-	path           string
-	fileName       string
-	writeMode      string
-	fieldDelimiter string
-	fileFormat     string
-	nullFormat     string
-	dateLayout     string
-	compress       string
-	headerLine     string
-	stagingDir     string
-	devNullMode    bool
+	jobID              string
+	path               string
+	fileName           string
+	writeMode          string
+	fieldDelimiter     string
+	fileFormat         string
+	nullFormat         string
+	dateLayout         string
+	dateOnlyLayout     string
+	hasExplicitDateFmt bool
+	compress           string
+	headerLine         string
+	sqlTable           string
+	sqlColumns         []string
+	sqlBatchSize       int
+	stagingDir         string
+	devNullMode        bool
 }
 
 func (w *Writer) Init(raw json.RawMessage, jobID string) error {
@@ -93,11 +101,24 @@ func (w *Writer) Init(raw json.RawMessage, jobID string) error {
 		w.nullFormat = ""
 	}
 
-	df := p.DateFormat
+	df := strings.TrimSpace(p.DateFormat)
 	if df == "" {
-		df = p.Format
+		df = strings.TrimSpace(p.Format)
 	}
+	w.hasExplicitDateFmt = df != ""
 	w.dateLayout = javaDateFormatToGo(df)
+	if w.hasExplicitDateFmt {
+		w.dateOnlyLayout = w.dateLayout
+	} else {
+		w.dateOnlyLayout = "2006-01-02"
+	}
+
+	w.sqlTable = strings.TrimSpace(p.Table)
+	w.sqlColumns = p.Column
+	w.sqlBatchSize = p.BatchSize
+	if w.sqlBatchSize <= 0 {
+		w.sqlBatchSize = 1000
+	}
 
 	w.compress = strings.ToLower(strings.TrimSpace(p.Compress))
 	if w.compress != "" && w.compress != "gzip" && w.compress != "gz" {
@@ -214,20 +235,62 @@ func (w *Writer) newSplitWriter(f *os.File, tmpPath, finalPath string, devNull b
 	}, nil
 }
 
+func (w *Writer) singleOutputFileName() string {
+	base := w.fileName
+	if !strings.Contains(w.fileName, ".") {
+		base = base + "." + w.fileFormat
+	}
+	if w.compress == "gzip" || w.compress == "gz" {
+		base += ".gz"
+	}
+	return base
+}
+
 func (w *Writer) CommitJob(_ context.Context, splitIDs []string) error {
 	if w.devNullMode {
 		return nil
 	}
+	single := len(splitIDs) == 1
 	for _, id := range splitIDs {
 		name := w.outputFileName(id)
+		dstName := name
+		if single {
+			dstName = w.singleOutputFileName()
+		}
 		src := filepath.Join(w.stagingDir, name)
-		dst := filepath.Join(w.path, name)
+		dst := filepath.Join(w.path, dstName)
+		if w.writeMode == "append" {
+			if _, err := os.Stat(dst); err == nil {
+				if err := appendFileContents(dst, src); err != nil {
+					return fmt.Errorf("txtfilewriter: append split file %s -> %s: %w", src, dst, err)
+				}
+				_ = os.Remove(src)
+				continue
+			}
+		}
 		if err := os.Rename(src, dst); err != nil {
 			return fmt.Errorf("txtfilewriter: publish split file %s -> %s: %w", src, dst, err)
 		}
 	}
 	_ = os.RemoveAll(w.stagingDir)
 	return nil
+}
+
+func appendFileContents(dstPath, srcPath string) error {
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
 }
 
 func (w *Writer) Close() error {
@@ -247,16 +310,20 @@ type splitWriter struct {
 }
 
 func (s *splitWriter) WriteBatch(_ context.Context, batch *columnar.Batch) error {
+	if s.parent.fileFormat == "sql" {
+		return s.writeSQLBatch(batch)
+	}
 	delim := s.parent.fieldDelimiter
 	nullFmt := s.parent.nullFormat
 	dateLayout := s.parent.dateLayout
-	isCSV := s.parent.fileFormat == "csv"
+	dateOnlyLayout := s.parent.dateOnlyLayout
+	isCSV := s.parent.fileFormat == "csv" || (s.parent.fileFormat == "text" && delim == ",")
 
 	// Format an entire batch into a reusable scratch buffer before writing
 	// to amortize io.Writer call overhead.
 	s.buf = s.buf[:0]
 	for row := range batch.NumRows {
-		s.buf = appendRow(s.buf, batch, row, delim, nullFmt, dateLayout, isCSV)
+		s.buf = appendRow(s.buf, batch, row, delim, nullFmt, dateLayout, dateOnlyLayout, isCSV)
 		if len(s.buf) >= 60*1024 {
 			if _, err := s.out.Write(s.buf); err != nil {
 				return err
@@ -270,6 +337,86 @@ func (s *splitWriter) WriteBatch(_ context.Context, batch *columnar.Batch) error
 		}
 	}
 	return nil
+}
+
+func (s *splitWriter) writeSQLBatch(batch *columnar.Batch) error {
+	if batch.NumRows == 0 {
+		return nil
+	}
+	table := s.parent.sqlTable
+	if table == "" {
+		table = strings.TrimSuffix(s.parent.fileName, filepath.Ext(s.parent.fileName))
+	}
+	cols := s.parent.sqlColumns
+	if len(cols) == 0 && batch.Schema != nil {
+		cols = make([]string, len(batch.Schema.Fields))
+		for i, f := range batch.Schema.Fields {
+			cols[i] = f.Name
+		}
+	}
+	prefix := fmt.Sprintf("INSERT INTO %s(%s) VALUES ", table, strings.Join(cols, ","))
+	chunk := s.parent.sqlBatchSize
+	if chunk <= 0 {
+		chunk = 1000
+	}
+	s.buf = s.buf[:0]
+	for start := 0; start < batch.NumRows; start += chunk {
+		end := min(start+chunk, batch.NumRows)
+		s.buf = append(s.buf, prefix...)
+		for row := start; row < end; row++ {
+			if row > start {
+				s.buf = append(s.buf, ", "...)
+			}
+			s.buf = append(s.buf, '(')
+			for i := range batch.Columns {
+				if i > 0 {
+					s.buf = append(s.buf, ',')
+				}
+				col := &batch.Columns[i]
+				if col.IsNull(row) {
+					s.buf = append(s.buf, "NULL"...)
+					continue
+				}
+				switch col.Type {
+				case columnar.TypeLong:
+					s.buf = strconv.AppendInt(s.buf, col.Int64s[row], 10)
+				case columnar.TypeDouble:
+					s.buf = strconv.AppendFloat(s.buf, col.Float64s[row], 'f', -1, 64)
+				case columnar.TypeBool:
+					if col.Bools[row] {
+						s.buf = append(s.buf, '1')
+					} else {
+						s.buf = append(s.buf, '0')
+					}
+				case columnar.TypeDate:
+					t := time.UnixMicro(col.Int64s[row]).UTC()
+					s.buf = append(s.buf, '\'')
+					s.buf = t.AppendFormat(s.buf, s.parent.dateOnlyLayout)
+					s.buf = append(s.buf, '\'')
+				case columnar.TypeTimestamp, columnar.TypeTimestampTZ:
+					t := time.UnixMicro(col.Int64s[row]).UTC()
+					s.buf = append(s.buf, '\'')
+					s.buf = t.AppendFormat(s.buf, s.parent.dateLayout)
+					s.buf = append(s.buf, '\'')
+				default:
+					raw := col.BytesAt(row)
+					s.buf = append(s.buf, '\'')
+					for _, b := range raw {
+						if b == '\'' {
+							s.buf = append(s.buf, '\'', '\'')
+						} else {
+							s.buf = append(s.buf, b)
+						}
+					}
+					s.buf = append(s.buf, '\'')
+				}
+			}
+			s.buf = append(s.buf, ')')
+		}
+		s.buf = append(s.buf, ';', '\n')
+	}
+	_, err := s.out.Write(s.buf)
+	return err
 }
 
 func (s *splitWriter) Commit(_ context.Context) error {
@@ -310,6 +457,7 @@ func appendRow(
 	delim string,
 	nullFmt string,
 	dateLayout string,
+	dateOnlyLayout string,
 	isCSV bool,
 ) []byte {
 	for i := range batch.Columns {
@@ -335,10 +483,25 @@ func appendRow(
 		case columnar.TypeLong:
 			dst = strconv.AppendInt(dst, col.Int64s[row], 10)
 		case columnar.TypeDouble:
+			startIdx := len(dst)
 			dst = strconv.AppendFloat(dst, col.Float64s[row], 'f', -1, 64)
+			// Match Java Double.toString for integral floats (e.g. 0.0 instead of 0).
+			hasDot := false
+			for _, b := range dst[startIdx:] {
+				if b == '.' || b == 'e' || b == 'E' {
+					hasDot = true
+					break
+				}
+			}
+			if !hasDot {
+				dst = append(dst, '.', '0')
+			}
 		case columnar.TypeBool:
 			dst = strconv.AppendBool(dst, col.Bools[row])
-		case columnar.TypeDate, columnar.TypeTimestamp, columnar.TypeTimestampTZ:
+		case columnar.TypeDate:
+			t := time.UnixMicro(col.Int64s[row]).UTC()
+			dst = t.AppendFormat(dst, dateOnlyLayout)
+		case columnar.TypeTimestamp, columnar.TypeTimestampTZ:
 			t := time.UnixMicro(col.Int64s[row]).UTC()
 			dst = t.AppendFormat(dst, dateLayout)
 		default:
@@ -352,6 +515,9 @@ func appendRow(
 }
 
 func needsCSVQuote(b []byte, delim string) bool {
+	if len(b) > 0 && (b[0] == ' ' || b[len(b)-1] == ' ' || b[0] == '\t' || b[len(b)-1] == '\t') {
+		return true
+	}
 	delimByte := byte(',')
 	if len(delim) > 0 {
 		delimByte = delim[0]

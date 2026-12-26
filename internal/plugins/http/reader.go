@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -32,6 +33,7 @@ type readerRawParam struct {
 	Username   string            `json:"username"`
 	Password   string            `json:"password"`
 	Token      string            `json:"token"`
+	AuthConfig *authConfigParam  `json:"authConfig"`
 	IsPage     bool              `json:"isPage"`
 	PageParams *pageParamsConfig `json:"pageParams"`
 	ResultKey  string            `json:"resultKey"`
@@ -39,6 +41,14 @@ type readerRawParam struct {
 	DateFormat string            `json:"dateFormat"`
 	Timeout    int               `json:"timeout"`
 	Column     []json.RawMessage `json:"column"`
+}
+
+type authConfigParam struct {
+	URL       string            `json:"url"`
+	Method    string            `json:"method"`
+	Headers   map[string]string `json:"headers"`
+	Body      json.RawMessage   `json:"body"`
+	ResultKey string            `json:"resultKey"`
 }
 
 type pageParamsConfig struct {
@@ -158,12 +168,27 @@ func (r *Reader) Init(raw json.RawMessage) error {
 	}
 	r.client = &http.Client{Timeout: timeout}
 
+	if p.AuthConfig != nil && strings.TrimSpace(p.AuthConfig.URL) != "" {
+		tok, err := r.fetchAuthToken(p.AuthConfig)
+		if err != nil {
+			return fmt.Errorf("httpreader: authConfig: %w", err)
+		}
+		r.token = tok
+	}
+
 	cols, err := parseColumns(p.Column, javaDateFormatToGo(p.DateFormat))
 	if err != nil {
 		return fmt.Errorf("httpreader: %w", err)
 	}
 	if len(cols) == 0 {
 		return fmt.Errorf("httpreader: column is required")
+	}
+	if len(cols) == 1 && strings.TrimSpace(cols[0].path) == "*" {
+		inferred, err := r.inferWildcardColumns(javaDateFormatToGo(p.DateFormat))
+		if err != nil {
+			return fmt.Errorf("httpreader: infer wildcard columns: %w", err)
+		}
+		cols = inferred
 	}
 	r.columns = cols
 	fields := make([]columnar.Field, len(cols))
@@ -176,6 +201,77 @@ func (r *Reader) Init(raw json.RawMessage) error {
 	}
 	r.schema = &columnar.Schema{Fields: fields}
 	return nil
+}
+
+func (r *Reader) fetchAuthToken(ac *authConfigParam) (string, error) {
+	method := strings.ToUpper(strings.TrimSpace(ac.Method))
+	if method == "" {
+		method = http.MethodPost
+	}
+	var bodyReader io.Reader
+	if len(bytes.TrimSpace(ac.Body)) > 0 && !bytes.Equal(bytes.TrimSpace(ac.Body), []byte("null")) {
+		bodyReader = bytes.NewReader(ac.Body)
+	}
+	req, err := http.NewRequest(method, strings.TrimSpace(ac.URL), bodyReader)
+	if err != nil {
+		return "", err
+	}
+	if bodyReader != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	for k, v := range ac.Headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("HTTP %d from %s: %s", resp.StatusCode, ac.URL, strings.TrimSpace(string(data)))
+	}
+	var decoded any
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return "", fmt.Errorf("parse auth response json: %w", err)
+	}
+	val, ok := evalJSONPath(decoded, ac.ResultKey)
+	if !ok || val == nil {
+		return "", fmt.Errorf("token key %q not found in auth response", ac.ResultKey)
+	}
+	return fmt.Sprint(val), nil
+}
+
+func (r *Reader) inferWildcardColumns(defaultDateLayout string) ([]columnSpec, error) {
+	items, err := r.fetchPage(context.Background(), r.urls[0], r.pageIndexInit)
+	if err != nil {
+		return nil, err
+	}
+	if len(items) == 0 {
+		return []columnSpec{{name: "col_0", path: "$", dataType: columnar.TypeString, dateLayout: defaultDateLayout}}, nil
+	}
+	obj, ok := items[0].(map[string]any)
+	if !ok || len(obj) == 0 {
+		return []columnSpec{{name: "col_0", path: "$", dataType: columnar.TypeString, dateLayout: defaultDateLayout}}, nil
+	}
+	keys := make([]string, 0, len(obj))
+	for k := range obj {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	cols := make([]columnSpec, len(keys))
+	for i, k := range keys {
+		cols[i] = columnSpec{
+			name:       k,
+			path:       "$." + k,
+			dataType:   columnar.TypeString,
+			dateLayout: defaultDateLayout,
+		}
+	}
+	return cols, nil
 }
 
 func (r *Reader) Schema() *columnar.Schema {

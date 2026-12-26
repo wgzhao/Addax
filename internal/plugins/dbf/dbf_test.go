@@ -106,15 +106,15 @@ func TestDBFRoundtrip(t *testing.T) {
 		t.Fatalf("expected 2 rows, got %d", sink.rows)
 	}
 	got := sink.batches[0]
-	if got.Columns[0].Int64s[0] != 101 || string(got.Columns[1].BytesAt(0)) != "Alice" || got.Columns[2].Float64s[0] != 123.45 || !got.Columns[3].Bools[0] {
+	if got.Columns[0].Int64s[0] != 101 || string(got.Columns[1].BytesAt(0)) != "Alice" || string(got.Columns[2].BytesAt(0)) != "123.45" || !got.Columns[3].Bools[0] {
 		t.Fatalf("unexpected row 0 values")
 	}
 	wantDate := time.Date(2024, 6, 15, 0, 0, 0, 0, time.UTC).UnixMicro()
 	if got.Columns[4].Int64s[0] != wantDate {
 		t.Fatalf("expected date %d, got %d", wantDate, got.Columns[4].Int64s[0])
 	}
-	if !got.Columns[1].IsNull(1) || !got.Columns[4].IsNull(1) {
-		t.Fatalf("expected nulls in row 1")
+	if string(got.Columns[1].BytesAt(1)) != "" || !got.Columns[4].IsNull(1) {
+		t.Fatalf("expected blank char and null date in row 1")
 	}
 
 	// 2. Explicit column projection + constant

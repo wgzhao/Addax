@@ -60,7 +60,8 @@ type columnSpec struct {
 }
 
 type splitPayload struct {
-	Path string `json:"path"`
+	Path  string   `json:"path,omitempty"`
+	Paths []string `json:"paths,omitempty"`
 }
 
 type Reader struct {
@@ -149,10 +150,21 @@ func (r *Reader) Schema() *columnar.Schema {
 	return r.schema
 }
 
-func (r *Reader) Plan(_ int) ([]spi.Split, error) {
-	splits := make([]spi.Split, 0, len(r.files))
+func (r *Reader) Plan(concurrency int) ([]spi.Split, error) {
+	if len(r.files) == 0 {
+		return nil, nil
+	}
+	numSplits := len(r.files)
+	if concurrency > 0 && concurrency < numSplits {
+		numSplits = concurrency
+	}
+	buckets := make([][]string, numSplits)
 	for i, path := range r.files {
-		payload, err := json.Marshal(splitPayload{Path: path})
+		buckets[i%numSplits] = append(buckets[i%numSplits], path)
+	}
+	splits := make([]spi.Split, 0, numSplits)
+	for i, paths := range buckets {
+		payload, err := json.Marshal(splitPayload{Paths: paths})
 		if err != nil {
 			return nil, err
 		}
@@ -174,10 +186,28 @@ func (r *Reader) ReadSplit(
 	if err := json.Unmarshal(sp.Payload, &pl); err != nil {
 		return fmt.Errorf("txtfilereader: decode split payload: %w", err)
 	}
+	paths := pl.Paths
+	if len(paths) == 0 && pl.Path != "" {
+		paths = []string{pl.Path}
+	}
+	for _, filePath := range paths {
+		if err := r.readOneFile(ctx, sp.ID, filePath, pool, sink); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-	rc, err := openMaybeGzip(pl.Path, r.compress)
+func (r *Reader) readOneFile(
+	ctx context.Context,
+	splitID string,
+	filePath string,
+	pool *columnar.BoundedPool,
+	sink spi.BatchSink,
+) error {
+	rc, err := openMaybeGzip(filePath, r.compress)
 	if err != nil {
-		return fmt.Errorf("txtfilereader: open %s: %w", pl.Path, err)
+		return fmt.Errorf("txtfilereader: open %s: %w", filePath, err)
 	}
 	defer rc.Close()
 
@@ -207,7 +237,7 @@ func (r *Reader) ReadSplit(
 			return nil
 		}
 		if err != nil {
-			return fmt.Errorf("txtfilereader: read header %s: %w", pl.Path, err)
+			return fmt.Errorf("txtfilereader: read header %s: %w", filePath, err)
 		}
 		headerMap := make(map[string]int, len(hdr))
 		for idx, h := range hdr {
@@ -224,7 +254,7 @@ func (r *Reader) ReadSplit(
 				idx, ok = headerMap[strings.TrimSpace(c.name)]
 			}
 			if !ok {
-				return fmt.Errorf("txtfilereader: column %q not found in header of %s", c.name, pl.Path)
+				return fmt.Errorf("txtfilereader: column %q not found in header of %s", c.name, filePath)
 			}
 			colIndices[i] = idx
 		}
@@ -237,7 +267,7 @@ func (r *Reader) ReadSplit(
 		if batch == nil || batch.NumRows == 0 {
 			return nil
 		}
-		batch.SplitID = sp.ID
+		batch.SplitID = splitID
 		batch.RecomputeBytes()
 		if err := sink.Send(ctx, batch); err != nil {
 			pool.Release(batch)
@@ -264,7 +294,7 @@ func (r *Reader) ReadSplit(
 			if batch != nil {
 				pool.Release(batch)
 			}
-			return fmt.Errorf("txtfilereader: read %s row %d: %w", pl.Path, rowNum+1, err)
+			return fmt.Errorf("txtfilereader: read %s row %d: %w", filePath, rowNum+1, err)
 		}
 		rowNum++
 
@@ -294,7 +324,7 @@ func (r *Reader) ReadSplit(
 			val := rec[srcIdx]
 			if err := appendParsedValue(cv, val, spec.dateLayout, r.nullFormat, r.hasNullFormat); err != nil {
 				pool.Release(batch)
-				return fmt.Errorf("txtfilereader: %s row %d col %d (%q): %w", pl.Path, rowNum, colIdx, val, err)
+				return fmt.Errorf("txtfilereader: %s row %d col %d (%q): %w", filePath, rowNum, colIdx, val, err)
 			}
 		}
 		batch.NumRows++
@@ -654,6 +684,8 @@ func parseTimeMicros(s, layout string) (int64, error) {
 		"2006-01-02 15:04:05.999999999",
 		"2006-01-02 15:04:05",
 		"2006-01-02",
+		"2006-1-2 15:4:5",
+		"2006-1-2",
 		"2006/01/02 15:04:05",
 		"2006/01/02",
 		"20060102",

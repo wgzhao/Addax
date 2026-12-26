@@ -336,6 +336,11 @@ func appendDBFField(cv *columnar.ColumnVector, fd fieldDesc, raw []byte, nullFmt
 		return nil
 	}
 	if trimmed == "" {
+		// DBF character fields have no distinct NULL flag; blank spaces represent empty string.
+		if fd.Type == 'C' && cv.Type == columnar.TypeString {
+			cv.AppendString("")
+			return nil
+		}
 		cv.AppendNull()
 		return nil
 	}
