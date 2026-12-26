@@ -12,16 +12,16 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 
 	"github.com/wgzhao/addax/internal/columnar"
-	"github.com/wgzhao/addax/internal/plugin"
 	"github.com/wgzhao/addax/internal/plugins/rdbms"
+	"github.com/wgzhao/addax/internal/spi"
 )
 
 func init() {
 	d := &Dialect{}
-	plugin.RegisterReader("postgresqlreader", func() plugin.Reader {
+	spi.RegisterReader("postgresqlreader", func() spi.Reader {
 		return rdbms.NewReader(d)
 	})
-	plugin.RegisterWriter("postgresqlwriter", func() plugin.Writer {
+	spi.RegisterWriter("postgresqlwriter", func() spi.Writer {
 		return rdbms.NewWriter(d)
 	})
 }

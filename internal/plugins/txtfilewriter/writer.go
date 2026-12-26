@@ -15,11 +15,11 @@ import (
 	"time"
 
 	"github.com/wgzhao/addax/internal/columnar"
-	"github.com/wgzhao/addax/internal/plugin"
+	"github.com/wgzhao/addax/internal/spi"
 )
 
 func init() {
-	plugin.RegisterWriter("txtfilewriter", func() plugin.Writer {
+	spi.RegisterWriter("txtfilewriter", func() spi.Writer {
 		return &Writer{}
 	})
 }
@@ -166,7 +166,7 @@ func (w *Writer) outputFileName(splitID string) string {
 	return base
 }
 
-func (w *Writer) OpenSplit(_ context.Context, splitID string) (plugin.SplitWriter, error) {
+func (w *Writer) OpenSplit(_ context.Context, splitID string) (spi.SplitWriter, error) {
 	if w.devNullMode {
 		f, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 		if err != nil {
@@ -185,7 +185,7 @@ func (w *Writer) OpenSplit(_ context.Context, splitID string) (plugin.SplitWrite
 	return w.newSplitWriter(f, tmpPath, finalStagingPath, false)
 }
 
-func (w *Writer) newSplitWriter(f *os.File, tmpPath, finalPath string, devNull bool) (plugin.SplitWriter, error) {
+func (w *Writer) newSplitWriter(f *os.File, tmpPath, finalPath string, devNull bool) (spi.SplitWriter, error) {
 	bw := bufio.NewWriterSize(f, 256*1024)
 	var (
 		out io.Writer = bw

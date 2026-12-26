@@ -11,11 +11,11 @@ import (
 	"time"
 
 	"github.com/wgzhao/addax/internal/columnar"
-	"github.com/wgzhao/addax/internal/plugin"
+	"github.com/wgzhao/addax/internal/spi"
 )
 
 func init() {
-	plugin.RegisterReader("streamreader", func() plugin.Reader {
+	spi.RegisterReader("streamreader", func() spi.Reader {
 		return &Reader{}
 	})
 }
@@ -123,7 +123,7 @@ func (r *Reader) Schema() *columnar.Schema {
 // Plan generates deterministic splits totaling concurrency * sliceRecordCount
 // (matching Addax's total record count semantics) while oversubscribing splits
 // so workers dynamically balance work.
-func (r *Reader) Plan(concurrency int) ([]plugin.Split, error) {
+func (r *Reader) Plan(concurrency int) ([]spi.Split, error) {
 	if concurrency < 1 {
 		concurrency = 1
 	}
@@ -140,7 +140,7 @@ func (r *Reader) Plan(concurrency int) ([]plugin.Split, error) {
 	base := totalRows / int64(numSplits)
 	rem := totalRows % int64(numSplits)
 
-	splits := make([]plugin.Split, 0, numSplits)
+	splits := make([]spi.Split, 0, numSplits)
 	var offset int64
 	for i := range numSplits {
 		cnt := base
@@ -151,7 +151,7 @@ func (r *Reader) Plan(concurrency int) ([]plugin.Split, error) {
 			StartOrdinal: offset,
 			Count:        cnt,
 		})
-		splits = append(splits, plugin.Split{
+		splits = append(splits, spi.Split{
 			ID:      fmt.Sprintf("split-%04d", i),
 			Payload: payload,
 		})
@@ -162,9 +162,9 @@ func (r *Reader) Plan(concurrency int) ([]plugin.Split, error) {
 
 func (r *Reader) ReadSplit(
 	ctx context.Context,
-	sp plugin.Split,
+	sp spi.Split,
 	pool *columnar.BoundedPool,
-	sink plugin.BatchSink,
+	sink spi.BatchSink,
 ) error {
 	var pl splitPayload
 	if err := json.Unmarshal(sp.Payload, &pl); err != nil {

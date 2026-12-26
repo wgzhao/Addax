@@ -11,7 +11,7 @@ import (
 	"github.com/wgzhao/addax/internal/checkpoint"
 	"github.com/wgzhao/addax/internal/columnar"
 	"github.com/wgzhao/addax/internal/config"
-	"github.com/wgzhao/addax/internal/plugin"
+	"github.com/wgzhao/addax/internal/spi"
 )
 
 type Options struct {
@@ -70,13 +70,13 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 		opts.JobID = fmt.Sprintf("job-%d", start.UnixNano())
 	}
 
-	reader, err := plugin.NewReader(content.Reader.Name)
+	reader, err := spi.NewReader(content.Reader.Name)
 	if err != nil {
 		return nil, err
 	}
 	defer reader.Close()
 
-	writer, err := plugin.NewWriter(content.Writer.Name)
+	writer, err := spi.NewWriter(content.Writer.Name)
 	if err != nil {
 		return nil, err
 	}
@@ -132,9 +132,9 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 	pool := columnar.NewBoundedPool(schema, poolSlots, opts.BatchSize)
 
 	// Shared dynamic split queue: workers claim splits as they become free.
-	splitQueue := make(chan plugin.Split, len(pendingRecords))
+	splitQueue := make(chan spi.Split, len(pendingRecords))
 	for _, rec := range pendingRecords {
-		splitQueue <- plugin.Split{ID: rec.ID, Payload: rec.Payload}
+		splitQueue <- spi.Split{ID: rec.ID, Payload: rec.Payload}
 	}
 	close(splitQueue)
 
@@ -231,9 +231,9 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 // handoff channel so memory stays strictly capped and batches return to the pool.
 func executeSplit(
 	ctx context.Context,
-	sp plugin.Split,
-	reader plugin.Reader,
-	writer plugin.Writer,
+	sp spi.Split,
+	reader spi.Reader,
+	writer spi.Writer,
 	pool *columnar.BoundedPool,
 ) (int64, int64, error) {
 	sw, err := writer.OpenSplit(ctx, sp.ID)

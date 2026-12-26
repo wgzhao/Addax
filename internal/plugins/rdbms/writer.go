@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/wgzhao/addax/internal/columnar"
-	"github.com/wgzhao/addax/internal/plugin"
+	"github.com/wgzhao/addax/internal/spi"
 )
 
 type Writer struct {
@@ -139,7 +139,7 @@ func (w *Writer) resolveColumns(ctx context.Context) error {
 	return nil
 }
 
-func (w *Writer) OpenSplit(_ context.Context, _ string) (plugin.SplitWriter, error) {
+func (w *Writer) OpenSplit(_ context.Context, _ string) (spi.SplitWriter, error) {
 	numCols := len(w.columns)
 	maxRowsPerStmt := w.batchSize
 	if maxParams := w.dialect.MaxBindParams(); maxParams > 0 && numCols > 0 {

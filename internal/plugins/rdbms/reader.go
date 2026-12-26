@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/wgzhao/addax/internal/columnar"
-	"github.com/wgzhao/addax/internal/plugin"
+	"github.com/wgzhao/addax/internal/spi"
 )
 
 type Reader struct {
@@ -127,7 +127,7 @@ func (r *Reader) discoverSchema(ctx context.Context) error {
 	return nil
 }
 
-func (r *Reader) Plan(concurrency int) ([]plugin.Split, error) {
+func (r *Reader) Plan(concurrency int) ([]spi.Split, error) {
 	if concurrency < 1 {
 		concurrency = 1
 	}
@@ -139,11 +139,11 @@ func (r *Reader) Plan(concurrency int) ([]plugin.Split, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	var splits []plugin.Split
+	var splits []spi.Split
 	splitSeq := 0
 	addSplit := func(table, query string) {
 		payload, _ := json.Marshal(readerSplitPayload{Query: query, Table: table})
-		splits = append(splits, plugin.Split{
+		splits = append(splits, spi.Split{
 			ID:      fmt.Sprintf("split-%04d", splitSeq),
 			Payload: payload,
 		})
@@ -244,9 +244,9 @@ func (r *Reader) planRangeSplits(
 
 func (r *Reader) ReadSplit(
 	ctx context.Context,
-	sp plugin.Split,
+	sp spi.Split,
 	pool *columnar.BoundedPool,
-	sink plugin.BatchSink,
+	sink spi.BatchSink,
 ) error {
 	var pl readerSplitPayload
 	if err := json.Unmarshal(sp.Payload, &pl); err != nil {

@@ -16,11 +16,11 @@ import (
 	"time"
 
 	"github.com/wgzhao/addax/internal/columnar"
-	"github.com/wgzhao/addax/internal/plugin"
+	"github.com/wgzhao/addax/internal/spi"
 )
 
 func init() {
-	plugin.RegisterWriter("streamwriter", func() plugin.Writer {
+	spi.RegisterWriter("streamwriter", func() spi.Writer {
 		return &Writer{}
 	})
 }
@@ -85,7 +85,7 @@ func (w *Writer) Prepare(_ context.Context, _ *columnar.Schema) error {
 	return nil
 }
 
-func (w *Writer) OpenSplit(_ context.Context, splitID string) (plugin.SplitWriter, error) {
+func (w *Writer) OpenSplit(_ context.Context, splitID string) (spi.SplitWriter, error) {
 	if w.isFileMode() {
 		partPath := filepath.Join(w.stagingDir, "part-"+splitID+".tmp")
 		f, err := os.Create(partPath)

@@ -9,16 +9,16 @@ import (
 	mysqldrv "github.com/go-sql-driver/mysql"
 
 	"github.com/wgzhao/addax/internal/columnar"
-	"github.com/wgzhao/addax/internal/plugin"
 	"github.com/wgzhao/addax/internal/plugins/rdbms"
+	"github.com/wgzhao/addax/internal/spi"
 )
 
 func init() {
 	d := &Dialect{}
-	plugin.RegisterReader("mysqlreader", func() plugin.Reader {
+	spi.RegisterReader("mysqlreader", func() spi.Reader {
 		return rdbms.NewReader(d)
 	})
-	plugin.RegisterWriter("mysqlwriter", func() plugin.Writer {
+	spi.RegisterWriter("mysqlwriter", func() spi.Writer {
 		return rdbms.NewWriter(d)
 	})
 }
