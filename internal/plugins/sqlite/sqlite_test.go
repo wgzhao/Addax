@@ -353,3 +353,69 @@ func TestSQLiteRoundtrip(t *testing.T) {
 		t.Errorf("dst count after upsert = %d, want %d", count, totalRows+1)
 	}
 }
+
+func TestSQLiteWriterPreSQLCreateTable(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "presql.db")
+
+	writer, err := spi.NewWriter("sqlitewriter")
+	if err != nil {
+		t.Fatalf("new writer: %v", err)
+	}
+	defer writer.Close()
+
+	param, _ := json.Marshal(map[string]any{
+		"writeMode": "insert",
+		"column":    []string{"*"},
+		"preSql": []string{
+			"DROP TABLE IF EXISTS @table",
+			"CREATE TABLE @table (id INTEGER PRIMARY KEY, name TEXT)",
+		},
+		"connection": map[string]any{
+			"table":   []string{"created_in_presql"},
+			"jdbcUrl": "jdbc:sqlite:" + dbPath,
+		},
+	})
+	if err := writer.Init(param, "test-presql"); err != nil {
+		t.Fatalf("writer init: %v", err)
+	}
+
+	ctx := context.Background()
+	schema := &columnar.Schema{Fields: []columnar.Field{
+		{Name: "id", Type: columnar.TypeLong},
+		{Name: "name", Type: columnar.TypeString},
+	}}
+	if err := writer.Prepare(ctx, schema); err != nil {
+		t.Fatalf("writer prepare with preSql CREATE TABLE failed: %v", err)
+	}
+
+	sw, err := writer.OpenSplit(ctx, "split-0000")
+	if err != nil {
+		t.Fatalf("open split: %v", err)
+	}
+	b := columnar.NewBatch(schema, 2)
+	b.Columns[0].AppendInt64(1)
+	b.Columns[1].AppendString("alice")
+	b.Columns[0].AppendInt64(2)
+	b.Columns[1].AppendString("bob")
+	b.NumRows = 2
+	if err := sw.WriteBatch(ctx, b); err != nil {
+		t.Fatalf("write batch: %v", err)
+	}
+	if err := sw.Commit(ctx); err != nil {
+		t.Fatalf("commit split: %v", err)
+	}
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer db.Close()
+
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM created_in_presql").Scan(&count); err != nil {
+		t.Fatalf("query count: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("row count = %d, want 2", count)
+	}
+}

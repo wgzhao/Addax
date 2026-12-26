@@ -84,10 +84,8 @@ func (w *Writer) Prepare(ctx context.Context, _ *columnar.Schema) error {
 		}
 	}
 
-	if err := w.resolveColumns(ctx); err != nil {
-		return err
-	}
-
+	// Execute preSql before resolving target columns so jobs can create or
+	// recreate the target table in preSql.
 	for _, sqlStr := range w.param.PreSQL {
 		sqlStr = strings.TrimSpace(strings.ReplaceAll(sqlStr, "@table", w.dialect.QuoteIdent(w.table)))
 		if sqlStr == "" {
@@ -96,6 +94,10 @@ func (w *Writer) Prepare(ctx context.Context, _ *columnar.Schema) error {
 		if _, err := w.db.ExecContext(ctx, sqlStr); err != nil {
 			return fmt.Errorf("%s writer preSql %q: %w", w.dialect.Name(), sqlStr, err)
 		}
+	}
+
+	if err := w.resolveColumns(ctx); err != nil {
+		return err
 	}
 	return nil
 }
