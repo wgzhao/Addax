@@ -26,6 +26,8 @@ func init() {
 
 type readerRawParam struct {
 	DefaultFS      string            `json:"defaultFS"`
+	HdfsSitePath   string            `json:"hdfsSitePath"`
+	HadoopConfig   map[string]string `json:"hadoopConfig"`
 	Username       string            `json:"username"`
 	HadoopUser     string            `json:"hadoopUser"`
 	Path           json.RawMessage   `json:"path"`
@@ -87,7 +89,7 @@ func (r *Reader) Init(raw json.RawMessage) error {
 	if user == "" {
 		user = p.HadoopUser
 	}
-	cfg, err := parseHDFSConfig(p.DefaultFS, user)
+	cfg, err := parseHDFSConfig(p.DefaultFS, user, p.HdfsSitePath, p.HadoopConfig)
 	if err != nil {
 		return fmt.Errorf("hdfsreader: %w", err)
 	}

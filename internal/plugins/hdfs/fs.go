@@ -3,6 +3,7 @@ package hdfsplugin
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/url"
@@ -31,13 +32,66 @@ type hdfsFS interface {
 }
 
 type hdfsConnConfig struct {
-	DefaultFS string
-	User      string
-	Addresses []string
-	IsLocal   bool
+	DefaultFS           string
+	User                string
+	Addresses           []string
+	UseDatanodeHostname bool
+	IsLocal             bool
 }
 
-func parseHDFSConfig(defaultFS, user string) (hdfsConnConfig, error) {
+type hadoopXMLConfig struct {
+	Properties []struct {
+		Name  string `xml:"name"`
+		Value string `xml:"value"`
+	} `xml:"property"`
+}
+
+func loadHadoopProps(hdfsSitePath string, hadoopConfig map[string]string) (map[string]string, error) {
+	props := make(map[string]string)
+	if p := strings.TrimSpace(hdfsSitePath); p != "" {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return nil, fmt.Errorf("read hdfsSitePath %q: %w", p, err)
+		}
+		var doc hadoopXMLConfig
+		if err := xml.Unmarshal(raw, &doc); err != nil {
+			return nil, fmt.Errorf("parse hdfsSitePath %q: %w", p, err)
+		}
+		for _, prop := range doc.Properties {
+			k := strings.TrimSpace(prop.Name)
+			if k != "" {
+				props[k] = strings.TrimSpace(prop.Value)
+			}
+		}
+	}
+	for k, v := range hadoopConfig {
+		k = strings.TrimSpace(k)
+		if k != "" {
+			props[k] = strings.TrimSpace(v)
+		}
+	}
+	return props, nil
+}
+
+func resolveHANamenodes(nameservice string, props map[string]string) []string {
+	nnList := props["dfs.ha.namenodes."+nameservice]
+	if nnList == "" {
+		return nil
+	}
+	var addrs []string
+	for _, nn := range strings.Split(nnList, ",") {
+		nn = strings.TrimSpace(nn)
+		if nn == "" {
+			continue
+		}
+		if addr := strings.TrimSpace(props["dfs.namenode.rpc-address."+nameservice+"."+nn]); addr != "" {
+			addrs = append(addrs, addr)
+		}
+	}
+	return addrs
+}
+
+func parseHDFSConfig(defaultFS, user, hdfsSitePath string, hadoopConfig map[string]string) (hdfsConnConfig, error) {
 	dfs := strings.TrimSpace(defaultFS)
 	if dfs == "" {
 		return hdfsConnConfig{}, fmt.Errorf("defaultFS is required")
@@ -54,6 +108,12 @@ func parseHDFSConfig(defaultFS, user string) (hdfsConnConfig, error) {
 		return hdfsConnConfig{DefaultFS: dfs, User: u, IsLocal: true}, nil
 	}
 
+	props, err := loadHadoopProps(hdfsSitePath, hadoopConfig)
+	if err != nil {
+		return hdfsConnConfig{}, err
+	}
+	useDNHost := strings.EqualFold(props["dfs.client.use.datanode.hostname"], "true")
+
 	if strings.Contains(dfs, "://") {
 		parsed, err := url.Parse(dfs)
 		if err != nil {
@@ -67,12 +127,21 @@ func parseHDFSConfig(defaultFS, user string) (hdfsConnConfig, error) {
 			return hdfsConnConfig{}, fmt.Errorf("defaultFS %q missing namenode host", dfs)
 		}
 		if !strings.Contains(host, ":") {
+			if haAddrs := resolveHANamenodes(host, props); len(haAddrs) > 0 {
+				return hdfsConnConfig{
+					DefaultFS:           dfs,
+					User:                u,
+					Addresses:           haAddrs,
+					UseDatanodeHostname: useDNHost,
+				}, nil
+			}
 			host += ":8020"
 		}
 		return hdfsConnConfig{
-			DefaultFS: dfs,
-			User:      u,
-			Addresses: []string{host},
+			DefaultFS:           dfs,
+			User:                u,
+			Addresses:           []string{host},
+			UseDatanodeHostname: useDNHost,
 		}, nil
 	}
 
@@ -89,9 +158,10 @@ func parseHDFSConfig(defaultFS, user string) (hdfsConnConfig, error) {
 		return hdfsConnConfig{}, fmt.Errorf("invalid defaultFS %q", dfs)
 	}
 	return hdfsConnConfig{
-		DefaultFS: dfs,
-		User:      u,
-		Addresses: addrs,
+		DefaultFS:           dfs,
+		User:                u,
+		Addresses:           addrs,
+		UseDatanodeHostname: useDNHost,
 	}, nil
 }
 
@@ -100,8 +170,9 @@ func openHDFS(cfg hdfsConnConfig) (hdfsFS, error) {
 		return &localHDFS{}, nil
 	}
 	client, err := hdfs.NewClient(hdfs.ClientOptions{
-		Addresses: cfg.Addresses,
-		User:      cfg.User,
+		Addresses:           cfg.Addresses,
+		User:                cfg.User,
+		UseDatanodeHostname: cfg.UseDatanodeHostname,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("connect hdfs %v: %w", cfg.Addresses, err)

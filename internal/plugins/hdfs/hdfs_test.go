@@ -3,6 +3,8 @@ package hdfsplugin
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -22,19 +24,43 @@ func (c *collectSink) Send(_ context.Context, batch *columnar.Batch) error {
 }
 
 func TestHDFSConfigParsing(t *testing.T) {
-	cfg, err := parseHDFSConfig("hdfs://namenode.local:9000", "etl")
+	cfg, err := parseHDFSConfig("hdfs://namenode.local:9000", "etl", "", nil)
 	if err != nil || cfg.IsLocal || len(cfg.Addresses) != 1 || cfg.Addresses[0] != "namenode.local:9000" || cfg.User != "etl" {
 		t.Fatalf("unexpected hdfs config: %+v err=%v", cfg, err)
 	}
-	cfgDefaultPort, err := parseHDFSConfig("hdfs://nn1", "")
+	cfgDefaultPort, err := parseHDFSConfig("hdfs://nn1", "", "", nil)
 	if err != nil || cfgDefaultPort.Addresses[0] != "nn1:8020" {
 		t.Fatalf("expected default port 8020, got %+v err=%v", cfgDefaultPort, err)
 	}
-	if _, err := parseHDFSConfig("s3a://bucket", ""); err == nil {
+	if _, err := parseHDFSConfig("s3a://bucket", "", "", nil); err == nil {
 		t.Fatalf("expected error for unsupported scheme")
 	}
 	if _, err := validateFileType("PARQUET"); err == nil {
 		t.Fatalf("expected error for unsupported fileType PARQUET")
+	}
+
+	siteFile := filepath.Join(t.TempDir(), "hdfs-site.xml")
+	xmlData := `<configuration>
+		<property><name>dfs.nameservices</name><value>yytz</value></property>
+		<property><name>dfs.ha.namenodes.yytz</name><value>nn1,nn2</value></property>
+		<property><name>dfs.namenode.rpc-address.yytz.nn1</name><value>nn01.example.com:8020</value></property>
+		<property><name>dfs.namenode.rpc-address.yytz.nn2</name><value>nn02.example.com:8020</value></property>
+	</configuration>`
+	if err := os.WriteFile(siteFile, []byte(xmlData), 0o644); err != nil {
+		t.Fatalf("write hdfs-site.xml: %v", err)
+	}
+	haCfg, err := parseHDFSConfig("hdfs://yytz", "hdfs", siteFile, nil)
+	if err != nil || len(haCfg.Addresses) != 2 || haCfg.Addresses[0] != "nn01.example.com:8020" || haCfg.Addresses[1] != "nn02.example.com:8020" {
+		t.Fatalf("expected HA namenodes resolved from hdfsSitePath, got %+v err=%v", haCfg, err)
+	}
+	haMapCfg, err := parseHDFSConfig("hdfs://ns1", "", "", map[string]string{
+		"dfs.ha.namenodes.ns1":             "a,b",
+		"dfs.namenode.rpc-address.ns1.a":   "10.0.0.1:8020",
+		"dfs.namenode.rpc-address.ns1.b":   "10.0.0.2:8020",
+		"dfs.client.use.datanode.hostname": "true",
+	})
+	if err != nil || len(haMapCfg.Addresses) != 2 || !haMapCfg.UseDatanodeHostname {
+		t.Fatalf("expected HA namenodes resolved from hadoopConfig, got %+v err=%v", haMapCfg, err)
 	}
 }
 
