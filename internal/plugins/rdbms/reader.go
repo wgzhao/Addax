@@ -50,6 +50,9 @@ func (r *Reader) Init(raw json.RawMessage) error {
 	db.SetMaxOpenConns(32)
 	db.SetMaxIdleConns(8)
 	db.SetConnMaxLifetime(10 * time.Minute)
+	if cfg, ok := r.dialect.(DBConfigurer); ok {
+		cfg.ConfigureDB(db, false)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -82,7 +85,8 @@ func (r *Reader) discoverSchema(ctx context.Context) error {
 	var probeSQL string
 	conn := r.param.Connection[0]
 	if len(conn.QuerySQL) > 0 {
-		probeSQL = fmt.Sprintf("SELECT * FROM (%s) AS _addax_probe WHERE 1=0", strings.TrimSuffix(strings.TrimSpace(conn.QuerySQL[0]), ";"))
+		// Omit AS before subquery alias because Oracle rejects AS on table aliases.
+		probeSQL = fmt.Sprintf("SELECT * FROM (%s) _addax_probe WHERE 1=0", strings.TrimSuffix(strings.TrimSpace(conn.QuerySQL[0]), ";"))
 	} else {
 		if len(conn.Table) == 0 {
 			return fmt.Errorf("%s reader: either connection.table or connection.querySql is required", r.dialect.Name())
@@ -362,9 +366,21 @@ func appendScannedValue(cv *columnar.ColumnVector, val any) {
 			cv.AppendInt64(v)
 		case int32:
 			cv.AppendInt64(int64(v))
+		case int16:
+			cv.AppendInt64(int64(v))
+		case int8:
+			cv.AppendInt64(int64(v))
 		case int:
 			cv.AppendInt64(int64(v))
 		case uint64:
+			cv.AppendInt64(int64(v))
+		case uint32:
+			cv.AppendInt64(int64(v))
+		case uint16:
+			cv.AppendInt64(int64(v))
+		case uint8:
+			cv.AppendInt64(int64(v))
+		case uint:
 			cv.AppendInt64(int64(v))
 		case []byte:
 			if n, err := strconv.ParseInt(string(v), 10, 64); err == nil {

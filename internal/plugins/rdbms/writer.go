@@ -60,6 +60,9 @@ func (w *Writer) Init(raw json.RawMessage, _ string) error {
 	db.SetMaxOpenConns(32)
 	db.SetMaxIdleConns(8)
 	db.SetConnMaxLifetime(10 * time.Minute)
+	if cfg, ok := w.dialect.(DBConfigurer); ok {
+		cfg.ConfigureDB(db, true)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -149,6 +152,11 @@ func (w *Writer) OpenSplit(_ context.Context, _ string) (spi.SplitWriter, error)
 		}
 		if maxRowsPerStmt > limit {
 			maxRowsPerStmt = limit
+		}
+	}
+	if limiter, ok := w.dialect.(RowBatchLimiter); ok {
+		if maxRows := limiter.MaxRowsPerInsert(); maxRows > 0 && maxRowsPerStmt > maxRows {
+			maxRowsPerStmt = maxRows
 		}
 	}
 	return &splitWriter{

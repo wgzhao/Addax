@@ -59,6 +59,19 @@ type FastBatchWriter interface {
 	WriteBatchFast(ctx context.Context, db *sql.DB, table string, cols []string, batch *columnar.Batch) error
 }
 
+// RowBatchLimiter is an optional hook a dialect can implement to cap the number
+// of rows in a single multi-row INSERT statement (e.g. SQL Server's 1000-row
+// VALUES limit or Oracle's INSERT ALL sizing).
+type RowBatchLimiter interface {
+	MaxRowsPerInsert() int
+}
+
+// DBConfigurer is an optional hook a dialect can implement to tune *sql.DB
+// pool settings (e.g. serializing SQLite writer connections to prevent SQLITE_BUSY).
+type DBConfigurer interface {
+	ConfigureDB(db *sql.DB, isWriter bool)
+}
+
 // Dialect encapsulates database-specific SQL syntax, DSN translation, and limits.
 type Dialect interface {
 	Name() string
