@@ -2,6 +2,7 @@
     <img alt="Addax Logo" src="https://github.com/wgzhao/Addax/blob/master/images/logo.svg?raw=true" width="205" />
 </p>
 <p align="center"><b>Addax Next — 高密度单机离线批量采集引擎（Go）</b></p>
+<p align="center"><b>简体中文</b> | <a href="README_en.md">English</a></p>
 
 > [!IMPORTANT]
 > 你当前位于 **`next` 长期演进分支**（Go 下一代核心引擎），与 `master` 分支的 Java 6.x 稳定版并行维护并分别发版。
@@ -29,7 +30,9 @@ Addax Next 聚焦 **纯离线批量采集、纯单机高并发（单机同时运
 - **峰值 RSS 内存**：Go **20–120 MB** vs Java **1.9–11.4 GB**（降低 **1–2 个数量级**）。
 - **精度验证**：MySQL / PostgreSQL 同库与跨库全边界用例（BC / 0001 AD / 1582 / 9999、微秒级 `DATETIME(6)` / `TIMESTAMP(6)` / `TIMESTAMPTZ(6)` / `TIME(6)`、PostgreSQL `TIMETZ`、MySQL 极端 `TIME`、`DECIMAL(30,10)`、`VARBINARY`/`BYTEA`、UTF-8/Emoji、NULL）在 `TZ=UTC`、`TZ=Asia/Shanghai`、`TZ=America/New_York` 下全部 **0 误差**。
 
-## 当前内置插件
+## 数据源支持
+
+完整支持状态与路线规划（原生内置 vs 共享 JDBC Bridge）见 **[support_data_sources.md](support_data_sources.md)**。当前已内置：
 
 | 数据源 | Reader | Writer | 关键特性 |
 | :--- | :---: | :---: | :--- |
@@ -40,6 +43,12 @@ Addax Next 聚焦 **纯离线批量采集、纯单机高并发（单机同时运
 
 ## 构建与运行
 
+### 环境要求
+
+- Go **1.25+**
+
+### 编译
+
 ```bash
 # 本机编译
 go build -o bin/addax ./cmd/addax
@@ -47,23 +56,33 @@ go build -o bin/addax ./cmd/addax
 # 交叉编译 Linux x86_64 纯静态二进制
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/addax-linux ./cmd/addax
 
+# Docker 镜像构建
+docker build -t addax:next .
+```
+
+### 运行
+
+```bash
 # 运行任务（兼容现有 Addax JSON 配置）
 ./bin/addax job.json
 
 # 开启分片级断点续传
 ./bin/addax --job-id sync-001 --state-dir /tmp/addax-state job.json
 ./bin/addax --job-id sync-001 --state-dir /tmp/addax-state --resume job.json
-
-# 运行单元测试
-go test ./...
 ```
 
-### 常用 CLI 参数
+常用 CLI 参数：
 
 - `--channel N`：覆盖 `job.setting.speed.channel`
 - `--batch-size N`：单批列式行数（默认 `4096`）
 - `--max-memory MB`：有界批内存池上限（默认 `64`）
 - `--job-id ID` / `--state-dir DIR` / `--resume`：分片级 Checkpoint 持久化与断点续传
+
+## 开发与代码风格
+
+- **格式化与静态检查**：提交前必须执行 `gofmt -w .`、`go vet ./...` 与 `go test ./...`，并保持 `CGO_ENABLED=0` 可静态编译。
+- **架构约束**：核心引擎与插件设计约定（列式内存复用、微秒 UTC 时间语义、默认 Fail-Fast）详见 [AGENTS.md](AGENTS.md)。
+- **贡献与提交规范**：PR 流程与 Conventional Commits 规则见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 目录结构
 
@@ -81,9 +100,6 @@ go test ./...
 └── PERFORMANCE.md       # MySQL / PostgreSQL 精度与性能基线评测报告
 ```
 
-## 路线图
+## 开源协议
 
-1. 内置 `-p` 变量传递、`${var}` 占位符与 YAML Job 配置支持。
-2. 补齐核心引擎与插件的 Go 单元测试，并接入 `e2e/` 容器化回归验证。
-3. 扩展高频纯 Go 原生插件（ClickHouse、Doris/StarRocks、SQL Server、S3、Parquet/ORC 等）。
-4. 引入本机共享常驻 `addax-jdbc-bridge`（Unix Socket + Arrow IPC）承接 Oracle / 国产库等长尾 JDBC 数据源。
+基于 [Apache License 2.0](LICENSE) 协议开源。

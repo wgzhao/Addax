@@ -1,54 +1,10 @@
-# To get started with Dependabot version updates, you'll need to specify which
-# package ecosystems to update and where the package manifests are located.
-# Please see the documentation for all configuration options:
-# https://help.github.com/github/administering-a-repository/configuration-options-for-dependency-updates
-
 version: 2
 updates:
-  - package-ecosystem: "maven" # See documentation for possible values
-    directory: "/" # Location of package manifests
+  - package-ecosystem: "gomod"
+    directory: "/"
     schedule:
-      interval: "daily"
-    ignore:
-      - dependency-name: "ojbdc8"
-        versions: ["21.x"]
-      # every release from 18.3.0 on ships protobuf 4.x gencode, but the root pom pins
-      # protobuf-java to 3.25.5, so the resolved classpath fails when the Flight classes
-      # initialise (see #1492 and #1541); 18.2.x stays eligible
-      - dependency-name: "org.apache.arrow:flight-sql-jdbc-core"
-        versions: [">=18.3.0"]
-      # 2.0.0 is a table-format and engine major three release lines ahead of the 1.2.0
-      # this plugin pins, so it needs a deliberate migration and a test against the target
-      # Paimon deployment, not a dependency bump (#1540)
-      - dependency-name: "org.apache.paimon:*"
-        versions: ["2.x"]
-      # 4.0.0 is the promoted alias of the DataStax 4.x driver, whose API moved to
-      # com.datastax.oss.driver.api.core.*; the cassandra reader/writer plugins still
-      # target the 3.x namespace, so the bump breaks compilation (see #1577).
-      # Migrating them is a plugin rewrite, not a dependency update
-      - dependency-name: "com.datastax.cassandra:cassandra-driver-core"
-        versions: ["4.x"]
-      # Hive 4 republished hive-standalone-metastore as a pom aggregator and moved its
-      # classes into hive-standalone-metastore-common/-client/-server, so bumping the
-      # shared hive.version no longer resolves for the hivereader plugin, which needs the
-      # Hive 3 KerberosSaslHelper/HadoopThriftAuthBridge layout (see #1617). The reader was
-      # also just taught to talk to a Hive 3 metastore (#1615), so moving to a Hive 4
-      # client is a migration with a test against the target server, not a version bump
-      - dependency-name: "org.apache.hive:*"
-        versions: ["4.x"]
-      - dependency-name: "org.apache.hive.shims:*"
-        versions: ["4.x"]
-      # MySQL 5.7 must stay supported, and Connector/J 8.2.0 is the last release
-      # that works with it (8.3.0+ requires MySQL 8.0 or later). Using update-types
-      # instead of a version range keeps Dependabot security updates enabled, so a
-      # CVE still produces a PR for review; routine version bumps are ignored.
-      - dependency-name: "com.mysql:mysql-connector-j"
-        update-types:
-          - "version-update:semver-major"
-          - "version-update:semver-minor"
-          - "version-update:semver-patch"
-  # Maintain dependencies for GitHub Actions
+      interval: "weekly"
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "daily"
+      interval: "weekly"

@@ -1,247 +1,72 @@
 <p align="center">
     <img alt="Addax Logo" src="https://github.com/wgzhao/Addax/blob/master/images/logo.svg?raw=true" width="205" />
 </p>
-<h1 align="center">Addax</h1>
-<p align="center">
-    <b>Any source. Any target. Fast.</b>
-</p>
-<p align="center">
-Addax is an actively maintained successor to Alibaba's <a href="https://github.com/alibaba/datax">DataX</a> — a fast, versatile, open-source ETL (Extract, Transform, Load) tool supporting over 30 RDBMS and NoSQL data sources.
-It provides a growing ecosystem of plugins and offers easy-to-follow configuration for data integrations.
-</p>
-<p align="center">
-  <b>Want a UI?</b> The companion <a href="https://github.com/wgzhao/addax-admin"><b>Addax Admin</b></a> adds a web console on top of the engine — collection-table onboarding, scheduling, backfill, reconciliation, and alerting in one place.
-</p>
-<p align="center">
-   <a href="https://github.com/wgzhao/Addax/releases">
-      <img src="https://img.shields.io/github/release/wgzhao/addax.svg" alt="Release Version" />
-   </a>
-   <a href="https://github.com/wgzhao/Addax/workflows/Maven%20Package/badge.svg">
-       <img src="https://github.com/wgzhao/Addax/workflows/Maven%20Package/badge.svg" alt="Maven Package" />
-   </a>
-</p>
-
+<p align="center"><b>Addax Next — High-Density Single-Machine Offline Batch Ingestion Engine (Go)</b></p>
 <p align="center"><a href="README.md">简体中文</a> | <b>English</b></p>
 
----
+> [!IMPORTANT]
+> You are on the long-lived **`next` branch** (Go next-generation engine), maintained and released alongside the Java 6.x stable line on [`master`](https://github.com/wgzhao/Addax/tree/master).
 
-## 🚀 Features
+## Scope & Core Design
 
-- Supports 30+ SQL and NoSQL data sources, and easily extendable for more.
-- Configurable via simple JSON-based job descriptions.
-- Actively maintained with improved architecture and added functionality compared to [DataX](https://github.com/alibaba/datax).
-- Docker images for quick deployment.
+Addax Next is purpose-built for **pure offline batch ingestion under high single-machine concurrency (dozens to hundreds of concurrent jobs)**. CDC/streaming (handled by Flink SQL / SeaTunnel) and schema evolution (handled by [Addax Admin](https://github.com/wgzhao/addax-admin)) are explicitly out of scope so all engineering effort focuses on **throughput, low memory footprint, and fault recoverability**:
 
----
+- **Low Footprint**: Pure Go static binary (`CGO_ENABLED=0`, ~14 MB), millisecond startup, and **20–120 MB RSS** per job (vs 1.9–11.4 GB on Java).
+- **Columnar Batches & Bounded Backpressure**: Arrow-like contiguous `ColumnarBatch` vectors recycled through a fixed-slot `BoundedPool` for minimal GC and strict memory caps.
+- **Dynamic Split Scheduling (Work Stealing)**: Deterministic split planning paired with a shared worker queue eliminates tail latency from key skew.
+- **Split-Level Checkpoint & Idempotency**: Local atomic split checkpoints (`--job-id`, `--state-dir`, `--resume`) and deterministic staging commits for file outputs.
+- **Config Compatibility**: Executes existing Addax JSON job configurations directly (`content`, `connection`, `@table`, `splitPk`, `writeMode`, `preSql`/`postSql`).
 
-## 📚 Documentation
+## Performance & Accuracy Baseline
 
-Detailed instructions on installation, configuration, and usage are available:
+See **[PERFORMANCE.md](PERFORMANCE.md)** for full methodology, boundary coverage, and verified checksums:
 
-- [Online Documentation](https://addax.wgzhao.com)
-- [GitHub Docs](https://github.com/wgzhao/addax-docs)
-- [Plugin Comparison](difference.md)
-- [Performance Baseline](PERFORMANCE.md) — measured DB → HDFS / DB → DB throughput and the method used to obtain it
+- **Throughput** (1M rows × 14 cols, ~150 MB logical, MySQL 8.0 / PostgreSQL 16):
+  - MySQL read → txt: **3.6x–4.1x** faster (up to 3.47M rows/s)
+  - MySQL copy: **2.2x–3.1x** faster (up to 532k rows/s)
+  - PostgreSQL read → txt: **4.1x–6.3x** faster (up to 6.33M rows/s)
+  - PostgreSQL copy (native `COPY FROM`): **2.7x–3.0x** faster (up to 1.18M rows/s)
+- **Memory (RSS)**: Go **20–120 MB** vs Java **1.9–11.4 GB** (**1–2 orders of magnitude lower**).
+- **Accuracy**: **0 mismatches** across MySQL/PostgreSQL same-DB and cross-DB boundary suites (BC..9999 dates, microsecond `DATETIME(6)`/`TIMESTAMP(6)`/`TIMESTAMPTZ(6)`/`TIME(6)`, PG `TIMETZ`, extreme MySQL `TIME`, `DECIMAL(30,10)`, binary, UTF-8/emoji, NULL) under `TZ=UTC`, `TZ=Asia/Shanghai`, and `TZ=America/New_York`.
 
----
+## Supported Data Sources
 
-## 💚 Project Status
+See **[support_data_sources.md](support_data_sources.md)** for the full plugin matrix (built-in native vs planned JDBC Bridge). Currently built in:
 
-**Addax is actively maintained.** The project is in a mature maintenance phase by design:
+| Data Source | Reader | Writer | Highlights |
+| :--- | :---: | :---: | :--- |
+| `stream` | ✅ | ✅ | Constant / `random` / `incr` generators; console, staged file, or discard sink |
+| `txtfile` | — | ✅ | `txt`/`csv`, `truncate`/`overwrite`/`append`/`nonConflict`, `gzip`, atomic split staging |
+| `mysql` | ✅ | ✅ | `jdbc:mysql://` support, `splitPk` range splits, `insert`/`replace`/`update`, synchronized UTC timezone |
+| `postgresql` | ✅ | ✅ | `jdbc:postgresql://` support, `splitPk` range splits, native binary `COPY FROM` (auto-fallback to parameterized `INSERT` for unknown OIDs like `TIMETZ`), `update(keys...)` |
 
-- **Monthly maintenance releases.** A new release ships roughly every month (see [Releases](https://github.com/wgzhao/Addax/releases)), bundling dependency/CVE updates and bug fixes — even when there are no new features to announce.
-- **Responsive issue triage.** Open issues are typically answered and resolved within days, not months.
-- **Stable by intent.** Plugin functionality is deliberately kept stable: we fix bugs and update dependencies rather than chasing feature churn. New data-source plugins are added when there is real community demand — if you need one, [open an issue](https://github.com/wgzhao/Addax/issues/new).
-- **Open to contribution.** PRs are reviewed continuously. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to contribute.
+## Build & Run
 
-For maintainers, the release process is documented in [RELEASING.md](RELEASING.md).
-
----
-
-## 📦 Supported Data Sources
-
-Addax supports a wide range of database systems and file sources. Below is a selection of supported platforms:
-
-<p align="center">
-  <img src="./images/logos/cassandra.svg" height="30" alt="Cassandra">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/clickhouse.svg" height="26" alt="ClickHouse">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/databend.svg" height="26" alt="DataBend">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/db2.svg" height="32" alt="IBM DB2">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/dbase.svg" height="26" alt="dBase">
-</p>
-<p align="center">
-  <img src="./images/logos/doris.svg" height="34" alt="Doris">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/elasticsearch.svg" height="28" alt="Elasticsearch">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/excel.svg" height="34" alt="Excel">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/greenplum.svg" height="32" alt="Greenplum">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/hbase.svg" height="28" alt="Apache HBase">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/hive.svg" height="36" alt="Hive">
-</p>
-<p align="center">
-  <img src="./images/logos/influxdata.svg" height="22" alt="InfluxDB">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/kafka.svg" height="34" alt="Kafka">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/kudu.svg" height="38" alt="Kudu">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/minio.svg" height="36" alt="MinIO">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/mongodb.svg" height="32" alt="MongoDB">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/mysql.svg" height="32" alt="MySQL">
-</p>
-<p align="center">
-  <img src="./images/logos/oracle.svg" height="22" alt="Oracle">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/phoenix.svg" height="30" alt="Phoenix">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/postgresql.svg" height="26" alt="PostgreSQL">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/presto.svg" height="34" alt="Presto">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/redis.svg" height="34" alt="Redis">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/s3.svg" height="36" alt="Amazon S3">
-</p>
-<p align="center">
-  <img src="./images/logos/sqlite.svg" height="34" alt="SQLite">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/sqlserver.svg" height="28" alt="SQL Server">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/starrocks.svg" height="32" alt="StarRocks">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/sybase.svg" height="26" alt="Sybase">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/tdengine.svg" height="22" alt="TDengine">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/trino.svg" height="36" alt="Trino">
-</p>
-<p align="center">
-  <img src="./images/logos/access.svg" height="34" alt="Access">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/sap.svg" height="32" alt="SAP HANA">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/paimon.svg" height="26" alt="Apache Paimon">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/iceberg.svg" height="30" alt="Apache Iceberg">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/duckdb.svg" height="32" alt="DuckDB">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/iotdb.svg" height="32" alt="Apache IoTDB">
-</p>
-<p align="center">
-  <img src="./images/logos/opensearch.svg" height="22" alt="OpenSearch">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/deltalake.svg" height="26" alt="Delta Lake">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./images/logos/bigquery.svg" height="30" alt="Google BigQuery">
-</p>
-
-> **See the [full list](support_data_sources.md) of supported data sources**.
-
----
-
-## 🛠️ Getting Started
-
-Addax can be quickly installed and used via Docker, installation scripts, or compiled from source.
-
-### 1. Use docker image
-
-Pull the prebuilt Docker image and run a test job:
-
-```shell
-docker pull quay.io/wgzhao/addax:latest
-docker run -ti --rm --name addax \
-  quay.io/wgzhao/addax:latest \
-  /opt/addax/bin/addax.sh /opt/addax/job/job.json
-```
-
-### 2. Use installation script
-
-Install Addax with a single command:
+Requires **Go 1.25+**.
 
 ```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/wgzhao/Addax/master/install.sh)"
+# Native build
+go build -o bin/addax ./cmd/addax
+
+# Static Linux x86_64 cross-compile
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/addax-linux ./cmd/addax
+
+# Docker image
+docker build -t addax:next .
+
+# Run a job
+./bin/addax job.json
+
+# Run with split-level checkpoint & resume
+./bin/addax --job-id sync-001 --state-dir /tmp/addax-state job.json
+./bin/addax --job-id sync-001 --state-dir /tmp/addax-state --resume job.json
 ```
 
-> Installation paths: /usr/local (macOS), /opt/addax/ (Linux).
+## Development & Code Style
 
-### 3. Compile and Package from Source
+- Format and verify before opening a PR: `gofmt -w .`, `go vet ./...`, `go test ./...`, and `CGO_ENABLED=0 go build ./cmd/addax`.
+- Architecture guidelines are documented in [AGENTS.md](AGENTS.md); PR and commit conventions are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-- **Java Compiler**: JDK 17
+## License
 
-For developers aiming to create custom-builds, compile and package Addax locally:
-
-```shell
-git clone https://github.com/wgzhao/addax.git addax
-cd addax
-export MAVEN_OPTS="-DskipTests -Dmaven.javadoc.skip=true -Dmaven.source.skip=true -Dgpg.skip=true"
-mvn clean package
-mvn package -Pdistribution
-```
-
-The compiled binary will be in `target/addax-<version>`.
-
-### 4. Run Your First Task
-
-Run the bundled smoke job from the distribution directory:
-
-```bash
-cd target/addax-<version>
-bin/addax.sh job/job.json
-```
-
-`job.json` pushes 10 generated rows through the engine and prints them, so the timings below are a smoke test, not a benchmark — see [Performance Baseline](PERFORMANCE.md) for real throughput. Output trimmed to the key lines:
-
-```text
-2026-11-26 17:18:58.839 [       job-0] INFO  JobContainer         - The Reader.Job [streamreader] perform prepare work .
-2026-11-26 17:18:58.839 [       job-0] INFO  JobContainer         - The Writer.Job [streamwriter] perform prepare work .
-2026-11-26 17:18:58.839 [       job-0] INFO  JobContainer         - Job set Channel-Number to 1 channel(s).
-addax	19890604	1989-06-04 00:00:00	true	0x74657374
-...
-Job start  at             : 2026-11-26 17:18:58
-Job end    at             : 2026-11-26 17:19:01
-Job took secs             :                  3s
-Total   bytes             :                 260
-Average   bps             :               86B/s
-Average   rps             :              3rec/s
-Number of rec             :                  10
-Failed record             :                   0
-```
-
-The distribution ships 30+ sample jobs under `job/` (each also available as YAML); the full list is in [core/src/main/job](core/src/main/job).
-
----
-
-## 📖 Runtime Requirements
-
-- **Java Runtime**:  JDK 17
-- **Python Version**: Python 2.7+ / 3.7+ (Windows only)
-
----
-
-## 🧩 Developing Addax
-
-For AI assistants: project-specific knowledge and conventions are documented in [SKILL.md](./SKILL.md). Please read it before working on this repo.
-
----
-
-## Code Style Guidelines
-
-Follow general Java conventions and patterns:
-
-1. Use IntelliJ IDE with [Airlift's Code Style](https://github.com/airlift/codestyle)
-2. Categorize exceptions clearly with AddaxException (e.g., `AddaxException(REQUIRE_VALUE, "missing required parameter")`).
-3. Use the Java 8 Stream API cautiously (avoid in performance-sensitive areas).
-4. Avoid ternary operators for non-trivial expressions.
-5. Include proper Apache License headers in every file.
-
-> Refer to our [Programming Guidelines](https://cbea.ms/git-commit/) for commit message formats.
-
----
-
-## 🗓️ Versioning Scheme
-
-This project adheres to the [Semantic Versioning (SemVer)](https://semver.org/) standard with the format `x.y.z`. The meanings of each segment are as follows:
-
-- **z（Patch Version）**:
-    - Bug fixes and performance improvements that do not affect compatibility with existing features.
-    - Example: `1.2.3 → 1.2.4`
-
-- **y（Minor Version）**:
-    - Introducing new features or module adjustments that could break backward compatibility.
-    - Example: `1.2.3 → 1.3.0`
-
-- **x（Major Version）**:
-    - Significant changes or new features that are often incompatible with previous versions.
-    - Example: `1.3.0 → 2.0.0`
-
----
-
-## ⚖️ License
-
-This software is free to use under the [Apache License 2.0](/LICENSE).
-
----
-
-## 💌 Special Thanks
-
-Special thanks to [JetBrains](https://jb.gg/OpenSource) for providing open-source support to this project.
+Licensed under the [Apache License 2.0](LICENSE).

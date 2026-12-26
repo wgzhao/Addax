@@ -13,7 +13,7 @@ const (
 	TypeLong
 	TypeDouble
 	TypeBool
-	TypeDate        // Civil date at 00:00:00 UTC in microseconds
+	TypeDate // Civil date at 00:00:00 UTC in microseconds
 	TypeBytes
 	TypeTimestamp   // Naive wall-clock timestamp encoded as UTC microseconds
 	TypeTimestampTZ // Aware UTC instant in microseconds

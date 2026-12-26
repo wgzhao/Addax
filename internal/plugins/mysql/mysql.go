@@ -25,9 +25,9 @@ func init() {
 
 type Dialect struct{}
 
-func (d *Dialect) Name() string        { return "mysql" }
-func (d *Dialect) DriverName() string  { return "mysql" }
-func (d *Dialect) MaxBindParams() int  { return 65535 }
+func (d *Dialect) Name() string             { return "mysql" }
+func (d *Dialect) DriverName() string       { return "mysql" }
+func (d *Dialect) MaxBindParams() int       { return 65535 }
 func (d *Dialect) Placeholder(_ int) string { return "?" }
 
 func (d *Dialect) QuoteIdent(ident string) string {
