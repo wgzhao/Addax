@@ -72,6 +72,7 @@ public class DorisKey
     private static final String CONNECTION_REQUEST_TIMEOUT = "connectionRequestTimeout";
     private static final String HOST_COOLDOWN_MS = "hostCooldownMs";
     private static final String DEFAULT_LABEL_PREFIX = "addax_doris_writer_";
+    private static final String STRICT_LOAD_RESULT = "strictLoadResult";
 
     private final Configuration loadProps;
     private final Configuration options;
@@ -173,6 +174,15 @@ public class DorisKey
     public String getLabelPrefix()
     {
         return DEFAULT_LABEL_PREFIX;
+    }
+
+    /**
+     * Whether a batch counts as written only when Doris reports all of its rows as loaded and
+     * visible.  Off by default because it rejects results the writer has always accepted.
+     */
+    public boolean isStrictLoadResult()
+    {
+        return options.getBool(STRICT_LOAD_RESULT, false);
     }
 
     /** Returns the loadurllist. */

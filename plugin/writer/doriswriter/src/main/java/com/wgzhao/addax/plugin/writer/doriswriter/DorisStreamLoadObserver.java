@@ -57,6 +57,7 @@ public class DorisStreamLoadObserver
     private static final Logger LOG = LoggerFactory.getLogger(DorisStreamLoadObserver.class);
 
     private final DorisKey options;
+    private static final String RESULT_SUCCESS = "Success";
     private static final String RESULT_FAILED = "Fail";
     private static final String RESULT_LABEL_EXISTED = "Label Already Exists";
     private static final String LABEL_STATE_VISIBLE = "VISIBLE";
@@ -162,11 +163,51 @@ public class DorisStreamLoadObserver
                     "Failed to flush data to Doris.\n" + JSON.toJSONString(loadResult)
             );
         }
+        else if (options.isStrictLoadResult()) {
+            checkLoadedCompletely(loadResult, data);
+            markHostSuccess(host);
+        }
         else if (RESULT_LABEL_EXISTED.equals(loadResult.get(keyStatus))) {
             checkStreamLoadState(host, data.getLabel());
         }
         else {
             markHostSuccess(host);
+        }
+    }
+
+    /**
+     * Accepts a load only when it is visible and holds every row of the batch.  Publish Timeout
+     * (committed, not visible yet) and Label Already Exists (some earlier load has the label) do
+     * not show that, so they are rejected as well.  Doris has already decided on such a load and
+     * sending it again cannot change the outcome, hence the exception is not retryable.
+     */
+    private void checkLoadedCompletely(Map<String, Object> result, WriterTuple data)
+            throws DorisWriterException
+    {
+        List<String> problems = new ArrayList<>();
+        if (!RESULT_SUCCESS.equals(result.get("Status"))) {
+            problems.add("Status is " + result.get("Status"));
+        }
+        if (!data.getLabel().equals(result.get("Label"))) {
+            problems.add("Label is " + result.get("Label"));
+        }
+        long rows = data.getRows().size();
+        expectRows(result, "NumberTotalRows", rows, problems);
+        expectRows(result, "NumberLoadedRows", rows, problems);
+        expectRows(result, "NumberFilteredRows", 0, problems);
+        expectRows(result, "NumberUnselectedRows", 0, problems);
+        if (!problems.isEmpty()) {
+            throw DorisWriterException.notRetryable(String.format(
+                    "Doris did not confirm all %d rows of label[%s] as loaded and visible: %s.%n%s",
+                    rows, data.getLabel(), String.join(", ", problems), JSON.toJSONString(result)), result);
+        }
+    }
+
+    private static void expectRows(Map<String, Object> result, String key, long expected, List<String> problems)
+    {
+        Object value = result.get(key);
+        if (!(value instanceof Number) || ((Number) value).longValue() != expected) {
+            problems.add(key + " is " + value + " instead of " + expected);
         }
     }
 

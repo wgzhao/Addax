@@ -296,7 +296,8 @@ public class DorisWriterManager {
                     throw new InterruptedException("Doris flush thread interrupted during stream load.");
                 }
                 LOG.warn("Failed to flush batch data to Doris, retry times = {}", i, e);
-                if (i >= options.getMaxRetries()) {
+                boolean retryable = !(e instanceof DorisWriterException) || ((DorisWriterException) e).isRetryable();
+                if (i >= options.getMaxRetries() || !retryable) {
                     throw new IOException(e);
                 }
                 if (e instanceof DorisWriterException && ((DorisWriterException)e).needReCreateLabel()) {
