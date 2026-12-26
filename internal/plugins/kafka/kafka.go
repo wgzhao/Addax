@@ -470,7 +470,12 @@ func encodeRowJSON(batch *columnar.Batch, row int, colNames []string) ([]byte, e
 		case columnar.TypeDate:
 			obj[name] = time.UnixMicro(cv.Int64s[row]).UTC().Format("2006-01-02")
 		case columnar.TypeTimestamp, columnar.TypeTimestampTZ:
-			obj[name] = time.UnixMicro(cv.Int64s[row]).UTC().Format("2006-01-02 15:04:05")
+			t := time.UnixMicro(cv.Int64s[row]).UTC()
+			if t.Nanosecond() == 0 {
+				obj[name] = t.Format("2006-01-02 15:04:05")
+			} else {
+				obj[name] = t.Format("2006-01-02 15:04:05.999999")
+			}
 		case columnar.TypeBytes:
 			obj[name] = string(cv.BytesAt(row))
 		default:
