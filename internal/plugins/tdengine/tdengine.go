@@ -539,7 +539,8 @@ func formatSQLValue(cv *columnar.ColumnVector, row int) string {
 	case columnar.TypeTimestamp, columnar.TypeTimestampTZ:
 		return "'" + time.UnixMicro(cv.Int64s[row]).UTC().Format("2006-01-02 15:04:05.000000") + "'"
 	default:
-		escaped := strings.ReplaceAll(string(cv.BytesAt(row)), "'", "\\'")
+		escaped := strings.ReplaceAll(string(cv.BytesAt(row)), `\`, `\\`)
+		escaped = strings.ReplaceAll(escaped, "'", `\'`)
 		return "'" + escaped + "'"
 	}
 }
