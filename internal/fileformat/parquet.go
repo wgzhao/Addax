@@ -2,12 +2,15 @@ package fileformat
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"strings"
 
 	"github.com/parquet-go/parquet-go"
 	"github.com/parquet-go/parquet-go/compress"
+	"github.com/parquet-go/parquet-go/format"
+	"github.com/pierrec/lz4/v4"
 
 	"github.com/wgzhao/addax/internal/columnar"
 	"github.com/wgzhao/addax/internal/spi"
@@ -27,7 +30,8 @@ func NewParquetWriter(w io.Writer, schema *columnar.Schema, compression string) 
 	if err != nil {
 		return nil, err
 	}
-	cfg, err := parquet.NewWriterConfig(pqSchema, parquet.Compression(codec))
+	// Use DataPageVersion(1) for broad compatibility with legacy readers such as Hive 3.1 (parquet-mr 1.10).
+	cfg, err := parquet.NewWriterConfig(pqSchema, parquet.Compression(codec), parquet.DataPageVersion(1))
 	if err != nil {
 		return nil, fmt.Errorf("parquet writer config: %w", err)
 	}
@@ -94,7 +98,7 @@ func (w *ParquetWriter) Close() error {
 
 // InferParquetSchema inspects Parquet file metadata and returns the Addax schema.
 func InferParquetSchema(r io.ReaderAt, size int64) (*columnar.Schema, error) {
-	f, err := parquet.OpenFile(r, size)
+	f, err := parquet.OpenFile(r, size, parquet.FileCompressionCodecs(&hadoopLZ4Codec{}))
 	if err != nil {
 		return nil, fmt.Errorf("open parquet: %w", err)
 	}
@@ -119,7 +123,7 @@ func ReadParquet(
 	pool *columnar.BoundedPool,
 	sink spi.BatchSink,
 ) error {
-	f, err := parquet.OpenFile(r, size)
+	f, err := parquet.OpenFile(r, size, parquet.FileCompressionCodecs(&hadoopLZ4Codec{}))
 	if err != nil {
 		return fmt.Errorf("open parquet: %w", err)
 	}
@@ -285,9 +289,112 @@ func parquetCodec(c string) (compress.Codec, error) {
 		return &parquet.Gzip, nil
 	case "zstd", "zst":
 		return &parquet.Zstd, nil
-	case "lz4", "lz4_raw":
+	case "lz4":
+		// Use Hadoop LZ4 (Thrift enum 5) so legacy readers like Hive 3.1 (parquet-format 2.4)
+		// that do not recognize LZ4_RAW (enum 7) can deserialize FileMetaData and read pages.
+		return &hadoopLZ4Codec{}, nil
+	case "lz4_raw":
 		return &parquet.Lz4Raw, nil
 	default:
-		return nil, fmt.Errorf("unsupported parquet compression %q (supported: snappy, gzip, zstd, lz4, none)", c)
+		return nil, fmt.Errorf("unsupported parquet compression %q (supported: snappy, gzip, zstd, lz4, lz4_raw, none)", c)
 	}
+}
+
+// hadoopLZ4Codec implements Hadoop's BlockCompressorStream framing over raw LZ4 blocks
+// (Parquet CompressionCodec enum 5, LZ4) for compatibility with Hive 3.1 / parquet-mr 1.10.
+type hadoopLZ4Codec struct{}
+
+func (*hadoopLZ4Codec) String() string { return "LZ4" }
+
+func (*hadoopLZ4Codec) CompressionCodec() format.CompressionCodec { return format.Lz4 }
+
+func (*hadoopLZ4Codec) Encode(dst, src []byte) ([]byte, error) {
+	if len(src) == 0 {
+		return dst[:0], nil
+	}
+	maxComp := lz4.CompressBlockBound(len(src))
+	if cap(dst) < 8+maxComp {
+		dst = make([]byte, 8+maxComp)
+	} else {
+		dst = dst[:8+maxComp]
+	}
+	n, err := lz4.CompressBlock(src, dst[8:], nil)
+	if err != nil {
+		return nil, fmt.Errorf("hadoop lz4 compress: %w", err)
+	}
+	if n == 0 {
+		// pierrec/lz4 returns n=0 when src is incompressible; emit a valid literal-only LZ4 block.
+		lit := encodeLZ4LiteralBlock(src)
+		dst = append(dst[:8], lit...)
+		n = len(lit)
+	} else {
+		dst = dst[:8+n]
+	}
+	binary.BigEndian.PutUint32(dst[0:4], uint32(len(src)))
+	binary.BigEndian.PutUint32(dst[4:8], uint32(n))
+	return dst, nil
+}
+
+// encodeLZ4LiteralBlock encodes src as a standard LZ4 block containing a single literal sequence.
+func encodeLZ4LiteralBlock(src []byte) []byte {
+	l := len(src)
+	extra := 0
+	if l >= 15 {
+		extra = (l-15)/255 + 1
+	}
+	out := make([]byte, 1+extra+l)
+	if l < 15 {
+		out[0] = byte(l << 4)
+	} else {
+		out[0] = 0xF0
+		rem := l - 15
+		pos := 1
+		for rem >= 255 {
+			out[pos] = 255
+			pos++
+			rem -= 255
+		}
+		out[pos] = byte(rem)
+	}
+	copy(out[1+extra:], src)
+	return out
+}
+
+func (*hadoopLZ4Codec) Decode(dst, src []byte) ([]byte, error) {
+	out := dst[:0]
+	pos := 0
+	for pos < len(src) {
+		if pos+4 > len(src) {
+			return nil, fmt.Errorf("hadoop lz4 decode: truncated block uncompressed length")
+		}
+		blockUncompLen := int(binary.BigEndian.Uint32(src[pos : pos+4]))
+		pos += 4
+		blockDecoded := 0
+		for blockDecoded < blockUncompLen {
+			if pos+4 > len(src) {
+				return nil, fmt.Errorf("hadoop lz4 decode: truncated sub-block compressed length")
+			}
+			compLen := int(binary.BigEndian.Uint32(src[pos : pos+4]))
+			pos += 4
+			if pos+compLen > len(src) {
+				return nil, fmt.Errorf("hadoop lz4 decode: truncated sub-block payload")
+			}
+			need := blockUncompLen - blockDecoded
+			start := len(out)
+			if cap(out)-start < need {
+				grown := make([]byte, start, start+need)
+				copy(grown, out)
+				out = grown
+			}
+			out = out[:start+need]
+			n, err := lz4.UncompressBlock(src[pos:pos+compLen], out[start:])
+			if err != nil {
+				return nil, fmt.Errorf("hadoop lz4 uncompress: %w", err)
+			}
+			out = out[:start+n]
+			blockDecoded += n
+			pos += compLen
+		}
+	}
+	return out, nil
 }

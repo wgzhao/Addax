@@ -7,6 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/parquet-go/parquet-go"
+	"github.com/parquet-go/parquet-go/format"
+
 	"github.com/wgzhao/addax/internal/columnar"
 )
 
@@ -87,7 +90,7 @@ func sampleSchemaAndBatch() (*columnar.Schema, *columnar.Batch) {
 
 func TestParquetRoundtripSnappyAndZstd(t *testing.T) {
 	schema, batch := sampleSchemaAndBatch()
-	for _, codec := range []string{"snappy", "zstd", "lz4"} {
+	for _, codec := range []string{"snappy", "zstd", "lz4", "lz4_raw"} {
 		var buf bytes.Buffer
 		pw, err := NewParquetWriter(&buf, schema, codec)
 		if err != nil {
@@ -123,6 +126,66 @@ func TestParquetRoundtripSnappyAndZstd(t *testing.T) {
 		}
 		if !got.Columns[1].IsNull(1) || !got.Columns[2].IsNull(1) || !got.Columns[4].IsNull(1) {
 			t.Fatalf("Parquet(%s) row 1 NULL preservation failed", codec)
+		}
+	}
+}
+
+func TestHadoopLZ4CodecAndParquetMetadata(t *testing.T) {
+	c := &hadoopLZ4Codec{}
+	incomp := make([]byte, 300)
+	for i := range incomp {
+		incomp[i] = byte((i*73 + 19) & 0xFF)
+	}
+	cases := [][]byte{
+		{},
+		[]byte("a"),
+		[]byte("short"),
+		incomp,
+		bytes.Repeat([]byte("addax-parquet-lz4-compressible-"), 100),
+	}
+	for i, src := range cases {
+		enc, err := c.Encode(nil, src)
+		if err != nil {
+			t.Fatalf("case %d encode: %v", i, err)
+		}
+		dec, err := c.Decode(nil, enc)
+		if err != nil {
+			t.Fatalf("case %d decode: %v", i, err)
+		}
+		if !bytes.Equal(dec, src) {
+			t.Fatalf("case %d mismatch: got %d bytes, want %d", i, len(dec), len(src))
+		}
+	}
+
+	schema, batch := sampleSchemaAndBatch()
+	for name, wantCodec := range map[string]format.CompressionCodec{
+		"lz4":     format.Lz4,
+		"lz4_raw": format.Lz4Raw,
+	} {
+		var buf bytes.Buffer
+		pw, err := NewParquetWriter(&buf, schema, name)
+		if err != nil {
+			t.Fatalf("NewParquetWriter(%s): %v", name, err)
+		}
+		if err := pw.WriteBatch(batch); err != nil {
+			t.Fatalf("WriteBatch(%s): %v", name, err)
+		}
+		if err := pw.Close(); err != nil {
+			t.Fatalf("Close(%s): %v", name, err)
+		}
+		f, err := parquet.OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()), parquet.FileCompressionCodecs(&hadoopLZ4Codec{}))
+		if err != nil {
+			t.Fatalf("OpenFile(%s): %v", name, err)
+		}
+		rg := f.Metadata().RowGroups[0]
+		gotCodec := rg.Columns[0].MetaData.Codec
+		if gotCodec != wantCodec {
+			t.Fatalf("Parquet(%s) metadata codec = %v (%d), want %v (%d)", name, gotCodec, gotCodec, wantCodec, wantCodec)
+		}
+		for _, es := range rg.Columns[0].MetaData.EncodingStats {
+			if es.PageType == format.DataPageV2 {
+				t.Fatalf("Parquet(%s) emitted DATA_PAGE_V2, want V1 for Hive 3.1 compatibility", name)
+			}
 		}
 	}
 }
