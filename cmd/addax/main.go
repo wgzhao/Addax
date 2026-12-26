@@ -4,12 +4,17 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
+	"runtime"
+	"strings"
 	"syscall"
+	"time"
 
 	"github.com/wgzhao/addax/internal/config"
 	"github.com/wgzhao/addax/internal/engine"
+	"github.com/wgzhao/addax/internal/spi"
 
 	// Register built-in plugins.
 	_ "github.com/wgzhao/addax/internal/plugins/mysql"
@@ -19,35 +24,159 @@ import (
 	_ "github.com/wgzhao/addax/internal/plugins/txtfilewriter"
 )
 
+// Build metadata injected via -ldflags.
+var (
+	version   = "next-dev"
+	commit    = "unknown"
+	buildDate = "unknown"
+)
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringSliceFlag) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
 func main() {
+	os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("addax", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
 	var (
-		jobID      = flag.String("job-id", "", "deterministic job id for checkpoint/resume")
-		stateDir   = flag.String("state-dir", "", "directory to persist split-level checkpoint state")
-		resume     = flag.Bool("resume", false, "resume from existing checkpoint state for --job-id")
-		batchSize  = flag.Int("batch-size", 4096, "rows per columnar batch")
-		maxMemMB   = flag.Int("max-memory", 64, "soft/bounded batch pool memory cap in MB")
-		channelOvr = flag.Int("channel", 0, "override job.setting.speed.channel if > 0")
+		showVersion    = fs.Bool("version", false, "print version information and exit")
+		showVersionSh  = fs.Bool("v", false, "shorthand for --version")
+		listPlugins    = fs.Bool("list-plugins", false, "list all built-in reader and writer plugins and exit")
+		checkOnly      = fs.Bool("check", false, "validate job configuration and plugin initialization without running")
+		dryRun         = fs.Bool("dry-run", false, "plan splits and display schema without writing data")
+		encryptText    = fs.String("encrypt", "", "encrypt a plaintext secret as ${enc:...} and exit")
+		coreConfigPath = fs.String("core-config", "", "path to conf/core.json (auto-discovered if omitted)")
+		jobID          = fs.String("job-id", "", "deterministic job id for checkpoint/resume")
+		stateDir       = fs.String("state-dir", "", "directory to persist split-level checkpoint state")
+		resume         = fs.Bool("resume", false, "resume from existing checkpoint state for --job-id")
+		batchSize      = fs.Int("batch-size", 4096, "rows per columnar batch")
+		maxMemMB       = fs.Int("max-memory", 0, "bounded batch pool memory cap in MB (overrides conf/core.json)")
+		channelOvr     = fs.Int("channel", 0, "override concurrency channel count if > 0")
+		speedByteOvr   = fs.Int64("speed-byte", 0, "override byte/s rate limit if > 0")
+		speedRecOvr    = fs.Int64("speed-record", 0, "override record/s rate limit if > 0")
+		reportInterval = fs.Int("report-interval", 0, "progress report interval in ms (-1 disables, 0 uses config)")
+		params         stringSliceFlag
+		defines        stringSliceFlag
 	)
-	flag.Parse()
+	fs.Var(&params, "p", `job parameters, e.g. -p "-Ddt=20260101 -Denv=prod" or -p k=v (repeatable)`)
+	fs.Var(&params, "params", "alias for -p")
+	fs.Var(&defines, "D", "define a job variable as key=value (repeatable)")
 
-	if flag.NArg() < 1 {
-		fmt.Fprintf(os.Stderr, "Usage: addax [flags] <job.json>\n")
-		flag.PrintDefaults()
-		os.Exit(2)
+	fs.Usage = func() {
+		fmt.Fprintf(stderr, "Usage: addax [flags] <job.(json|jsonc|yaml|yml)>\n\nFlags:\n")
+		fs.PrintDefaults()
 	}
 
-	jobPath := flag.Arg(0)
-	cfg, err := config.LoadFile(jobPath)
+	normalized, positional := normalizeCLIArgs(rawArgs, fs)
+	if err := fs.Parse(normalized); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	positional = append(positional, fs.Args()...)
+
+	if *showVersion || *showVersionSh {
+		fmt.Fprintf(stdout, "Addax %s (commit=%s, built=%s, go=%s, %s/%s)\n",
+			version, commit, buildDate, runtime.Version(), runtime.GOOS, runtime.GOARCH)
+		return 0
+	}
+
+	if *listPlugins {
+		readers := spi.ListReaders()
+		writers := spi.ListWriters()
+		fmt.Fprintf(stdout, "Readers (%d):\n", len(readers))
+		for _, r := range readers {
+			fmt.Fprintf(stdout, "  %s\n", r)
+		}
+		fmt.Fprintf(stdout, "Writers (%d):\n", len(writers))
+		for _, w := range writers {
+			fmt.Fprintf(stdout, "  %s\n", w)
+		}
+		return 0
+	}
+
+	if *encryptText != "" {
+		enc, err := config.EncryptPassword(*encryptText)
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "${enc:%s}\n", enc)
+		return 0
+	}
+
+	if len(positional) < 1 {
+		fs.Usage()
+		return 2
+	}
+
+	vars, err := mergeCLIVars(params, defines)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 2
 	}
-	if *channelOvr > 0 {
-		cfg.Job.Setting.Speed.Channel = *channelOvr
+
+	loadOpts := config.LoadOptions{
+		Vars:                vars,
+		CoreConfigPath:      *coreConfigPath,
+		ChannelOverride:     *channelOvr,
+		SpeedByteOverride:   *speedByteOvr,
+		SpeedRecordOverride: *speedRecOvr,
+		MaxMemoryMBOverride: *maxMemMB,
+	}
+	if isFlagPassed(fs, "report-interval") {
+		v := *reportInterval
+		loadOpts.ReportIntervalOverride = &v
+	}
+
+	jobPath := positional[0]
+	cfg, err := config.LoadFileWithOptions(jobPath, loadOpts)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 1
+	}
+
+	if *checkOnly {
+		if err := engine.Check(cfg, *jobID); err != nil {
+			fmt.Fprintf(stderr, "CHECK FAILED: %v\n", err)
+			return 1
+		}
+		content := cfg.Job.Content[0]
+		fmt.Fprintf(stdout, "CHECK OK: reader=%s writer=%s channel=%d maxMemoryMB=%d reportIntervalMs=%d\n",
+			content.Reader.Name, content.Writer.Name,
+			cfg.Job.Setting.Speed.Channel, cfg.MaxMemoryMB, cfg.ReportInterval)
+		return 0
+	}
+
+	if *dryRun {
+		res, err := engine.DryRun(cfg, *jobID)
+		if err != nil {
+			fmt.Fprintf(stderr, "DRY-RUN FAILED: %v\n", err)
+			return 1
+		}
+		printDryRun(stdout, res)
+		return 0
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	var reportDur time.Duration
+	if cfg.ReportInterval < 0 {
+		reportDur = -1
+	} else if cfg.ReportInterval > 0 {
+		reportDur = time.Duration(cfg.ReportInterval) * time.Millisecond
+	}
 
 	stats, err := engine.Run(ctx, cfg, engine.Options{
 		JobID:            *jobID,
@@ -55,17 +184,108 @@ func main() {
 		EnableCheckpoint: *stateDir != "" && *jobID != "",
 		Resume:           *resume,
 		BatchSize:        *batchSize,
-		MaxMemoryMB:      *maxMemMB,
+		MaxMemoryMB:      cfg.MaxMemoryMB,
+		ReportInterval:   reportDur,
+		LogWriter:        stderr,
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "JOB FAILED: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "JOB FAILED: %v\n", err)
+		return 1
 	}
 
-	printStats(stats)
+	printStats(stderr, stats)
+	return 0
 }
 
-func printStats(s *engine.Stats) {
+func mergeCLIVars(params, defines []string) (map[string]string, error) {
+	pVars, err := config.ParseParamFlags(params)
+	if err != nil {
+		return nil, err
+	}
+	dVars, err := config.ParseDefineFlags(defines)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range dVars {
+		pVars[k] = v
+	}
+	return pVars, nil
+}
+
+func isFlagPassed(fs *flag.FlagSet, name string) bool {
+	found := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			found = true
+		}
+	})
+	return found
+}
+
+// normalizeCLIArgs expands attached Java-style flags (-p"-Dk=v", -Dk=v) and
+// separates flags from positional arguments so flags can appear before or after
+// the job file path.
+func normalizeCLIArgs(args []string, fs *flag.FlagSet) ([]string, []string) {
+	boolFlags := map[string]bool{}
+	fs.VisitAll(func(f *flag.Flag) {
+		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+			boolFlags[f.Name] = true
+		}
+	})
+
+	var flagsOut []string
+	var posOut []string
+
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			posOut = append(posOut, args[i+1:]...)
+			break
+		}
+		// Attached -p<val> (Java addax.sh style: -p"-Dk1=v1 -Dk2=v2").
+		if strings.HasPrefix(a, "-p") && len(a) > 2 && a[2] != '=' && !strings.HasPrefix(a, "-params") {
+			flagsOut = append(flagsOut, "-p", a[2:])
+			continue
+		}
+		// Attached -D<k=v>.
+		if strings.HasPrefix(a, "-D") && len(a) > 2 && a[2] != '=' {
+			flagsOut = append(flagsOut, "-D", a[2:])
+			continue
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			name := strings.TrimLeft(a, "-")
+			if eq := strings.IndexByte(name, '='); eq >= 0 {
+				flagsOut = append(flagsOut, a)
+				continue
+			}
+			flagsOut = append(flagsOut, a)
+			if !boolFlags[name] && name != "h" && name != "help" && i+1 < len(args) {
+				i++
+				flagsOut = append(flagsOut, args[i])
+			}
+			continue
+		}
+		posOut = append(posOut, a)
+	}
+	return flagsOut, posOut
+}
+
+func printDryRun(w io.Writer, res *engine.DryRunResult) {
+	fmt.Fprintf(w, "DRY-RUN OK: reader=%s writer=%s channel=%d splits=%d\n",
+		res.ReaderName, res.WriterName, res.Channel, len(res.Splits))
+	if res.Schema != nil && len(res.Schema.Fields) > 0 {
+		fmt.Fprintf(w, "Schema (%d columns):\n", len(res.Schema.Fields))
+		for i, f := range res.Schema.Fields {
+			fmt.Fprintf(w, "  [%d] %s (%s)\n", i, f.Name, f.Type.String())
+		}
+	}
+	fmt.Fprintf(w, "Splits (%d):\n", len(res.Splits))
+	for i, sp := range res.Splits {
+		fmt.Fprintf(w, "  [%d] id=%s\n", i, sp.ID)
+	}
+}
+
+func printStats(w io.Writer, s *engine.Stats) {
 	const timeLayout = "2006-01-02 15:04:05"
 	tookStr := fmt.Sprintf("%.3fs", s.Duration.Seconds())
 	bpsStr := fmt.Sprintf("%.2fMB/s", s.MBPerSec)
@@ -73,15 +293,15 @@ func printStats(s *engine.Stats) {
 	memStr := fmt.Sprintf("%.2fMB/%.2fMB (gc=%d)", s.HeapAllocMB, s.SysMemMB, s.NumGC)
 	splitStr := fmt.Sprintf("%d (exec=%d skip=%d)", s.TotalSplits, s.ExecutedSplits, s.SkippedSplits)
 
-	fmt.Fprintf(os.Stderr, "\n")
-	fmt.Fprintf(os.Stderr, "%-25s : %19s\n", "Job start  at", s.StartTime.Format(timeLayout))
-	fmt.Fprintf(os.Stderr, "%-25s : %19s\n", "Job end    at", s.EndTime.Format(timeLayout))
-	fmt.Fprintf(os.Stderr, "%-25s : %19s\n", "Job took secs", tookStr)
-	fmt.Fprintf(os.Stderr, "%-25s : %19d\n", "Total   bytes", s.TotalBytes)
-	fmt.Fprintf(os.Stderr, "%-25s : %19s\n", "Average   bps", bpsStr)
-	fmt.Fprintf(os.Stderr, "%-25s : %19s\n", "Average   rps", rpsStr)
-	fmt.Fprintf(os.Stderr, "%-25s : %19d\n", "Number of rec", s.TotalRows)
-	fmt.Fprintf(os.Stderr, "%-25s : %19d\n", "Failed record", s.FailedRows)
-	fmt.Fprintf(os.Stderr, "%-25s : %19s\n", "Splits", splitStr)
-	fmt.Fprintf(os.Stderr, "%-25s : %19s\n", "Memory (heap/sys)", memStr)
+	fmt.Fprintf(w, "\n")
+	fmt.Fprintf(w, "%-25s : %19s\n", "Job start  at", s.StartTime.Format(timeLayout))
+	fmt.Fprintf(w, "%-25s : %19s\n", "Job end    at", s.EndTime.Format(timeLayout))
+	fmt.Fprintf(w, "%-25s : %19s\n", "Job took secs", tookStr)
+	fmt.Fprintf(w, "%-25s : %19d\n", "Total   bytes", s.TotalBytes)
+	fmt.Fprintf(w, "%-25s : %19s\n", "Average   bps", bpsStr)
+	fmt.Fprintf(w, "%-25s : %19s\n", "Average   rps", rpsStr)
+	fmt.Fprintf(w, "%-25s : %19d\n", "Number of rec", s.TotalRows)
+	fmt.Fprintf(w, "%-25s : %19d\n", "Failed record", s.FailedRows)
+	fmt.Fprintf(w, "%-25s : %19s\n", "Splits", splitStr)
+	fmt.Fprintf(w, "%-25s : %19s\n", "Memory (heap/sys)", memStr)
 }

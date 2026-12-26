@@ -4,10 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"sync"
 
 	"github.com/wgzhao/addax/internal/columnar"
 )
+
+// DirtyRecordError may be implemented by errors returned from SplitWriter.WriteBatch
+// when a writer can report the exact number of rejected/dirty rows in a batch.
+// Otherwise, the engine counts the entire batch's rows toward errorLimit.
+type DirtyRecordError interface {
+	error
+	FailedRows() int64
+}
 
 // Split represents a deterministic unit of work produced by Reader.Plan and
 // dynamically claimed by worker goroutines (work stealing).
@@ -86,4 +95,28 @@ func NewWriter(name string) (Writer, error) {
 		return nil, fmt.Errorf("unknown writer plugin %q", name)
 	}
 	return f(), nil
+}
+
+// ListReaders returns all registered reader plugin names in sorted order.
+func ListReaders() []string {
+	regMu.RLock()
+	defer regMu.RUnlock()
+	names := make([]string, 0, len(readers))
+	for name := range readers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// ListWriters returns all registered writer plugin names in sorted order.
+func ListWriters() []string {
+	regMu.RLock()
+	defer regMu.RUnlock()
+	names := make([]string, 0, len(writers))
+	for name := range writers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
