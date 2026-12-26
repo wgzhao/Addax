@@ -222,23 +222,40 @@ func appendParquetValue(cv *columnar.ColumnVector, v parquet.Value) {
 	}
 }
 
+// noLengthType wraps a non-FIXED_LEN_BYTE_ARRAY parquet.Type so Length() returns 0.
+// parquet-go writes SchemaElement.TypeLength whenever Type.Length() > 0, which causes
+// Hive 3.1 (parquet-mr 1.10) to reject non-FIXED_LEN_BYTE_ARRAY columns in checkContains
+// because PrimitiveType.length (64/32/1) does not equal the requested field's length (0).
+type noLengthType struct {
+	parquet.Type
+}
+
+func (noLengthType) Length() int { return 0 }
+
+// orderedGroup preserves Addax's column declaration order instead of parquet.Group's
+// default alphabetical ordering.
+type orderedGroup struct {
+	parquet.Group
+	fields []parquet.Field
+}
+
+func (g orderedGroup) Fields() []parquet.Field { return g.fields }
+
 func columnarToParquetSchema(schema *columnar.Schema) *parquet.Schema {
 	group := make(parquet.Group, len(schema.Fields))
 	for _, f := range schema.Fields {
 		var node parquet.Node
 		switch f.Type {
 		case columnar.TypeLong:
-			node = parquet.Leaf(parquet.Int64Type)
+			node = parquet.Leaf(noLengthType{parquet.Int64Type})
 		case columnar.TypeDouble:
-			node = parquet.Leaf(parquet.DoubleType)
+			node = parquet.Leaf(noLengthType{parquet.DoubleType})
 		case columnar.TypeBool:
-			node = parquet.Leaf(parquet.BooleanType)
+			node = parquet.Leaf(noLengthType{parquet.BooleanType})
 		case columnar.TypeDate:
-			node = parquet.Date()
-		case columnar.TypeTimestamp:
-			node = parquet.Timestamp(parquet.Microsecond)
-		case columnar.TypeTimestampTZ:
-			node = parquet.Timestamp(parquet.Microsecond)
+			node = parquet.Leaf(noLengthType{parquet.Date().Type()})
+		case columnar.TypeTimestamp, columnar.TypeTimestampTZ:
+			node = parquet.Leaf(noLengthType{parquet.Timestamp(parquet.Microsecond).Type()})
 		case columnar.TypeBytes:
 			node = parquet.Leaf(parquet.ByteArrayType)
 		default:
@@ -246,7 +263,15 @@ func columnarToParquetSchema(schema *columnar.Schema) *parquet.Schema {
 		}
 		group[f.Name] = parquet.Optional(node)
 	}
-	return parquet.NewSchema("addax", group)
+	byName := make(map[string]parquet.Field, len(schema.Fields))
+	for _, pf := range group.Fields() {
+		byName[pf.Name()] = pf
+	}
+	ordered := make([]parquet.Field, len(schema.Fields))
+	for i, f := range schema.Fields {
+		ordered[i] = byName[f.Name]
+	}
+	return parquet.NewSchema("addax", orderedGroup{Group: group, fields: ordered})
 }
 
 func parquetFieldToDataType(f parquet.Field) columnar.DataType {

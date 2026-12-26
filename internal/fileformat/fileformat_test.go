@@ -187,6 +187,20 @@ func TestHadoopLZ4CodecAndParquetMetadata(t *testing.T) {
 				t.Fatalf("Parquet(%s) emitted DATA_PAGE_V2, want V1 for Hive 3.1 compatibility", name)
 			}
 		}
+		// Verify TypeLength is omitted for non-FIXED_LEN_BYTE_ARRAY columns and column order is preserved.
+		elems := f.Metadata().Schema
+		if len(elems) != len(schema.Fields)+1 {
+			t.Fatalf("Parquet(%s) schema elements = %d, want %d", name, len(elems), len(schema.Fields)+1)
+		}
+		for i, sf := range schema.Fields {
+			el := elems[i+1]
+			if el.Name != sf.Name {
+				t.Fatalf("Parquet(%s) col %d name = %q, want %q (order preserved)", name, i, el.Name, sf.Name)
+			}
+			if el.TypeLength.Valid {
+				t.Fatalf("Parquet(%s) col %q has TypeLength=%d, want unset for Hive 3.1 compatibility", name, el.Name, el.TypeLength.V)
+			}
+		}
 	}
 }
 
