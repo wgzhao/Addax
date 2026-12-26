@@ -1,0 +1,368 @@
+package s3plugin
+
+import (
+	"bufio"
+	"compress/gzip"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+
+	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/spi"
+)
+
+func init() {
+	spi.RegisterWriter("s3writer", func() spi.Writer {
+		return &Writer{}
+	})
+}
+
+type writerRawParam struct {
+	Endpoint               string   `json:"endpoint"`
+	Region                 string   `json:"region"`
+	AccessID               string   `json:"accessId"`
+	AccessKeyID            string   `json:"accessKeyId"`
+	AccessKey              string   `json:"accessKey"`
+	SecretAccessKey        string   `json:"secretAccessKey"`
+	SessionToken           string   `json:"sessionToken"`
+	PathStyleAccessEnabled *bool    `json:"pathStyleAccessEnabled"`
+	ForcePathStyle         *bool    `json:"forcePathStyle"`
+	Bucket                 string   `json:"bucket"`
+	Object                 string   `json:"object"`
+	FileName               string   `json:"fileName"`
+	WriteMode              string   `json:"writeMode"`
+	FieldDelimiter         string   `json:"fieldDelimiter"`
+	FileFormat             string   `json:"fileFormat"`
+	NullFormat             *string  `json:"nullFormat"`
+	DateFormat             string   `json:"dateFormat"`
+	Format                 string   `json:"format"`
+	Compress               string   `json:"compress"`
+	Header                 []string `json:"header"`
+}
+
+type Writer struct {
+	client         *s3.Client
+	bucket         string
+	objectBase     string
+	writeMode      string
+	fieldDelimiter string
+	fileFormat     string
+	nullFormat     string
+	dateLayout     string
+	compress       string
+	headerLine     string
+}
+
+func (w *Writer) Init(raw json.RawMessage, _ string) error {
+	var p writerRawParam
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return fmt.Errorf("parse s3writer parameter: %w", err)
+	}
+	w.bucket = strings.TrimSpace(p.Bucket)
+	if w.bucket == "" {
+		return fmt.Errorf("s3writer: bucket is required")
+	}
+	w.objectBase = strings.TrimPrefix(firstNonEmpty(p.Object, p.FileName), "/")
+	if w.objectBase == "" {
+		return fmt.Errorf("s3writer: object is required")
+	}
+
+	w.writeMode = strings.ToLower(strings.TrimSpace(p.WriteMode))
+	if w.writeMode == "" {
+		w.writeMode = "truncate"
+	}
+	switch w.writeMode {
+	case "truncate", "overwrite", "append", "nonconflict":
+	default:
+		return fmt.Errorf("s3writer: unsupported writeMode %q", p.WriteMode)
+	}
+
+	w.fieldDelimiter = p.FieldDelimiter
+	if w.fieldDelimiter == "" {
+		w.fieldDelimiter = ","
+	}
+	w.fileFormat = strings.ToLower(strings.TrimSpace(p.FileFormat))
+	if w.fileFormat == "" {
+		w.fileFormat = "txt"
+	}
+	if p.NullFormat != nil {
+		w.nullFormat = *p.NullFormat
+	}
+	df := p.DateFormat
+	if df == "" {
+		df = p.Format
+	}
+	w.dateLayout = javaDateFormatToGo(df)
+
+	w.compress = strings.ToLower(strings.TrimSpace(p.Compress))
+	if w.compress != "" && w.compress != "gzip" && w.compress != "gz" {
+		return fmt.Errorf("s3writer: unsupported compress %q (supported: gzip/gz)", p.Compress)
+	}
+	if len(p.Header) > 0 {
+		w.headerLine = strings.Join(p.Header, w.fieldDelimiter) + "\n"
+	}
+
+	pathStyle := p.PathStyleAccessEnabled
+	if pathStyle == nil {
+		pathStyle = p.ForcePathStyle
+	}
+	client, err := newS3Client(context.Background(), s3ConnConfig{
+		Endpoint:               p.Endpoint,
+		Region:                 p.Region,
+		AccessID:               firstNonEmpty(p.AccessID, p.AccessKeyID),
+		AccessKey:              firstNonEmpty(p.AccessKey, p.SecretAccessKey),
+		SessionToken:           p.SessionToken,
+		PathStyleAccessEnabled: pathStyle,
+	})
+	if err != nil {
+		return fmt.Errorf("s3writer: %w", err)
+	}
+	w.client = client
+	return nil
+}
+
+func (w *Writer) objectPrefix() string {
+	ext := path.Ext(w.objectBase)
+	if ext != "" {
+		return strings.TrimSuffix(w.objectBase, ext) + "_"
+	}
+	return w.objectBase + "_"
+}
+
+func (w *Writer) outputKey(splitID string) string {
+	ext := path.Ext(w.objectBase)
+	var key string
+	if ext != "" {
+		key = fmt.Sprintf("%s_%s%s", strings.TrimSuffix(w.objectBase, ext), splitID, ext)
+	} else {
+		key = fmt.Sprintf("%s_%s.%s", w.objectBase, splitID, w.fileFormat)
+	}
+	if (w.compress == "gzip" || w.compress == "gz") && !strings.HasSuffix(strings.ToLower(key), ".gz") {
+		key += ".gz"
+	}
+	return key
+}
+
+func (w *Writer) Prepare(ctx context.Context, _ *columnar.Schema) error {
+	if w.writeMode == "append" {
+		return nil
+	}
+	prefix := w.objectPrefix()
+	pager := s3.NewListObjectsV2Paginator(w.client, &s3.ListObjectsV2Input{
+		Bucket: aws.String(w.bucket),
+		Prefix: aws.String(prefix),
+	})
+	var toDelete []types.ObjectIdentifier
+	for pager.HasMorePages() {
+		page, err := pager.NextPage(ctx)
+		if err != nil {
+			return fmt.Errorf("s3writer: list existing objects with prefix %q: %w", prefix, err)
+		}
+		for _, obj := range page.Contents {
+			if w.writeMode == "nonconflict" {
+				return fmt.Errorf("s3writer: object %q already exists in bucket %q in nonConflict mode", aws.ToString(obj.Key), w.bucket)
+			}
+			toDelete = append(toDelete, types.ObjectIdentifier{Key: obj.Key})
+		}
+	}
+	for i := 0; i < len(toDelete); i += 1000 {
+		end := min(i+1000, len(toDelete))
+		_, err := w.client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+			Bucket: aws.String(w.bucket),
+			Delete: &types.Delete{Objects: toDelete[i:end], Quiet: aws.Bool(true)},
+		})
+		if err != nil {
+			return fmt.Errorf("s3writer: delete existing objects: %w", err)
+		}
+	}
+	return nil
+}
+
+func (w *Writer) OpenSplit(_ context.Context, splitID string) (spi.SplitWriter, error) {
+	tmpFile, err := os.CreateTemp("", "addax-s3-split-*")
+	if err != nil {
+		return nil, fmt.Errorf("s3writer: create temp spool file: %w", err)
+	}
+	bw := bufio.NewWriterSize(tmpFile, 256*1024)
+	var (
+		out io.Writer = bw
+		gz  *gzip.Writer
+	)
+	if w.compress == "gzip" || w.compress == "gz" {
+		gz = gzip.NewWriter(bw)
+		out = gz
+	}
+	if w.headerLine != "" {
+		if _, err := io.WriteString(out, w.headerLine); err != nil {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpFile.Name())
+			return nil, err
+		}
+	}
+	return &splitWriter{
+		parent:  w,
+		key:     w.outputKey(splitID),
+		tmpFile: tmpFile,
+		bw:      bw,
+		gz:      gz,
+		out:     out,
+		buf:     make([]byte, 0, 64*1024),
+	}, nil
+}
+
+func (w *Writer) CommitJob(_ context.Context, _ []string) error {
+	return nil
+}
+
+func (w *Writer) Close() error {
+	return nil
+}
+
+type splitWriter struct {
+	parent  *Writer
+	key     string
+	tmpFile *os.File
+	bw      *bufio.Writer
+	gz      *gzip.Writer
+	out     io.Writer
+	buf     []byte
+}
+
+func (s *splitWriter) WriteBatch(_ context.Context, batch *columnar.Batch) error {
+	delim := s.parent.fieldDelimiter
+	nullFmt := s.parent.nullFormat
+	dateLayout := s.parent.dateLayout
+	isCSV := s.parent.fileFormat == "csv"
+
+	s.buf = s.buf[:0]
+	for row := range batch.NumRows {
+		s.buf = appendRow(s.buf, batch, row, delim, nullFmt, dateLayout, isCSV)
+		if len(s.buf) >= 60*1024 {
+			if _, err := s.out.Write(s.buf); err != nil {
+				return err
+			}
+			s.buf = s.buf[:0]
+		}
+	}
+	if len(s.buf) > 0 {
+		if _, err := s.out.Write(s.buf); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *splitWriter) Commit(ctx context.Context) error {
+	tmpName := s.tmpFile.Name()
+	defer os.Remove(tmpName)
+
+	if s.gz != nil {
+		if err := s.gz.Close(); err != nil {
+			_ = s.tmpFile.Close()
+			return err
+		}
+	}
+	if err := s.bw.Flush(); err != nil {
+		_ = s.tmpFile.Close()
+		return err
+	}
+	if _, err := s.tmpFile.Seek(0, io.SeekStart); err != nil {
+		_ = s.tmpFile.Close()
+		return err
+	}
+	defer s.tmpFile.Close()
+
+	_, err := s.parent.client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(s.parent.bucket),
+		Key:    aws.String(s.key),
+		Body:   s.tmpFile,
+	})
+	if err != nil {
+		return fmt.Errorf("s3writer: put s3://%s/%s: %w", s.parent.bucket, s.key, err)
+	}
+	return nil
+}
+
+func (s *splitWriter) Abort(_ context.Context) error {
+	if s.gz != nil {
+		_ = s.gz.Close()
+	}
+	tmpName := s.tmpFile.Name()
+	_ = s.tmpFile.Close()
+	_ = os.Remove(tmpName)
+	return nil
+}
+
+func appendRow(dst []byte, batch *columnar.Batch, row int, delim, nullFmt, dateLayout string, isCSV bool) []byte {
+	for i := range batch.Columns {
+		if i > 0 {
+			dst = append(dst, delim...)
+		}
+		col := &batch.Columns[i]
+		if col.IsNull(row) {
+			dst = append(dst, nullFmt...)
+			continue
+		}
+		switch col.Type {
+		case columnar.TypeString:
+			raw := col.BytesAt(row)
+			if isCSV && needsCSVQuote(raw, delim) {
+				dst = appendCSVQuoted(dst, raw)
+			} else {
+				dst = append(dst, raw...)
+			}
+		case columnar.TypeBytes:
+			dst = append(dst, col.BytesAt(row)...)
+		case columnar.TypeLong:
+			dst = strconv.AppendInt(dst, col.Int64s[row], 10)
+		case columnar.TypeDouble:
+			dst = strconv.AppendFloat(dst, col.Float64s[row], 'f', -1, 64)
+		case columnar.TypeBool:
+			dst = strconv.AppendBool(dst, col.Bools[row])
+		case columnar.TypeDate, columnar.TypeTimestamp, columnar.TypeTimestampTZ:
+			dst = time.UnixMicro(col.Int64s[row]).UTC().AppendFormat(dst, dateLayout)
+		default:
+			raw := col.BytesAt(row)
+			var tmp [64]byte
+			n := hex.Encode(tmp[:], raw[:min(len(raw), 32)])
+			dst = append(dst, tmp[:n]...)
+		}
+	}
+	return append(dst, '\n')
+}
+
+func needsCSVQuote(b []byte, delim string) bool {
+	delimByte := byte(',')
+	if len(delim) > 0 {
+		delimByte = delim[0]
+	}
+	for _, c := range b {
+		if c == delimByte || c == '"' || c == '\n' || c == '\r' {
+			return true
+		}
+	}
+	return false
+}
+
+func appendCSVQuoted(dst, b []byte) []byte {
+	dst = append(dst, '"')
+	for _, c := range b {
+		if c == '"' {
+			dst = append(dst, '"', '"')
+		} else {
+			dst = append(dst, c)
+		}
+	}
+	return append(dst, '"')
+}
