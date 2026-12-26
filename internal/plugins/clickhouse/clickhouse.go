@@ -15,12 +15,11 @@ import (
 )
 
 func init() {
-	d := &Dialect{}
 	spi.RegisterReader("clickhousereader", func() spi.Reader {
-		return rdbms.NewReader(d)
+		return NewReader()
 	})
 	spi.RegisterWriter("clickhousewriter", func() spi.Writer {
-		return rdbms.NewWriter(d)
+		return NewWriter()
 	})
 }
 
@@ -251,4 +250,68 @@ func (d *Dialect) WriteBatchFast(
 		return fmt.Errorf("clickhouse commit batch (%d rows): %w", batch.NumRows, err)
 	}
 	return nil
+}
+
+type describedColumn struct {
+	Name        string
+	Type        string
+	DefaultType string
+}
+
+// describeQuery executes DESCRIBE (query) or DESCRIBE TABLE table and returns
+// column metadata. Unlike SELECT ... WHERE 1=0, DESCRIBE always emits non-empty
+// rows over ClickHouse's HTTP protocol (FORMAT Native emits 0 bytes on 0 rows).
+func describeColumns(ctx context.Context, db *sql.DB, describeSQL string) ([]describedColumn, error) {
+	rows, err := db.QueryContext(ctx, describeSQL)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	colNames, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	if len(colNames) < 2 {
+		return nil, fmt.Errorf("describe query %q returned %d columns, expected at least 2", describeSQL, len(colNames))
+	}
+
+	rawVals := make([]any, len(colNames))
+	scanArgs := make([]any, len(colNames))
+	for i := range rawVals {
+		scanArgs[i] = &rawVals[i]
+	}
+
+	var result []describedColumn
+	for rows.Next() {
+		if err := rows.Scan(scanArgs...); err != nil {
+			return nil, err
+		}
+		col := describedColumn{
+			Name: stringValue(rawVals[0]),
+			Type: stringValue(rawVals[1]),
+		}
+		if len(rawVals) >= 3 {
+			col.DefaultType = stringValue(rawVals[2])
+		}
+		result = append(result, col)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func stringValue(v any) string {
+	if v == nil {
+		return ""
+	}
+	switch s := v.(type) {
+	case string:
+		return s
+	case []byte:
+		return string(s)
+	default:
+		return fmt.Sprint(v)
+	}
 }
