@@ -256,9 +256,18 @@ func (d *Dialect) buildMergeSQL(quotedTable string, cols, quotedCols []string, c
 	onClauses := make([]string, len(updateKeys))
 	for i, k := range updateKeys {
 		clean := strings.Trim(strings.TrimSpace(k), `"`)
+		// Oracle quoted identifiers are case-sensitive, so resolve the key to the
+		// configured column's exact casing (e.g. update(id) with column "ID").
+		for _, c := range cols {
+			cc := strings.Trim(strings.TrimSpace(c), `"`)
+			if strings.EqualFold(cc, clean) {
+				clean = cc
+				break
+			}
+		}
 		qk := d.QuoteIdent(clean)
 		keySet[strings.ToLower(clean)] = struct{}{}
-		onClauses[i] = fmt.Sprintf("_t.%s = _s.%s", qk, qk)
+		onClauses[i] = fmt.Sprintf("tgt.%s = src.%s", qk, qk)
 	}
 
 	updates := make([]string, 0, len(cols))
@@ -266,18 +275,18 @@ func (d *Dialect) buildMergeSQL(quotedTable string, cols, quotedCols []string, c
 	for i, c := range cols {
 		clean := strings.Trim(strings.TrimSpace(c), `"`)
 		qc := quotedCols[i]
-		srcCols[i] = "_s." + qc
+		srcCols[i] = "src." + qc
 		if _, isKey := keySet[strings.ToLower(clean)]; isKey {
 			continue
 		}
-		updates = append(updates, fmt.Sprintf("_t.%s = _s.%s", qc, qc))
+		updates = append(updates, fmt.Sprintf("tgt.%s = src.%s", qc, qc))
 	}
 
 	var sb strings.Builder
-	// Oracle forbids AS before table/subquery aliases (_t, _s).
+	// Oracle forbids AS before table/subquery aliases.
 	sb.WriteString("MERGE INTO ")
 	sb.WriteString(quotedTable)
-	sb.WriteString(" _t USING (")
+	sb.WriteString(" tgt USING (")
 
 	paramIdx := 1
 	for r := range rowCount {
@@ -300,7 +309,7 @@ func (d *Dialect) buildMergeSQL(quotedTable string, cols, quotedCols []string, c
 		sb.WriteString(" FROM DUAL")
 	}
 
-	sb.WriteString(") _s ON (")
+	sb.WriteString(") src ON (")
 	sb.WriteString(strings.Join(onClauses, " AND "))
 	sb.WriteByte(')')
 	if len(updates) > 0 {

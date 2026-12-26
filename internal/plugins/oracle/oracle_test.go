@@ -131,12 +131,12 @@ func TestBuildInsertSQL(t *testing.T) {
 
 	merge, err := d.BuildInsertSQL("HR.EMPLOYEES", []string{"ID", "NAME"}, 2, rdbms.WriteMode{
 		Kind:       rdbms.WriteModeUpdate,
-		UpdateKeys: []string{"ID"},
+		UpdateKeys: []string{"id"},
 	})
 	if err != nil {
 		t.Fatalf("merge failed: %v", err)
 	}
-	wantMerge := `MERGE INTO "HR"."EMPLOYEES" _t USING (SELECT :1 AS "ID", :2 AS "NAME" FROM DUAL UNION ALL SELECT :3, :4 FROM DUAL) _s ON (_t."ID" = _s."ID") WHEN MATCHED THEN UPDATE SET _t."NAME" = _s."NAME" WHEN NOT MATCHED THEN INSERT ("ID", "NAME") VALUES (_s."ID", _s."NAME")`
+	wantMerge := `MERGE INTO "HR"."EMPLOYEES" tgt USING (SELECT :1 AS "ID", :2 AS "NAME" FROM DUAL UNION ALL SELECT :3, :4 FROM DUAL) src ON (tgt."ID" = src."ID") WHEN MATCHED THEN UPDATE SET tgt."NAME" = src."NAME" WHEN NOT MATCHED THEN INSERT ("ID", "NAME") VALUES (src."ID", src."NAME")`
 	if merge != wantMerge {
 		t.Errorf("got:\n%s\nwant:\n%s", merge, wantMerge)
 	}
