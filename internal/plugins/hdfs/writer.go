@@ -1,0 +1,379 @@
+package hdfsplugin
+
+import (
+	"bufio"
+	"compress/gzip"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/spi"
+)
+
+func init() {
+	spi.RegisterWriter("hdfswriter", func() spi.Writer {
+		return &Writer{}
+	})
+}
+
+type writerRawParam struct {
+	DefaultFS      string   `json:"defaultFS"`
+	Username       string   `json:"username"`
+	HadoopUser     string   `json:"hadoopUser"`
+	Path           string   `json:"path"`
+	FileName       string   `json:"fileName"`
+	FileType       string   `json:"fileType"`
+	WriteMode      string   `json:"writeMode"`
+	FieldDelimiter string   `json:"fieldDelimiter"`
+	NullFormat     *string  `json:"nullFormat"`
+	DateFormat     string   `json:"dateFormat"`
+	Format         string   `json:"format"`
+	Compress       string   `json:"compress"`
+	Header         []string `json:"header"`
+}
+
+type Writer struct {
+	jobID          string
+	connCfg        hdfsConnConfig
+	openFS         func(hdfsConnConfig) (hdfsFS, error)
+	fs             hdfsFS
+	dirPath        string
+	fileName       string
+	fileType       string
+	writeMode      string
+	fieldDelimiter string
+	nullFormat     string
+	dateLayout     string
+	compress       string
+	headerLine     string
+	stagingDir     string
+}
+
+func (w *Writer) Init(raw json.RawMessage, jobID string) error {
+	var p writerRawParam
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return fmt.Errorf("parse hdfswriter parameter: %w", err)
+	}
+	w.jobID = jobID
+
+	user := p.Username
+	if user == "" {
+		user = p.HadoopUser
+	}
+	cfg, err := parseHDFSConfig(p.DefaultFS, user)
+	if err != nil {
+		return fmt.Errorf("hdfswriter: %w", err)
+	}
+	w.connCfg = cfg
+	if w.openFS == nil {
+		w.openFS = openHDFS
+	}
+
+	ft, err := validateFileType(p.FileType)
+	if err != nil {
+		return fmt.Errorf("hdfswriter: %w", err)
+	}
+	w.fileType = ft
+
+	w.dirPath = strings.TrimSpace(p.Path)
+	w.fileName = strings.TrimSpace(p.FileName)
+	if w.dirPath == "" {
+		return fmt.Errorf("hdfswriter: path is required")
+	}
+	if w.fileName == "" {
+		return fmt.Errorf("hdfswriter: fileName is required")
+	}
+
+	w.writeMode = strings.ToLower(strings.TrimSpace(p.WriteMode))
+	if w.writeMode == "" {
+		w.writeMode = "truncate"
+	}
+	switch w.writeMode {
+	case "truncate", "overwrite", "append", "nonconflict":
+	default:
+		return fmt.Errorf("hdfswriter: unsupported writeMode %q", p.WriteMode)
+	}
+
+	w.fieldDelimiter = p.FieldDelimiter
+	if w.fieldDelimiter == "" {
+		w.fieldDelimiter = ","
+	}
+	if p.NullFormat != nil {
+		w.nullFormat = *p.NullFormat
+	}
+	df := p.DateFormat
+	if df == "" {
+		df = p.Format
+	}
+	w.dateLayout = javaDateFormatToGo(df)
+
+	w.compress = strings.ToLower(strings.TrimSpace(p.Compress))
+	if w.compress != "" && w.compress != "gzip" && w.compress != "gz" {
+		return fmt.Errorf("hdfswriter: unsupported compress %q (supported: gzip/gz)", p.Compress)
+	}
+	if len(p.Header) > 0 {
+		w.headerLine = strings.Join(p.Header, w.fieldDelimiter) + "\n"
+	}
+	return nil
+}
+
+func (w *Writer) ensureFS() (hdfsFS, error) {
+	if w.fs != nil {
+		return w.fs, nil
+	}
+	fs, err := w.openFS(w.connCfg)
+	if err != nil {
+		return nil, err
+	}
+	w.fs = fs
+	return fs, nil
+}
+
+func (w *Writer) outputFileName(splitID string) string {
+	base := fmt.Sprintf("%s__%s", w.fileName, splitID)
+	if !strings.Contains(w.fileName, ".") {
+		if w.fileType == "CSV" {
+			base += ".csv"
+		} else {
+			base += ".txt"
+		}
+	}
+	if w.compress == "gzip" || w.compress == "gz" {
+		base += ".gz"
+	}
+	return base
+}
+
+func (w *Writer) Prepare(_ context.Context, _ *columnar.Schema) error {
+	fs, err := w.ensureFS()
+	if err != nil {
+		return fmt.Errorf("hdfswriter: %w", err)
+	}
+	if err := fs.MkdirAll(w.dirPath, 0o755); err != nil {
+		return fmt.Errorf("hdfswriter: mkdir %s: %w", w.dirPath, err)
+	}
+
+	if w.writeMode != "append" {
+		infos, err := fs.ReadDir(w.dirPath)
+		if err != nil {
+			return fmt.Errorf("hdfswriter: list %s: %w", w.dirPath, err)
+		}
+		for _, info := range infos {
+			if strings.HasPrefix(info.Name(), w.fileName) {
+				if w.writeMode == "nonconflict" {
+					return fmt.Errorf("hdfswriter: file %q already exists under %s in nonConflict mode", info.Name(), w.dirPath)
+				}
+				if err := fs.Remove(joinHDFSPath(w.connCfg.IsLocal, w.dirPath, info.Name())); err != nil {
+					return fmt.Errorf("hdfswriter: remove existing %s: %w", info.Name(), err)
+				}
+			}
+		}
+	}
+
+	w.stagingDir = joinHDFSPath(w.connCfg.IsLocal, w.dirPath, ".staging-"+w.jobID)
+	if err := fs.MkdirAll(w.stagingDir, 0o755); err != nil {
+		return fmt.Errorf("hdfswriter: create staging dir: %w", err)
+	}
+	return nil
+}
+
+func (w *Writer) OpenSplit(_ context.Context, splitID string) (spi.SplitWriter, error) {
+	fs, err := w.ensureFS()
+	if err != nil {
+		return nil, fmt.Errorf("hdfswriter: %w", err)
+	}
+	name := w.outputFileName(splitID)
+	tmpPath := joinHDFSPath(w.connCfg.IsLocal, w.stagingDir, name+".tmp")
+	finalPath := joinHDFSPath(w.connCfg.IsLocal, w.stagingDir, name)
+
+	f, err := fs.Create(tmpPath)
+	if err != nil {
+		return nil, fmt.Errorf("hdfswriter: create %s: %w", tmpPath, err)
+	}
+	bw := bufio.NewWriterSize(f, 256*1024)
+	var (
+		out io.Writer = bw
+		gz  *gzip.Writer
+	)
+	if w.compress == "gzip" || w.compress == "gz" {
+		gz = gzip.NewWriter(bw)
+		out = gz
+	}
+	if w.headerLine != "" {
+		if _, err := io.WriteString(out, w.headerLine); err != nil {
+			_ = f.Close()
+			_ = fs.Remove(tmpPath)
+			return nil, err
+		}
+	}
+	return &splitWriter{
+		parent:    w,
+		fs:        fs,
+		file:      f,
+		bw:        bw,
+		gz:        gz,
+		out:       out,
+		tmpPath:   tmpPath,
+		finalPath: finalPath,
+		buf:       make([]byte, 0, 64*1024),
+	}, nil
+}
+
+func (w *Writer) CommitJob(_ context.Context, splitIDs []string) error {
+	fs, err := w.ensureFS()
+	if err != nil {
+		return fmt.Errorf("hdfswriter: %w", err)
+	}
+	for _, id := range splitIDs {
+		name := w.outputFileName(id)
+		src := joinHDFSPath(w.connCfg.IsLocal, w.stagingDir, name)
+		dst := joinHDFSPath(w.connCfg.IsLocal, w.dirPath, name)
+		if err := fs.Rename(src, dst); err != nil {
+			return fmt.Errorf("hdfswriter: publish %s -> %s: %w", src, dst, err)
+		}
+	}
+	_ = fs.Remove(w.stagingDir)
+	return nil
+}
+
+func (w *Writer) Close() error {
+	if w.fs != nil {
+		err := w.fs.Close()
+		w.fs = nil
+		return err
+	}
+	return nil
+}
+
+type splitWriter struct {
+	parent    *Writer
+	fs        hdfsFS
+	file      io.WriteCloser
+	bw        *bufio.Writer
+	gz        *gzip.Writer
+	out       io.Writer
+	tmpPath   string
+	finalPath string
+	buf       []byte
+}
+
+func (s *splitWriter) WriteBatch(_ context.Context, batch *columnar.Batch) error {
+	delim := s.parent.fieldDelimiter
+	nullFmt := s.parent.nullFormat
+	dateLayout := s.parent.dateLayout
+	isCSV := s.parent.fileType == "CSV"
+
+	s.buf = s.buf[:0]
+	for row := range batch.NumRows {
+		s.buf = appendRow(s.buf, batch, row, delim, nullFmt, dateLayout, isCSV)
+		if len(s.buf) >= 60*1024 {
+			if _, err := s.out.Write(s.buf); err != nil {
+				return err
+			}
+			s.buf = s.buf[:0]
+		}
+	}
+	if len(s.buf) > 0 {
+		if _, err := s.out.Write(s.buf); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *splitWriter) Commit(_ context.Context) error {
+	if s.gz != nil {
+		if err := s.gz.Close(); err != nil {
+			_ = s.file.Close()
+			return err
+		}
+	}
+	if err := s.bw.Flush(); err != nil {
+		_ = s.file.Close()
+		return err
+	}
+	if err := s.file.Close(); err != nil {
+		return err
+	}
+	return s.fs.Rename(s.tmpPath, s.finalPath)
+}
+
+func (s *splitWriter) Abort(_ context.Context) error {
+	if s.gz != nil {
+		_ = s.gz.Close()
+	}
+	_ = s.file.Close()
+	if s.tmpPath != "" {
+		_ = s.fs.Remove(s.tmpPath)
+	}
+	return nil
+}
+
+func appendRow(dst []byte, batch *columnar.Batch, row int, delim, nullFmt, dateLayout string, isCSV bool) []byte {
+	for i := range batch.Columns {
+		if i > 0 {
+			dst = append(dst, delim...)
+		}
+		col := &batch.Columns[i]
+		if col.IsNull(row) {
+			dst = append(dst, nullFmt...)
+			continue
+		}
+		switch col.Type {
+		case columnar.TypeString:
+			raw := col.BytesAt(row)
+			if isCSV && needsCSVQuote(raw, delim) {
+				dst = appendCSVQuoted(dst, raw)
+			} else {
+				dst = append(dst, raw...)
+			}
+		case columnar.TypeBytes:
+			dst = append(dst, col.BytesAt(row)...)
+		case columnar.TypeLong:
+			dst = strconv.AppendInt(dst, col.Int64s[row], 10)
+		case columnar.TypeDouble:
+			dst = strconv.AppendFloat(dst, col.Float64s[row], 'f', -1, 64)
+		case columnar.TypeBool:
+			dst = strconv.AppendBool(dst, col.Bools[row])
+		case columnar.TypeDate, columnar.TypeTimestamp, columnar.TypeTimestampTZ:
+			dst = time.UnixMicro(col.Int64s[row]).UTC().AppendFormat(dst, dateLayout)
+		default:
+			raw := col.BytesAt(row)
+			var tmp [64]byte
+			n := hex.Encode(tmp[:], raw[:min(len(raw), 32)])
+			dst = append(dst, tmp[:n]...)
+		}
+	}
+	return append(dst, '\n')
+}
+
+func needsCSVQuote(b []byte, delim string) bool {
+	delimByte := byte(',')
+	if len(delim) > 0 {
+		delimByte = delim[0]
+	}
+	for _, c := range b {
+		if c == delimByte || c == '"' || c == '\n' || c == '\r' {
+			return true
+		}
+	}
+	return false
+}
+
+func appendCSVQuoted(dst, b []byte) []byte {
+	dst = append(dst, '"')
+	for _, c := range b {
+		if c == '"' {
+			dst = append(dst, '"', '"')
+		} else {
+			dst = append(dst, c)
+		}
+	}
+	return append(dst, '"')
+}
