@@ -37,7 +37,7 @@ func RedactedJSON(cfg *JobConfig) string {
 		return "{}"
 	}
 	sanitized := redactValue("", generic)
-	out, err := json.MarshalIndent(sanitized, "", "\t")
+	out, err := json.MarshalIndent(sanitized, "", "  ")
 	if err != nil {
 		return "{}"
 	}

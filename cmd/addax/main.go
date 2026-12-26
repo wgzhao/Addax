@@ -214,13 +214,18 @@ func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	effectiveBatchSize := *batchSize
+	if !isFlagPassed(fs, "batch-size") && cfg.Job.Setting.Speed.BatchSize > 0 {
+		effectiveBatchSize = cfg.Job.Setting.Speed.BatchSize
+	}
+
 	_, err = engine.Run(ctx, cfg, engine.Options{
 		JobID:            *jobID,
 		Version:          version,
 		StateDir:         *stateDir,
 		EnableCheckpoint: *stateDir != "" && *jobID != "",
 		Resume:           *resume,
-		BatchSize:        *batchSize,
+		BatchSize:        effectiveBatchSize,
 		MaxMemoryMB:      cfg.MaxMemoryMB,
 		ReportInterval:   reportDur,
 		LogWriter:        logOut,

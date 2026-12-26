@@ -9,7 +9,8 @@ import (
 // JobConfig mirrors Addax's standard JSON job structure so existing job files
 // can be executed directly for apples-to-apples benchmarking.
 type JobConfig struct {
-	Job JobSpec `json:"job"`
+	Job     JobSpec      `json:"job"`
+	Setting *SettingSpec `json:"setting,omitempty"` // fallback if setting is placed at top level
 
 	// Resolved runtime settings merged using:
 	// CLI flags > Job file > conf/core.json > built-in defaults.
@@ -31,9 +32,11 @@ type SettingSpec struct {
 }
 
 type SpeedSpec struct {
-	Channel int   `json:"channel"`
-	Byte    int64 `json:"byte"`
-	Record  int64 `json:"record"`
+	Channel   int   `json:"channel"`
+	Byte      int64 `json:"byte"`
+	Bytes     int64 `json:"bytes,omitempty"` // alias for byte in legacy Addax jobs
+	Record    int64 `json:"record"`
+	BatchSize int   `json:"batchSize,omitempty"`
 }
 
 type ErrorLimitSpec struct {
@@ -45,6 +48,7 @@ type ContentSpec struct {
 	Reader      PluginSpec        `json:"reader"`
 	Writer      PluginSpec        `json:"writer"`
 	Transformer []TransformerSpec `json:"transformer,omitempty"`
+	Setting     *SettingSpec      `json:"setting,omitempty"` // fallback if setting is nested under content
 }
 
 type TransformerSpec struct {
@@ -137,8 +141,59 @@ func LoadFileWithOptions(path string, opts LoadOptions) (*JobConfig, error) {
 
 	cfg.Core = coreCfg
 	cfg.CoreConfigPath = corePath
+	normalizeSettingLocations(&cfg)
 	mergePrecedence(&cfg, coreCfg, opts)
 	return &cfg, nil
+}
+
+// normalizeSettingLocations merges setting blocks placed at top level or inside
+// job.content[0] into job.setting, and normalizes legacy speed.bytes -> speed.byte.
+func normalizeSettingLocations(cfg *JobConfig) {
+	mergeSetting := func(src *SettingSpec) {
+		if src == nil {
+			return
+		}
+		dst := &cfg.Job.Setting
+		if dst.Speed.Channel <= 0 && src.Speed.Channel > 0 {
+			dst.Speed.Channel = src.Speed.Channel
+		}
+		if dst.Speed.Byte == 0 {
+			if src.Speed.Byte != 0 {
+				dst.Speed.Byte = src.Speed.Byte
+			} else if src.Speed.Bytes != 0 {
+				dst.Speed.Byte = src.Speed.Bytes
+			}
+		}
+		if dst.Speed.Record == 0 && src.Speed.Record != 0 {
+			dst.Speed.Record = src.Speed.Record
+		}
+		if dst.Speed.BatchSize <= 0 && src.Speed.BatchSize > 0 {
+			dst.Speed.BatchSize = src.Speed.BatchSize
+		}
+		if dst.ErrorLimit.Record == nil && src.ErrorLimit.Record != nil {
+			dst.ErrorLimit.Record = src.ErrorLimit.Record
+		}
+		if dst.ErrorLimit.Percentage == nil && src.ErrorLimit.Percentage != nil {
+			dst.ErrorLimit.Percentage = src.ErrorLimit.Percentage
+		}
+		if dst.ReportInterval == nil && src.ReportInterval != nil {
+			dst.ReportInterval = src.ReportInterval
+		}
+	}
+
+	if cfg.Job.Setting.Speed.Byte == 0 && cfg.Job.Setting.Speed.Bytes != 0 {
+		cfg.Job.Setting.Speed.Byte = cfg.Job.Setting.Speed.Bytes
+	}
+	cfg.Job.Setting.Speed.Bytes = 0
+
+	if len(cfg.Job.Content) > 0 && cfg.Job.Content[0].Setting != nil {
+		mergeSetting(cfg.Job.Content[0].Setting)
+		cfg.Job.Content[0].Setting = nil
+	}
+	if cfg.Setting != nil {
+		mergeSetting(cfg.Setting)
+		cfg.Setting = nil
+	}
 }
 
 func mergePrecedence(cfg *JobConfig, coreCfg *CoreConfig, opts LoadOptions) {

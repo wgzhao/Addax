@@ -273,3 +273,71 @@ func TestCoreConfigPrecedenceAndDeprecatedFields(t *testing.T) {
 		t.Fatalf("CLI override precedence failed: %+v", cfg2)
 	}
 }
+
+func TestSettingFallbackLocationsAndFormatting(t *testing.T) {
+	dir := t.TempDir()
+	corePath := filepath.Join(dir, "core.json")
+	if err := os.WriteFile(corePath, []byte(`{"core":{"container":{"taskGroup":{"channel":5}}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "setting inside job.content",
+			body: `{
+  "job": {
+    "content": {
+      "reader": { "name": "streamreader", "parameter": {} },
+      "writer": { "name": "streamwriter", "parameter": {} },
+      "setting": {
+        "speed": { "batchSize": 20480, "bytes": -1, "channel": 2 }
+      }
+    }
+  }
+}`,
+		},
+		{
+			name: "setting at top level",
+			body: `{
+  "setting": {
+    "speed": { "batchSize": 20480, "bytes": -1, "channel": 2 }
+  },
+  "job": {
+    "content": {
+      "reader": { "name": "streamreader", "parameter": {} },
+      "writer": { "name": "streamwriter", "parameter": {} }
+    }
+  }
+}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name+".json")
+			if err := os.WriteFile(p, []byte(tc.body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadFileWithOptions(p, LoadOptions{CoreConfigPath: corePath})
+			if err != nil {
+				t.Fatalf("LoadFileWithOptions: %v", err)
+			}
+			if cfg.Job.Setting.Speed.Channel != 2 {
+				t.Fatalf("channel = %d, want 2", cfg.Job.Setting.Speed.Channel)
+			}
+			if cfg.Job.Setting.Speed.Byte != -1 {
+				t.Fatalf("byte = %d, want -1", cfg.Job.Setting.Speed.Byte)
+			}
+			if cfg.Job.Setting.Speed.BatchSize != 20480 {
+				t.Fatalf("batchSize = %d, want 20480", cfg.Job.Setting.Speed.BatchSize)
+			}
+			pretty := RedactedJSON(cfg)
+			if strings.Contains(pretty, "\t") {
+				t.Fatalf("RedactedJSON should use 2-space indentation, found tab:\n%s", pretty)
+			}
+		})
+	}
+}
