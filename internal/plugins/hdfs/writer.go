@@ -23,28 +23,28 @@ func init() {
 }
 
 type writerRawParam struct {
-	DefaultFS                string                     `json:"defaultFS"`
-	HdfsSitePath             string                     `json:"hdfsSitePath"`
-	HadoopConfig             map[string]string          `json:"hadoopConfig"`
-	Username                 string                     `json:"username"`
-	HadoopUser               string                     `json:"hadoopUser"`
-	HaveKerberos             bool                       `json:"haveKerberos"`
-	KerberosKeytabFilePath   string                     `json:"kerberosKeytabFilePath"`
-	KerberosPrincipal        string                     `json:"kerberosPrincipal"`
-	KerberosKrb5ConfPath     string                     `json:"kerberosKrb5ConfPath"`
-	KerberosServicePrincipal string                     `json:"kerberosServicePrincipal"`
-	KerberosCCachePath       string                     `json:"kerberosCCachePath"`
-	Path                     string                     `json:"path"`
-	FileName                 string                     `json:"fileName"`
-	FileType                 string                     `json:"fileType"`
-	WriteMode                string                     `json:"writeMode"`
-	FieldDelimiter           string                     `json:"fieldDelimiter"`
-	NullFormat               *string                    `json:"nullFormat"`
-	DateFormat               string                     `json:"dateFormat"`
-	Format                   string                     `json:"format"`
-	Compress                 string                     `json:"compress"`
-	Header                   []string                   `json:"header"`
-	Column                   []fileformat.ORCColumnSpec `json:"column"`
+	DefaultFS                string                  `json:"defaultFS"`
+	HdfsSitePath             string                  `json:"hdfsSitePath"`
+	HadoopConfig             map[string]string       `json:"hadoopConfig"`
+	Username                 string                  `json:"username"`
+	HadoopUser               string                  `json:"hadoopUser"`
+	HaveKerberos             bool                    `json:"haveKerberos"`
+	KerberosKeytabFilePath   string                  `json:"kerberosKeytabFilePath"`
+	KerberosPrincipal        string                  `json:"kerberosPrincipal"`
+	KerberosKrb5ConfPath     string                  `json:"kerberosKrb5ConfPath"`
+	KerberosServicePrincipal string                  `json:"kerberosServicePrincipal"`
+	KerberosCCachePath       string                  `json:"kerberosCCachePath"`
+	Path                     string                  `json:"path"`
+	FileName                 string                  `json:"fileName"`
+	FileType                 string                  `json:"fileType"`
+	WriteMode                string                  `json:"writeMode"`
+	FieldDelimiter           string                  `json:"fieldDelimiter"`
+	NullFormat               *string                 `json:"nullFormat"`
+	DateFormat               string                  `json:"dateFormat"`
+	Format                   string                  `json:"format"`
+	Compress                 string                  `json:"compress"`
+	Header                   []string                `json:"header"`
+	Column                   []fileformat.ColumnSpec `json:"column"`
 }
 
 type Writer struct {
@@ -61,7 +61,7 @@ type Writer struct {
 	dateLayout     string
 	compress       string
 	headerLine     string
-	columns        []fileformat.ORCColumnSpec
+	columns        []fileformat.ColumnSpec
 	stagingDir     string
 	schema         *columnar.Schema
 }
@@ -230,7 +230,7 @@ func (w *Writer) OpenSplit(_ context.Context, splitID string) (spi.SplitWriter, 
 	}
 	bw := bufio.NewWriterSize(f, 256*1024)
 	if w.fileType == "PARQUET" {
-		pw, err := fileformat.NewParquetWriter(bw, w.schema, w.compress)
+		pw, err := fileformat.NewParquetWriterWithColumns(bw, w.schema, w.compress, w.columns)
 		if err != nil {
 			_ = f.Close()
 			_ = fs.Remove(tmpPath)

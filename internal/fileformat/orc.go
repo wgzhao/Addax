@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"math/big"
 	"strconv"
 	"strings"
 	"time"
@@ -15,9 +14,9 @@ import (
 	"github.com/wgzhao/addax/internal/spi"
 )
 
-// ORCColumnSpec optionally overrides the target ORC column name and Hive/ORC type
+// ColumnSpec optionally overrides the target ORC column name and Hive/ORC type
 // (e.g. "decimal(18,2)", "tinyint", "smallint", "int", "float", "binary", "varchar(64)").
-type ORCColumnSpec struct {
+type ColumnSpec struct {
 	Name string
 	Type string
 }
@@ -54,7 +53,7 @@ func NewORCWriter(w io.Writer, schema *columnar.Schema, compression string) (*OR
 	return NewORCWriterWithColumns(w, schema, compression, nil)
 }
 
-func NewORCWriterWithColumns(w io.Writer, schema *columnar.Schema, compression string, cols []ORCColumnSpec) (*ORCWriter, error) {
+func NewORCWriterWithColumns(w io.Writer, schema *columnar.Schema, compression string, cols []ColumnSpec) (*ORCWriter, error) {
 	orcSchema, plans, err := columnarToORCSchema(schema, cols)
 	if err != nil {
 		return nil, err
@@ -213,55 +212,9 @@ func convertColumnValueForORC(col *columnar.ColumnVector, row int, plan orcColPl
 
 // parseORCDecimal converts a decimal string into an orc.Decimal without floating-point loss.
 func parseORCDecimal(raw string, targetScale int64) (orc.Decimal, error) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return orc.NewDecimal(big.NewInt(0), targetScale), nil
-	}
-	neg := false
-	switch s[0] {
-	case '-':
-		neg = true
-		s = s[1:]
-	case '+':
-		s = s[1:]
-	}
-	// Handle scientific notation if present (e.g. "1.23e-4") via big.Rat.
-	if strings.ContainsAny(s, "eE") {
-		r, ok := new(big.Rat).SetString(raw)
-		if !ok {
-			return orc.Decimal{}, fmt.Errorf("invalid decimal %q", raw)
-		}
-		scale := targetScale
-		if scale < 0 {
-			scale = 0
-		}
-		pow10 := new(big.Int).Exp(big.NewInt(10), big.NewInt(scale), nil)
-		scaled := new(big.Rat).Mul(r, new(big.Rat).SetInt(pow10))
-		mant := new(big.Int).Quo(scaled.Num(), scaled.Denom())
-		return orc.NewDecimal(mant, scale), nil
-	}
-	intPart, fracPart, hasDot := strings.Cut(s, ".")
-	if intPart == "" {
-		intPart = "0"
-	}
-	scale := int64(len(fracPart))
-	if targetScale >= 0 {
-		if scale < targetScale {
-			fracPart += strings.Repeat("0", int(targetScale-scale))
-		} else if scale > targetScale {
-			fracPart = fracPart[:targetScale]
-		}
-		scale = targetScale
-	} else if !hasDot {
-		scale = 0
-	}
-	digits := intPart + fracPart
-	mant, ok := new(big.Int).SetString(digits, 10)
-	if !ok {
-		return orc.Decimal{}, fmt.Errorf("invalid decimal %q", raw)
-	}
-	if neg {
-		mant.Neg(mant)
+	mant, scale, err := parseDecimalScaled(raw, targetScale)
+	if err != nil {
+		return orc.Decimal{}, err
 	}
 	return orc.NewDecimal(mant, scale), nil
 }
@@ -443,7 +396,7 @@ func appendORCValue(cv *columnar.ColumnVector, v any) {
 	}
 }
 
-func columnarToORCSchema(schema *columnar.Schema, cols []ORCColumnSpec) (*orc.TypeDescription, []orcColPlan, error) {
+func columnarToORCSchema(schema *columnar.Schema, cols []ColumnSpec) (*orc.TypeDescription, []orcColPlan, error) {
 	parts := make([]string, len(schema.Fields))
 	plans := make([]orcColPlan, len(schema.Fields))
 	for i, f := range schema.Fields {
