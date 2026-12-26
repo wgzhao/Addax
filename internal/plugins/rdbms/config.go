@@ -68,6 +68,7 @@ type ReaderParam struct {
 	Column           []string       `json:"column"`
 	Where            string         `json:"where"`
 	SplitPk          string         `json:"splitPk"`
+	SplitMode        string         `json:"splitMode"` // "range" (default) or "sample" (skew-resistant quantile sampling)
 	PreSQL           []string       `json:"preSql"`
 	Session          []string       `json:"session"`
 	FetchSize        int            `json:"fetchSize"`

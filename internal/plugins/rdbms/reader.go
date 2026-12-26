@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wgzhao/addax/internal/columnar"
@@ -17,17 +18,72 @@ type Reader struct {
 	dialect Dialect
 	param   ReaderParam
 	db      *sql.DB
+	dbsMu   sync.Mutex
+	dbs     map[string]*sql.DB // per-jdbcUrl pools for multi-DB / sharded reads
 	schema  *columnar.Schema
 	selects []string // resolved column expressions
 }
 
 type readerSplitPayload struct {
-	Query string `json:"query"`
-	Table string `json:"table,omitempty"`
+	JDBCURL string `json:"jdbcUrl,omitempty"`
+	Query   string `json:"query"`
+	Table   string `json:"table,omitempty"`
 }
 
 func NewReader(d Dialect) *Reader {
-	return &Reader{dialect: d}
+	return &Reader{
+		dialect: d,
+		dbs:     make(map[string]*sql.DB),
+	}
+}
+
+func (r *Reader) openDB(ctx context.Context, jdbcURL string) (*sql.DB, error) {
+	r.dbsMu.Lock()
+	if existing, ok := r.dbs[jdbcURL]; ok {
+		r.dbsMu.Unlock()
+		return existing, nil
+	}
+	r.dbsMu.Unlock()
+
+	dsn, err := r.dialect.BuildDSN(jdbcURL, r.param.Username, r.param.Password)
+	if err != nil {
+		return nil, fmt.Errorf("%s reader build dsn: %w", r.dialect.Name(), err)
+	}
+	db, err := sql.Open(r.dialect.DriverName(), dsn)
+	if err != nil {
+		return nil, fmt.Errorf("%s reader open db: %w", r.dialect.Name(), err)
+	}
+	db.SetMaxOpenConns(32)
+	db.SetMaxIdleConns(8)
+	db.SetConnMaxLifetime(10 * time.Minute)
+	if cfg, ok := r.dialect.(DBConfigurer); ok {
+		cfg.ConfigureDB(db, false)
+	}
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("%s reader ping failed: %w", r.dialect.Name(), err)
+	}
+	for _, s := range r.param.Session {
+		if strings.TrimSpace(s) == "" {
+			continue
+		}
+		if _, err := db.ExecContext(ctx, s); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("%s reader session sql %q: %w", r.dialect.Name(), s, err)
+		}
+	}
+
+	r.dbsMu.Lock()
+	defer r.dbsMu.Unlock()
+	if r.dbs == nil {
+		r.dbs = make(map[string]*sql.DB)
+	}
+	if existing, ok := r.dbs[jdbcURL]; ok {
+		_ = db.Close()
+		return existing, nil
+	}
+	r.dbs[jdbcURL] = db
+	return db, nil
 }
 
 func (r *Reader) Init(raw json.RawMessage) error {
@@ -38,38 +94,14 @@ func (r *Reader) Init(raw json.RawMessage) error {
 	if err != nil {
 		return fmt.Errorf("%s reader: %w", r.dialect.Name(), err)
 	}
-	dsn, err := r.dialect.BuildDSN(jdbcURL, r.param.Username, r.param.Password)
-	if err != nil {
-		return fmt.Errorf("%s reader build dsn: %w", r.dialect.Name(), err)
-	}
-
-	db, err := sql.Open(r.dialect.DriverName(), dsn)
-	if err != nil {
-		return fmt.Errorf("%s reader open db: %w", r.dialect.Name(), err)
-	}
-	db.SetMaxOpenConns(32)
-	db.SetMaxIdleConns(8)
-	db.SetConnMaxLifetime(10 * time.Minute)
-	if cfg, ok := r.dialect.(DBConfigurer); ok {
-		cfg.ConfigureDB(db, false)
-	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if err := db.PingContext(ctx); err != nil {
-		_ = db.Close()
-		return fmt.Errorf("%s reader ping failed: %w", r.dialect.Name(), err)
+	db, err := r.openDB(ctx, jdbcURL)
+	if err != nil {
+		return err
 	}
 	r.db = db
-
-	for _, s := range r.param.Session {
-		if strings.TrimSpace(s) == "" {
-			continue
-		}
-		if _, err := r.db.ExecContext(ctx, s); err != nil {
-			return fmt.Errorf("%s reader session sql %q: %w", r.dialect.Name(), s, err)
-		}
-	}
 
 	if err := r.discoverSchema(ctx); err != nil {
 		return err
@@ -145,8 +177,8 @@ func (r *Reader) Plan(concurrency int) ([]spi.Split, error) {
 
 	var splits []spi.Split
 	splitSeq := 0
-	addSplit := func(table, query string) {
-		payload, _ := json.Marshal(readerSplitPayload{Query: query, Table: table})
+	addSplit := func(jdbcURL, table, query string) {
+		payload, _ := json.Marshal(readerSplitPayload{JDBCURL: jdbcURL, Query: query, Table: table})
 		splits = append(splits, spi.Split{
 			ID:      fmt.Sprintf("split-%04d", splitSeq),
 			Payload: payload,
@@ -155,34 +187,46 @@ func (r *Reader) Plan(concurrency int) ([]spi.Split, error) {
 	}
 
 	for _, conn := range r.param.Connection {
-		if len(conn.QuerySQL) > 0 {
-			for _, q := range conn.QuerySQL {
-				addSplit("", strings.TrimSuffix(strings.TrimSpace(q), ";"))
+		urls := conn.JDBCURL
+		if len(urls) == 0 {
+			if primary, err := r.param.PrimaryJDBCURL(); err == nil {
+				urls = []string{primary}
 			}
-			continue
 		}
-
-		selectExpr := strings.Join(r.selects, ", ")
-		for _, table := range conn.Table {
-			quotedTable := r.dialect.QuoteIdent(table)
-			if strings.TrimSpace(r.param.SplitPk) != "" && concurrency > 1 {
-				rangeQueries, ok, err := r.planRangeSplits(ctx, quotedTable, selectExpr, concurrency*splitsPerCh)
-				if err != nil {
-					return nil, err
+		for _, jdbcURL := range urls {
+			db, err := r.openDB(ctx, jdbcURL)
+			if err != nil {
+				return nil, err
+			}
+			if len(conn.QuerySQL) > 0 {
+				for _, q := range conn.QuerySQL {
+					addSplit(jdbcURL, "", strings.TrimSuffix(strings.TrimSpace(q), ";"))
 				}
-				if ok {
-					for _, q := range rangeQueries {
-						addSplit(table, q)
+				continue
+			}
+
+			selectExpr := strings.Join(r.selects, ", ")
+			for _, table := range conn.Table {
+				quotedTable := r.dialect.QuoteIdent(table)
+				if strings.TrimSpace(r.param.SplitPk) != "" && concurrency > 1 {
+					rangeQueries, ok, err := r.planSplitsForTable(ctx, db, quotedTable, selectExpr, concurrency*splitsPerCh)
+					if err != nil {
+						return nil, err
 					}
-					continue
+					if ok {
+						for _, q := range rangeQueries {
+							addSplit(jdbcURL, table, q)
+						}
+						continue
+					}
 				}
-			}
 
-			query := fmt.Sprintf("SELECT %s FROM %s", selectExpr, quotedTable)
-			if w := strings.TrimSpace(r.param.Where); w != "" {
-				query += " WHERE " + w
+				query := fmt.Sprintf("SELECT %s FROM %s", selectExpr, quotedTable)
+				if w := strings.TrimSpace(r.param.Where); w != "" {
+					query += " WHERE " + w
+				}
+				addSplit(jdbcURL, table, query)
 			}
-			addSplit(table, query)
 		}
 	}
 
@@ -264,7 +308,15 @@ func (r *Reader) ReadSplit(
 		return fmt.Errorf("decode rdbms split payload: %w", err)
 	}
 
-	rows, err := r.db.QueryContext(ctx, pl.Query)
+	db := r.db
+	if pl.JDBCURL != "" {
+		var err error
+		db, err = r.openDB(ctx, pl.JDBCURL)
+		if err != nil {
+			return fmt.Errorf("open db for split %s: %w", sp.ID, err)
+		}
+	}
+	rows, err := db.QueryContext(ctx, pl.Query)
 	if err != nil {
 		return fmt.Errorf("query split %s: %w", sp.ID, err)
 	}
@@ -332,10 +384,24 @@ func (r *Reader) ReadSplit(
 }
 
 func (r *Reader) Close() error {
-	if r.db != nil {
-		return r.db.Close()
+	r.dbsMu.Lock()
+	defer r.dbsMu.Unlock()
+	var firstErr error
+	closed := make(map[*sql.DB]bool)
+	for _, db := range r.dbs {
+		if db != nil && !closed[db] {
+			closed[db] = true
+			if err := db.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
 	}
-	return nil
+	if r.db != nil && !closed[r.db] {
+		if err := r.db.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func DefaultMapSQLType(dbType string) columnar.DataType {
