@@ -127,9 +127,9 @@ func TestParquetRoundtripSnappyAndZstd(t *testing.T) {
 	}
 }
 
-func TestORCRoundtripSnappyAndNone(t *testing.T) {
+func TestORCRoundtripCodecs(t *testing.T) {
 	schema, batch := sampleSchemaAndBatch()
-	for _, codec := range []string{"snappy", "none"} {
+	for _, codec := range []string{"none", "zlib", "snappy", "lz4", "zstd"} {
 		var buf bytes.Buffer
 		ow, err := NewORCWriter(&buf, schema, codec)
 		if err != nil {

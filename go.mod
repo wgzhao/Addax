@@ -24,11 +24,11 @@ require (
 	github.com/pierrec/lz4/v4 v4.1.35
 	github.com/pkg/sftp v1.13.13
 	github.com/redis/go-redis/v9 v9.24.1
-	github.com/scritchley/orc v0.0.0-20210513144143-06dddf1ad665
 	github.com/sijms/go-ora/v2 v2.9.0
 	github.com/twmb/franz-go v1.22.5
 	github.com/twmb/franz-go/pkg/kadm v1.20.1
 	github.com/wgzhao/hive-go v0.8.1
+	github.com/wgzhao/orc-go v0.1.0
 	github.com/xuri/excelize/v2 v2.11.1
 	go.mongodb.org/mongo-driver/v2 v2.11.0
 	golang.org/x/crypto v0.62.0

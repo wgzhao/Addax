@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/scritchley/orc"
+	orc "github.com/wgzhao/orc-go"
 
 	"github.com/wgzhao/addax/internal/columnar"
 	"github.com/wgzhao/addax/internal/spi"
@@ -216,6 +216,8 @@ func appendORCValue(cv *columnar.ColumnVector, v any) {
 			cv.AppendFloat64(float64(x))
 		case orc.Float:
 			cv.AppendFloat64(float64(x))
+		case orc.Decimal:
+			cv.AppendFloat64(x.Float64())
 		default:
 			cv.AppendFloat64(0)
 		}
@@ -294,11 +296,15 @@ func orcCodec(c string) (orc.CompressionCodec, error) {
 	switch strings.ToLower(strings.TrimSpace(c)) {
 	case "", "none", "uncompressed":
 		return orc.CompressionNone{}, nil
-	case "zlib", "gzip", "gz", "snappy":
-		// scritchley/orc supports CompressionNone and CompressionZlib for writing;
-		// map snappy to zlib so existing Hive/ORC jobs with compress:"SNAPPY" succeed cleanly.
+	case "zlib", "gzip", "gz":
 		return orc.CompressionZlib{Level: 6}, nil
+	case "snappy":
+		return orc.CompressionSnappy{}, nil
+	case "lz4":
+		return orc.CompressionLz4{}, nil
+	case "zstd", "zst":
+		return orc.CompressionZstd{}, nil
 	default:
-		return nil, fmt.Errorf("unsupported orc compression %q (supported: none, zlib, snappy)", c)
+		return nil, fmt.Errorf("unsupported orc compression %q (supported: none, zlib, snappy, lz4, zstd)", c)
 	}
 }
