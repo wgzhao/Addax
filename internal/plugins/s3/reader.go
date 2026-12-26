@@ -3,7 +3,6 @@ package s3plugin
 import (
 	"bufio"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/csv"
 	"encoding/json"
@@ -18,6 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/fileformat"
 	"github.com/wgzhao/addax/internal/spi"
 )
 
@@ -130,10 +130,11 @@ func (r *Reader) Init(raw json.RawMessage) error {
 		r.nullFormat = *p.NullFormat
 		r.hasNullFormat = true
 	}
-	r.compress = strings.ToLower(strings.TrimSpace(p.Compress))
-	if r.compress != "" && r.compress != "gzip" && r.compress != "gz" {
-		return fmt.Errorf("s3reader: unsupported compress %q (supported: gzip/gz)", p.Compress)
+	normComp, err := fileformat.NormalizeCompress(p.Compress)
+	if err != nil {
+		return fmt.Errorf("s3reader: %w", err)
 	}
+	r.compress = normComp
 
 	keys, err := r.resolveKeys(context.Background(), objPatterns)
 	if err != nil {
@@ -520,18 +521,11 @@ func (d *delimLineReader) Read() ([]string, error) {
 
 func wrapMaybeGzip(r io.Reader, key, compress string) (io.ReadCloser, error) {
 	br := bufio.NewReaderSize(r, 256*1024)
-	useGzip := compress == "gzip" || compress == "gz" || strings.HasSuffix(strings.ToLower(key), ".gz")
-	if !useGzip {
+	codec := fileformat.DetectCompressFromPath(compress, key)
+	if codec == "" {
 		if hdr, err := br.Peek(2); err == nil && bytes.Equal(hdr, []byte{0x1f, 0x8b}) {
-			useGzip = true
+			codec = "gzip"
 		}
 	}
-	if !useGzip {
-		return io.NopCloser(br), nil
-	}
-	gz, err := gzip.NewReader(br)
-	if err != nil {
-		return nil, err
-	}
-	return gz, nil
+	return fileformat.WrapReader(io.NopCloser(br), codec, key)
 }

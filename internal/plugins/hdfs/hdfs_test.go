@@ -35,8 +35,13 @@ func TestHDFSConfigParsing(t *testing.T) {
 	if _, err := parseHDFSConfig("s3a://bucket", "", "", nil); err == nil {
 		t.Fatalf("expected error for unsupported scheme")
 	}
-	if _, err := validateFileType("PARQUET"); err == nil {
-		t.Fatalf("expected error for unsupported fileType PARQUET")
+	for _, ft := range []string{"TEXT", "CSV", "PARQUET", "ORC"} {
+		if _, err := validateFileType(ft); err != nil {
+			t.Fatalf("expected supported fileType %s, got err: %v", ft, err)
+		}
+	}
+	if _, err := validateFileType("AVRO"); err == nil {
+		t.Fatalf("expected error for unsupported fileType AVRO")
 	}
 
 	siteFile := filepath.Join(t.TempDir(), "hdfs-site.xml")

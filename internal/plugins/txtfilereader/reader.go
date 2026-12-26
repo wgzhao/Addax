@@ -3,7 +3,6 @@ package txtfilereader
 import (
 	"bufio"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/csv"
 	"encoding/json"
@@ -18,6 +17,7 @@ import (
 	"time"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/fileformat"
 	"github.com/wgzhao/addax/internal/spi"
 )
 
@@ -109,10 +109,11 @@ func (r *Reader) Init(raw json.RawMessage) error {
 		r.nullFormat = *p.NullFormat
 		r.hasNullFormat = true
 	}
-	r.compress = strings.ToLower(strings.TrimSpace(p.Compress))
-	if r.compress != "" && r.compress != "gzip" && r.compress != "gz" {
-		return fmt.Errorf("txtfilereader: unsupported compress %q (supported: gzip/gz)", p.Compress)
+	normComp, err := fileformat.NormalizeCompress(p.Compress)
+	if err != nil {
+		return fmt.Errorf("txtfilereader: %w", err)
 	}
+	r.compress = normComp
 	r.fileFormat = strings.ToLower(strings.TrimSpace(p.FileFormat))
 
 	defaultDateLayout := javaDateFormatToGo(p.DateFormat)
@@ -424,22 +425,14 @@ func openMaybeGzip(path string, compress string) (io.ReadCloser, error) {
 		return nil, err
 	}
 	br := bufio.NewReaderSize(f, 256*1024)
-	useGzip := compress == "gzip" || compress == "gz" || strings.HasSuffix(strings.ToLower(path), ".gz")
-	if !useGzip {
+	codec := fileformat.DetectCompressFromPath(compress, path)
+	if codec == "" {
 		// Peek gzip magic bytes (0x1f 0x8b) for extensionless gzipped files.
 		if hdr, err := br.Peek(2); err == nil && bytes.Equal(hdr, []byte{0x1f, 0x8b}) {
-			useGzip = true
+			codec = "gzip"
 		}
 	}
-	if !useGzip {
-		return &bufReadCloser{Reader: br, closer: f}, nil
-	}
-	gz, err := gzip.NewReader(br)
-	if err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	return &gzipReadCloser{gz: gz, f: f}, nil
+	return fileformat.WrapReader(&bufReadCloser{Reader: br, closer: f}, codec, path)
 }
 
 type bufReadCloser struct {
@@ -449,24 +442,6 @@ type bufReadCloser struct {
 
 func (b *bufReadCloser) Close() error {
 	return b.closer.Close()
-}
-
-type gzipReadCloser struct {
-	gz *gzip.Reader
-	f  *os.File
-}
-
-func (g *gzipReadCloser) Read(p []byte) (int, error) {
-	return g.gz.Read(p)
-}
-
-func (g *gzipReadCloser) Close() error {
-	err1 := g.gz.Close()
-	err2 := g.f.Close()
-	if err1 != nil {
-		return err1
-	}
-	return err2
 }
 
 func parseStringOrSlice(raw json.RawMessage) ([]string, error) {

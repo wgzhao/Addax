@@ -2,7 +2,6 @@ package s3plugin
 
 import (
 	"bufio"
-	"compress/gzip"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -19,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/fileformat"
 	"github.com/wgzhao/addax/internal/spi"
 )
 
@@ -105,10 +105,11 @@ func (w *Writer) Init(raw json.RawMessage, _ string) error {
 	}
 	w.dateLayout = javaDateFormatToGo(df)
 
-	w.compress = strings.ToLower(strings.TrimSpace(p.Compress))
-	if w.compress != "" && w.compress != "gzip" && w.compress != "gz" {
-		return fmt.Errorf("s3writer: unsupported compress %q (supported: gzip/gz)", p.Compress)
+	normComp, err := fileformat.NormalizeCompress(p.Compress)
+	if err != nil {
+		return fmt.Errorf("s3writer: %w", err)
 	}
+	w.compress = normComp
 	if len(p.Header) > 0 {
 		w.headerLine = strings.Join(p.Header, w.fieldDelimiter) + "\n"
 	}
@@ -148,8 +149,8 @@ func (w *Writer) outputKey(splitID string) string {
 	} else {
 		key = fmt.Sprintf("%s_%s.%s", w.objectBase, splitID, w.fileFormat)
 	}
-	if (w.compress == "gzip" || w.compress == "gz") && !strings.HasSuffix(strings.ToLower(key), ".gz") {
-		key += ".gz"
+	if ext := fileformat.CompressExt(w.compress); ext != "" && !strings.HasSuffix(strings.ToLower(key), ext) {
+		key += ext
 	}
 	return key
 }
@@ -196,15 +197,24 @@ func (w *Writer) OpenSplit(_ context.Context, splitID string) (spi.SplitWriter, 
 	}
 	bw := bufio.NewWriterSize(tmpFile, 256*1024)
 	var (
-		out io.Writer = bw
-		gz  *gzip.Writer
+		out  io.Writer = bw
+		comp io.WriteCloser
 	)
-	if w.compress == "gzip" || w.compress == "gz" {
-		gz = gzip.NewWriter(bw)
-		out = gz
+	if w.compress != "" {
+		cw, err := fileformat.WrapWriter(bw, w.compress)
+		if err != nil {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpFile.Name())
+			return nil, err
+		}
+		comp = cw
+		out = cw
 	}
 	if w.headerLine != "" {
 		if _, err := io.WriteString(out, w.headerLine); err != nil {
+			if comp != nil {
+				_ = comp.Close()
+			}
 			_ = tmpFile.Close()
 			_ = os.Remove(tmpFile.Name())
 			return nil, err
@@ -215,7 +225,7 @@ func (w *Writer) OpenSplit(_ context.Context, splitID string) (spi.SplitWriter, 
 		key:     w.outputKey(splitID),
 		tmpFile: tmpFile,
 		bw:      bw,
-		gz:      gz,
+		comp:    comp,
 		out:     out,
 		buf:     make([]byte, 0, 64*1024),
 	}, nil
@@ -234,7 +244,7 @@ type splitWriter struct {
 	key     string
 	tmpFile *os.File
 	bw      *bufio.Writer
-	gz      *gzip.Writer
+	comp    io.WriteCloser
 	out     io.Writer
 	buf     []byte
 }
@@ -267,8 +277,8 @@ func (s *splitWriter) Commit(ctx context.Context) error {
 	tmpName := s.tmpFile.Name()
 	defer os.Remove(tmpName)
 
-	if s.gz != nil {
-		if err := s.gz.Close(); err != nil {
+	if s.comp != nil {
+		if err := s.comp.Close(); err != nil {
 			_ = s.tmpFile.Close()
 			return err
 		}
@@ -295,8 +305,8 @@ func (s *splitWriter) Commit(ctx context.Context) error {
 }
 
 func (s *splitWriter) Abort(_ context.Context) error {
-	if s.gz != nil {
-		_ = s.gz.Close()
+	if s.comp != nil {
+		_ = s.comp.Close()
 	}
 	tmpName := s.tmpFile.Name()
 	_ = s.tmpFile.Close()

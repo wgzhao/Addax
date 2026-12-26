@@ -2,7 +2,6 @@ package txtfilewriter
 
 import (
 	"bufio"
-	"compress/gzip"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/fileformat"
 	"github.com/wgzhao/addax/internal/spi"
 )
 
@@ -120,10 +120,11 @@ func (w *Writer) Init(raw json.RawMessage, jobID string) error {
 		w.sqlBatchSize = 1000
 	}
 
-	w.compress = strings.ToLower(strings.TrimSpace(p.Compress))
-	if w.compress != "" && w.compress != "gzip" && w.compress != "gz" {
-		return fmt.Errorf("txtfilewriter: unsupported compress %q (supported: gzip/gz)", p.Compress)
+	normComp, err := fileformat.NormalizeCompress(p.Compress)
+	if err != nil {
+		return fmt.Errorf("txtfilewriter: %w", err)
 	}
+	w.compress = normComp
 
 	if len(p.Header) > 0 {
 		w.headerLine = strings.Join(p.Header, w.fieldDelimiter) + "\n"
@@ -181,9 +182,7 @@ func (w *Writer) outputFileName(splitID string) string {
 	if !strings.Contains(w.fileName, ".") {
 		base = base + "." + w.fileFormat
 	}
-	if w.compress == "gzip" || w.compress == "gz" {
-		base += ".gz"
-	}
+	base += fileformat.CompressExt(w.compress)
 	return base
 }
 
@@ -209,15 +208,23 @@ func (w *Writer) OpenSplit(_ context.Context, splitID string) (spi.SplitWriter, 
 func (w *Writer) newSplitWriter(f *os.File, tmpPath, finalPath string, devNull bool) (spi.SplitWriter, error) {
 	bw := bufio.NewWriterSize(f, 256*1024)
 	var (
-		out io.Writer = bw
-		gz  *gzip.Writer
+		out  io.Writer = bw
+		comp io.WriteCloser
 	)
-	if w.compress == "gzip" || w.compress == "gz" {
-		gz = gzip.NewWriter(bw)
-		out = gz
+	if w.compress != "" {
+		cw, err := fileformat.WrapWriter(bw, w.compress)
+		if err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		comp = cw
+		out = cw
 	}
 	if w.headerLine != "" {
 		if _, err := io.WriteString(out, w.headerLine); err != nil {
+			if comp != nil {
+				_ = comp.Close()
+			}
 			_ = f.Close()
 			return nil, err
 		}
@@ -226,7 +233,7 @@ func (w *Writer) newSplitWriter(f *os.File, tmpPath, finalPath string, devNull b
 		parent:    w,
 		file:      f,
 		bw:        bw,
-		gz:        gz,
+		comp:      comp,
 		out:       out,
 		tmpPath:   tmpPath,
 		finalPath: finalPath,
@@ -240,9 +247,7 @@ func (w *Writer) singleOutputFileName() string {
 	if !strings.Contains(w.fileName, ".") {
 		base = base + "." + w.fileFormat
 	}
-	if w.compress == "gzip" || w.compress == "gz" {
-		base += ".gz"
-	}
+	base += fileformat.CompressExt(w.compress)
 	return base
 }
 
@@ -301,7 +306,7 @@ type splitWriter struct {
 	parent    *Writer
 	file      *os.File
 	bw        *bufio.Writer
-	gz        *gzip.Writer
+	comp      io.WriteCloser
 	out       io.Writer
 	tmpPath   string
 	finalPath string
@@ -420,8 +425,8 @@ func (s *splitWriter) writeSQLBatch(batch *columnar.Batch) error {
 }
 
 func (s *splitWriter) Commit(_ context.Context) error {
-	if s.gz != nil {
-		if err := s.gz.Close(); err != nil {
+	if s.comp != nil {
+		if err := s.comp.Close(); err != nil {
 			_ = s.file.Close()
 			return err
 		}
@@ -440,8 +445,8 @@ func (s *splitWriter) Commit(_ context.Context) error {
 }
 
 func (s *splitWriter) Abort(_ context.Context) error {
-	if s.gz != nil {
-		_ = s.gz.Close()
+	if s.comp != nil {
+		_ = s.comp.Close()
 	}
 	_ = s.file.Close()
 	if !s.devNull && s.tmpPath != "" {
