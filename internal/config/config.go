@@ -42,8 +42,14 @@ type ErrorLimitSpec struct {
 }
 
 type ContentSpec struct {
-	Reader PluginSpec `json:"reader"`
-	Writer PluginSpec `json:"writer"`
+	Reader      PluginSpec        `json:"reader"`
+	Writer      PluginSpec        `json:"writer"`
+	Transformer []TransformerSpec `json:"transformer,omitempty"`
+}
+
+type TransformerSpec struct {
+	Name      string          `json:"name"`
+	Parameter json.RawMessage `json:"parameter"`
 }
 
 type PluginSpec struct {

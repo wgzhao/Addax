@@ -15,6 +15,7 @@ import (
 	"github.com/wgzhao/addax/internal/columnar"
 	"github.com/wgzhao/addax/internal/config"
 	"github.com/wgzhao/addax/internal/spi"
+	"github.com/wgzhao/addax/internal/transformer"
 )
 
 type Options struct {
@@ -98,6 +99,9 @@ func Check(cfg *config.JobConfig, jobID string) error {
 	}
 	if err := writer.Init(content.Writer.Parameter, jobID); err != nil {
 		return fmt.Errorf("init writer %s: %w", content.Writer.Name, err)
+	}
+	if _, err := transformer.NewChain(content.Transformer); err != nil {
+		return fmt.Errorf("init transformer: %w", err)
 	}
 	return nil
 }
@@ -263,6 +267,10 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 	if err := writer.Init(content.Writer.Parameter, opts.JobID); err != nil {
 		return nil, fmt.Errorf("init writer %s: %w", content.Writer.Name, err)
 	}
+	txChain, err := transformer.NewChain(content.Transformer)
+	if err != nil {
+		return nil, fmt.Errorf("init transformer: %w", err)
+	}
 
 	schema := reader.Schema()
 	splits, err := reader.Plan(concurrency)
@@ -408,7 +416,7 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 				if runCtx.Err() != nil {
 					return
 				}
-				rows, bytes, err := executeSplit(runCtx, sp, reader, writer, pool, limiter, errTracker, &counters)
+				rows, bytes, err := executeSplit(runCtx, sp, reader, writer, pool, limiter, errTracker, txChain, &counters)
 				if err != nil {
 					setErr(fmt.Errorf("split %s failed: %w", sp.ID, err))
 					return
@@ -484,6 +492,7 @@ func executeSplit(
 	pool *columnar.BoundedPool,
 	limiter *speedLimiter,
 	errTracker *errorTracker,
+	txChain *transformer.Chain,
 	counters *runCounters,
 ) (int64, int64, error) {
 	sw, err := writer.OpenSplit(ctx, sp.ID)
@@ -507,6 +516,16 @@ func executeSplit(
 
 	for batch := range batchCh {
 		if writeErr == nil {
+			if txChain != nil {
+				transformed, err := txChain.Apply(ctx, batch, pool)
+				if err != nil {
+					writeErr = err
+				} else {
+					batch = transformed
+				}
+			}
+		}
+		if writeErr == nil && batch.NumRows > 0 {
 			bRows := int64(batch.NumRows)
 			bBytes := batch.Bytes
 			if err := limiter.Wait(ctx, bRows, bBytes); err != nil {
