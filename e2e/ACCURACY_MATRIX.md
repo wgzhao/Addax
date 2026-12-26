@@ -3,7 +3,7 @@
 本文档记录 `next` 分支纯 Go 内置插件的端到端（E2E）**准确性**验证基线，供后续迭代与回归测试持续更新。
 
 - **最近更新日期**：2026-12-26
-- **基线提交**：`1fd13ff5b`（含本轮插件修复）
+- **基线提交**：`124554d62` + 本轮插件修复
 - **测试产物**：`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o bin/addax-linux ./cmd/addax`
 - **测试环境**：Linux x86_64 + 真实/容器化数据源，默认覆盖异构数据类型（整数、负浮点、布尔、`NULL`、日期时间、中文 UTF-8 `北京_UTF8`）
 - **状态说明**：
@@ -22,7 +22,7 @@
 | RDBMS | `oraclereader` + `oraclewriter` | 外部 Oracle 21c XE 实例 | **PASS** | 4 行异构数据读写、`INSERT ALL` + `MERGE update(id)`，与 JDBC 直连结果逐列一致（修复 MERGE 别名与 update key 大小写） |
 | OLAP / DW | `clickhousereader` + `clickhousewriter` | `clickhouse/clickhouse-server:26.3.1.896` | **PASS** | HTTP（8123）与 Native TCP（9000）双协议 4 行读写、`preSql` 建表、`DESCRIBE` 探测、UTF-8、`NULL` 一致 |
 | OLAP / DW | `hivereader` | `apache/hive:4.0.1`（`wgzhao/hive-go`） | **PASS** | 4 行读取、UTF-8、`NULL`、类型完全一致 |
-| OLAP / DW | `dorisreader` + `doriswriter` | 暂无现成镜像（本轮暂缓） | **UNIT_ONLY** | MySQL 读 + HTTP Stream Load 写单测（`httptest.Server`）通过 |
+| OLAP / DW | `dorisreader` + `doriswriter` | Doris 4.0.4 | **PASS** | MySQL 协议 4 行读取 + HTTP Stream Load 写入、`preSql` TRUNCATE、UTF-8、`NULL`、微秒时间一致 |
 | OLAP / DW | `starrocksreader` + `starrockswriter` | `starrocks/allin1-ubuntu`（StarRocks 4.0.0） | **PASS** | MySQL 协议 4 行读取 + HTTP Stream Load 写入、`preSql` TRUNCATE、UTF-8、`NULL` 一致 |
 | OLAP / DW | `databendreader` + `databendwriter` | 暂无现成镜像（本轮暂缓） | **UNIT_ONLY** | HTTP SQL API 读写单测（`httptest.Server`）通过 |
 | 文件与传输 | `streamreader` + `streamwriter` | Linux x86_64 本地 | **PASS** | 100 万行生成/输出与 Java Addax 核对一致 |
