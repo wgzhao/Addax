@@ -19,7 +19,7 @@ Addax Next 聚焦 **纯离线批量采集、纯单机高并发（单机同时运
 
 ## 性能与精度基线
 
-完整实测环境、边界覆盖与复测 SHA-256 记录见 **[REPORT.md](REPORT.md)**：
+完整实测环境、边界覆盖与复测 SHA-256 记录见 **[PERFORMANCE.md](PERFORMANCE.md)**：
 
 - **纯数据面吞吐**（100 万行 × 14 列，~150 MB 逻辑数据，MySQL 8.0 / PostgreSQL 16）：
   - MySQL 读 → txt：**3.6x–4.1x** 更快（最高 347 万 rows/s）
@@ -48,12 +48,11 @@ go build -o bin/addax ./cmd/addax
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/addax-linux ./cmd/addax
 
 # 运行任务（兼容现有 Addax JSON 配置）
-./bin/addax bench/stream2txt_1m_dynamic.json
-./bin/addax bench/mysql2pg_sample.json
+./bin/addax job.json
 
 # 开启分片级断点续传
-./bin/addax --job-id sync-001 --state-dir /tmp/addax-state bench/stream2txt_1m_dynamic.json
-./bin/addax --job-id sync-001 --state-dir /tmp/addax-state --resume bench/stream2txt_1m_dynamic.json
+./bin/addax --job-id sync-001 --state-dir /tmp/addax-state job.json
+./bin/addax --job-id sync-001 --state-dir /tmp/addax-state --resume job.json
 
 # 运行单元测试
 go test ./...
@@ -78,9 +77,8 @@ go test ./...
 │   ├── engine/          # 动态分片调度（Work Stealing）与执行流水线
 │   ├── plugin/          # Reader / Writer SPI 与插件注册中心
 │   └── plugins/         # 内置数据源插件（stream / txtfile / rdbms / mysql / postgresql）
-├── bench/               # 基准测试与示例 Job 配置
 ├── e2e/                 # 容器化端到端回归测试套件
-└── REPORT.md            # MySQL / PostgreSQL 精度与性能基线评测报告
+└── PERFORMANCE.md       # MySQL / PostgreSQL 精度与性能基线评测报告
 ```
 
 ## 路线图

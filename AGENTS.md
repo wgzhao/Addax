@@ -29,7 +29,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/addax-linux ./cmd/addax
 ### 运行任务
 
 ```bash
-./bin/addax bench/stream2txt_1m_dynamic.json
+./bin/addax <job.json>
 ```
 
 ## 架构约定与关键约束
