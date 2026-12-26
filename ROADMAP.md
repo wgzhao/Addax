@@ -6,21 +6,21 @@
 
 ---
 
-## P0：核心可用性与配置兼容（目标：零痛点替代 `addax.sh`）
+## P0：核心可用性与配置兼容（目标：零痛点替代 `addax.sh`）✅ 已完成
 
 1. **CLI 参数、变量与密文体系**
-   - 原生支持 `-p` / `-D` 传参及 `${var}` / `${ENV}` 占位符解析（Go 原生替换，禁止经 shell 二次展开）。
-   - 兼容 Java 版 `${enc:...}` 加密密码解析（对齐现有生产 Job 配置）。
-   - 支持 YAML 与带注释 JSON（JSONC）Job 文件。
-   - 内置常用 CLI 子命令：`--version`、`--list-plugins`、`--check`（静态配置校验）、`--dry-run`（仅执行 `Plan()` 展示分片）。
+   - [x] 原生支持 `-p` / `-D` 传参及 `${var}` / `${ENV}` 占位符解析（Go 原生替换，禁止经 shell 二次展开）。
+   - [x] 兼容 Java 版 `${enc:...}` 加密密码解析（对齐现有生产 Job 配置），并内置 `--encrypt` 加密辅助参数。
+   - [x] 支持 YAML 与带注释 JSON（JSONC）Job 文件。
+   - [x] 内置常用 CLI 子命令：`--version`、`--list-plugins`、`--check`（静态配置校验）、`--dry-run`（仅执行 `Plan()` 展示分片）。
 2. **`conf/core.json` 兼容加载**
-   - 实现 `CLI 参数 > Job 文件 > conf/core.json > 内置默认值` 优先级链。
-   - 兼容加载有效配置项：`common.column.*`、`speed`、`byteCapacity`、`reportInterval`、`taskGroup.channel`、`core.server`；静默忽略已废弃的 `entry.jvm` 及旧轮询/队列参数。
+   - [x] 实现 `CLI 参数 > Job 文件 > conf/core.json > 内置默认值` 优先级链。
+   - [x] 兼容加载有效配置项：`common.column.*`、`speed`、`byteCapacity`、`reportInterval`、`taskGroup.channel`、`core.server`；静默忽略已废弃的 `entry.jvm` 及旧轮询/队列参数。
 3. **核心引擎能力补齐与单元测试**
-   - 补齐核心包单元测试：`internal/columnar`、`internal/config`、`internal/checkpoint`、`internal/engine`（当前 4 个核心包尚无 `*_test.go`）。
-   - 实现限速控制（`speed.byte` / `speed.record` 令牌桶）与周期性进度汇报（`reportInterval`）。
-   - 实现脏数据容忍策略（`errorLimit.record` / `errorLimit.percentage`），默认保持 Fail-Fast。
-   - 端到端断点续传（`--resume`）与幂等性实测：验证中途 kill 后续传不丢不重。
+   - [x] 补齐核心包单元测试：`internal/columnar`、`internal/config`、`internal/checkpoint`、`internal/engine` 及 `cmd/addax`。
+   - [x] 实现限速控制（`speed.byte` / `speed.record` 令牌桶）与周期性进度汇报（`reportInterval`）。
+   - [x] 实现脏数据容忍策略（`errorLimit.record` / `errorLimit.percentage`），默认保持 Fail-Fast。
+   - [x] 端到端断点续传（`--resume`）与幂等性实测：验证中途 kill 后续传不丢不重，已完成作业二次 `--resume` 安全幂等。
 
 ---
 
