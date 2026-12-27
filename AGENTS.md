@@ -61,3 +61,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/addax-linux ./cmd/addax
 - 单个 commit 只做一件事，禁止混入无关改动。
 - `feat`/`fix`/`refactor`/`perf` 必须写 `why:` / `what:` / `impact:` 三行，描述紧跟在冒号后同一行内。
 - 常用 scope：`core`、`docs`、`build`、`ci`、`deps`、`e2e`、`plugin-<name>`（如 `plugin-mysql`、`plugin-postgresql`）。
+
+## Release Notes 规范
+
+- 所有发行说明文件（`release-notes/<version>.md`）与 GitHub Release 正文必须采用**中英文双语**，与 Java 6.x 发行规范保持一致：上半部分为完整英文说明，中间以 `---` 分隔，下半部分为完整中文说明（标题格式 `# Addax <version>（中文版）`）。
