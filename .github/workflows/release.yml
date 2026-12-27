@@ -158,7 +158,7 @@ jobs:
           if [ -f "$notes_file" ]; then
             cp "$notes_file" "$body_file"
           else
-            last_tag=$(git tag --sort=-creatordate | grep -Fvx "$GITHUB_REF_NAME" | head -n 1 || true)
+            last_tag=$(git tag --merged HEAD --sort=-creatordate | grep -Fvx "$GITHUB_REF_NAME" | head -n 1 || true)
             if [ -n "$last_tag" ]; then
               changelog=$(git log --oneline "${last_tag}..HEAD" | sed 's/^/- /')
             else
@@ -188,7 +188,7 @@ jobs:
 
           is_pre="false"
           case "$GITHUB_REF_NAME" in
-            next-*|*-alpha*|*-beta*|*-rc*) is_pre="true" ;;
+            next-*|*-alpha*|*-beta*|*-rc*|*-preview*) is_pre="true" ;;
           esac
 
           {
@@ -203,6 +203,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           prerelease: ${{ steps.release.outputs.prerelease }}
+          make_latest: ${{ steps.release.outputs.prerelease == 'true' && 'false' || 'true' }}
           body: ${{ steps.release.outputs.body }}
           files: release-artifacts/*
         env:
