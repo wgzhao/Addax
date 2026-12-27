@@ -407,7 +407,11 @@ func columnarToORCSchema(schema *columnar.Schema, cols []ColumnSpec) (*orc.TypeD
 				colName = strings.TrimSpace(cols[i].Name)
 			}
 			if strings.TrimSpace(cols[i].Type) != "" {
-				orcType, plans[i] = parseORCTypeSpec(cols[i].Type)
+				var err error
+				orcType, plans[i], err = parseORCTypeSpec(cols[i].Type)
+				if err != nil {
+					return nil, nil, err
+				}
 			}
 		}
 		if orcType == "" {
@@ -444,70 +448,60 @@ func columnarToORCSchema(schema *columnar.Schema, cols []ColumnSpec) (*orc.TypeD
 	return td, plans, nil
 }
 
-func parseORCTypeSpec(raw string) (string, orcColPlan) {
-	t := strings.ToLower(strings.TrimSpace(raw))
-	base := t
-	params := ""
-	if idx := strings.IndexByte(t, '('); idx >= 0 {
-		base = strings.TrimSpace(t[:idx])
-		params = strings.TrimSpace(strings.TrimSuffix(t[idx+1:], ")"))
+func parseORCTypeSpec(raw string) (string, orcColPlan, error) {
+	base, params, hasParams, err := splitTypeSpec(raw)
+	if err != nil {
+		return "", orcColPlan{}, err
 	}
 	switch base {
 	case "tinyint", "byte":
-		return "tinyint", orcColPlan{kind: orcKindByte}
+		return "tinyint", orcColPlan{kind: orcKindByte}, nil
 	case "smallint", "short":
-		return "smallint", orcColPlan{kind: orcKindInt}
+		return "smallint", orcColPlan{kind: orcKindInt}, nil
 	case "int", "integer":
-		return "int", orcColPlan{kind: orcKindInt}
+		return "int", orcColPlan{kind: orcKindInt}, nil
 	case "bigint", "long":
-		return "bigint", orcColPlan{kind: orcKindInt}
+		return "bigint", orcColPlan{kind: orcKindInt}, nil
 	case "float":
-		return "float", orcColPlan{kind: orcKindFloat}
+		return "float", orcColPlan{kind: orcKindFloat}, nil
 	case "double":
-		return "double", orcColPlan{kind: orcKindDouble}
+		return "double", orcColPlan{kind: orcKindDouble}, nil
 	case "boolean", "bool":
-		return "boolean", orcColPlan{kind: orcKindBool}
+		return "boolean", orcColPlan{kind: orcKindBool}, nil
 	case "date":
-		return "date", orcColPlan{kind: orcKindDate}
+		return "date", orcColPlan{kind: orcKindDate}, nil
 	case "timestamp":
-		return "timestamp", orcColPlan{kind: orcKindTimestamp}
+		return "timestamp", orcColPlan{kind: orcKindTimestamp}, nil
 	case "binary", "bytes":
-		return "binary", orcColPlan{kind: orcKindBinary}
+		return "binary", orcColPlan{kind: orcKindBinary}, nil
 	case "decimal", "numeric":
-		prec := int64(38)
-		scale := int64(10)
-		if params != "" {
-			parts := strings.Split(params, ",")
-			if p, err := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64); err == nil && p > 0 {
-				prec = p
-			}
-			if len(parts) > 1 {
-				if s, err := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64); err == nil && s >= 0 {
-					scale = s
-				}
-			} else {
-				scale = 0
-			}
+		prec, scale, err := parseDecimalTypeParams(params, hasParams)
+		if err != nil {
+			return "", orcColPlan{}, err
 		}
-		return fmt.Sprintf("decimal(%d,%d)", prec, scale), orcColPlan{kind: orcKindDecimal, scale: scale}
+		return fmt.Sprintf("decimal(%d,%d)", prec, scale), orcColPlan{kind: orcKindDecimal, scale: int64(scale)}, nil
 	case "char":
 		n := 255
-		if params != "" {
-			if v, err := strconv.Atoi(strings.TrimSpace(params)); err == nil && v > 0 {
-				n = v
+		if hasParams {
+			v, err := strconv.Atoi(params)
+			if err != nil || v <= 0 {
+				return "", orcColPlan{}, fmt.Errorf("invalid char length %q", params)
 			}
+			n = v
 		}
-		return fmt.Sprintf("char(%d)", n), orcColPlan{kind: orcKindString}
+		return fmt.Sprintf("char(%d)", n), orcColPlan{kind: orcKindString}, nil
 	case "varchar":
 		n := 65535
-		if params != "" {
-			if v, err := strconv.Atoi(strings.TrimSpace(params)); err == nil && v > 0 {
-				n = v
+		if hasParams {
+			v, err := strconv.Atoi(params)
+			if err != nil || v <= 0 {
+				return "", orcColPlan{}, fmt.Errorf("invalid varchar length %q", params)
 			}
+			n = v
 		}
-		return fmt.Sprintf("varchar(%d)", n), orcColPlan{kind: orcKindString}
+		return fmt.Sprintf("varchar(%d)", n), orcColPlan{kind: orcKindString}, nil
 	default:
-		return "string", orcColPlan{kind: orcKindString}
+		return "string", orcColPlan{kind: orcKindString}, nil
 	}
 }
 

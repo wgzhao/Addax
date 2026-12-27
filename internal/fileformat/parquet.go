@@ -381,12 +381,9 @@ func encodeFixedDecimal(mant *big.Int, byteLen int) ([]byte, error) {
 }
 
 func parseParquetTypeSpec(raw string) (parquetColPlan, error) {
-	t := strings.ToLower(strings.TrimSpace(raw))
-	base := t
-	params := ""
-	if idx := strings.IndexByte(t, '('); idx >= 0 {
-		base = strings.TrimSpace(t[:idx])
-		params = strings.TrimSpace(strings.TrimSuffix(t[idx+1:], ")"))
+	base, params, hasParams, err := splitTypeSpec(raw)
+	if err != nil {
+		return parquetColPlan{}, err
 	}
 	switch base {
 	case "tinyint", "byte":
@@ -412,30 +409,9 @@ func parseParquetTypeSpec(raw string) (parquetColPlan, error) {
 	case "binary", "bytes", "blob":
 		return parquetColPlan{kind: pqKindBinary}, nil
 	case "decimal", "numeric":
-		precision := 38
-		scale := 10
-		if params != "" {
-			parts := strings.Split(params, ",")
-			p, err := strconv.Atoi(strings.TrimSpace(parts[0]))
-			if err != nil || p <= 0 {
-				return parquetColPlan{}, fmt.Errorf("invalid decimal precision %q", params)
-			}
-			precision = p
-			if len(parts) > 1 {
-				s, err := strconv.Atoi(strings.TrimSpace(parts[1]))
-				if err != nil || s < 0 {
-					return parquetColPlan{}, fmt.Errorf("invalid decimal scale %q", params)
-				}
-				scale = s
-			} else {
-				scale = 0
-			}
-		}
-		if precision < 1 || precision > 38 {
-			return parquetColPlan{}, fmt.Errorf("parquet decimal precision %d out of range [1,38]", precision)
-		}
-		if scale > precision {
-			return parquetColPlan{}, fmt.Errorf("parquet decimal scale %d exceeds precision %d", scale, precision)
+		precision, scale, err := parseDecimalTypeParams(params, hasParams)
+		if err != nil {
+			return parquetColPlan{}, err
 		}
 		return parquetColPlan{kind: pqKindDecimal, precision: precision, scale: scale}, nil
 	default:

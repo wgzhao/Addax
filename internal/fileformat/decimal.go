@@ -3,8 +3,67 @@ package fileformat
 import (
 	"fmt"
 	"math/big"
+	"strconv"
 	"strings"
 )
+
+// splitTypeSpec separates a SQL/Hive type string such as "decimal(38,9)" into
+// its lowercased base name and parenthesised parameter body. Malformed
+// parentheses (e.g. unclosed "(" or empty "()") fail fast so configuration
+// typos are never silently downgraded to defaults.
+func splitTypeSpec(raw string) (base, params string, hasParams bool, err error) {
+	t := strings.ToLower(strings.TrimSpace(raw))
+	idx := strings.IndexByte(t, '(')
+	if idx < 0 {
+		if strings.ContainsRune(t, ')') {
+			return "", "", false, fmt.Errorf("invalid type spec %q", raw)
+		}
+		return t, "", false, nil
+	}
+	if !strings.HasSuffix(t, ")") {
+		return "", "", false, fmt.Errorf("invalid type spec %q", raw)
+	}
+	base = strings.TrimSpace(t[:idx])
+	params = strings.TrimSpace(t[idx+1 : len(t)-1])
+	if params == "" {
+		return "", "", false, fmt.Errorf("invalid type spec %q", raw)
+	}
+	return base, params, true, nil
+}
+
+// parseDecimalTypeParams parses the "(precision[,scale])" body of a decimal
+// type spec. Both ORC and Parquet share this validator so invalid specs like
+// "decimal(38.9)" fail fast consistently across file formats.
+func parseDecimalTypeParams(params string, hasParams bool) (precision, scale int, err error) {
+	if !hasParams {
+		return 38, 10, nil
+	}
+	parts := strings.Split(params, ",")
+	if len(parts) > 2 {
+		return 0, 0, fmt.Errorf("invalid decimal parameters %q", params)
+	}
+	p, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+	if err != nil || p <= 0 {
+		return 0, 0, fmt.Errorf("invalid decimal precision %q", params)
+	}
+	precision = p
+	if len(parts) == 2 {
+		s, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+		if err != nil || s < 0 {
+			return 0, 0, fmt.Errorf("invalid decimal scale %q", params)
+		}
+		scale = s
+	} else {
+		scale = 0
+	}
+	if precision < 1 || precision > 38 {
+		return 0, 0, fmt.Errorf("decimal precision %d out of range [1,38]", precision)
+	}
+	if scale > precision {
+		return 0, 0, fmt.Errorf("decimal scale %d exceeds precision %d", scale, precision)
+	}
+	return precision, scale, nil
+}
 
 // parseDecimalScaled parses a decimal string into an unscaled big.Int and scale.
 // When targetScale >= 0, the result is rescaled to targetScale (extra fractional

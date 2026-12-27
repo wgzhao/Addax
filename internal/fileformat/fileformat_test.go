@@ -701,3 +701,68 @@ func TestORCStatisticsCompatibility(t *testing.T) {
 		t.Fatalf("int stats = [%d,%d], want [-100,100]", ii.GetMinimum(), ii.GetMaximum())
 	}
 }
+
+func TestTypeSpecValidation(t *testing.T) {
+	validDecimals := []struct {
+		raw       string
+		wantORC   string
+		wantPrec  int
+		wantScale int
+	}{
+		{"decimal", "decimal(38,10)", 38, 10},
+		{"decimal(10)", "decimal(10,0)", 10, 0},
+		{"decimal(38,9)", "decimal(38,9)", 38, 9},
+		{"DECIMAL( 18 , 4 )", "decimal(18,4)", 18, 4},
+		{"numeric(5,5)", "decimal(5,5)", 5, 5},
+	}
+	for _, tc := range validDecimals {
+		orcType, orcPlan, err := parseORCTypeSpec(tc.raw)
+		if err != nil {
+			t.Fatalf("parseORCTypeSpec(%q) unexpected error: %v", tc.raw, err)
+		}
+		if orcType != tc.wantORC || orcPlan.scale != int64(tc.wantScale) {
+			t.Fatalf("parseORCTypeSpec(%q) = (%q, scale=%d), want (%q, scale=%d)", tc.raw, orcType, orcPlan.scale, tc.wantORC, tc.wantScale)
+		}
+		pqPlan, err := parseParquetTypeSpec(tc.raw)
+		if err != nil {
+			t.Fatalf("parseParquetTypeSpec(%q) unexpected error: %v", tc.raw, err)
+		}
+		if pqPlan.precision != tc.wantPrec || pqPlan.scale != tc.wantScale {
+			t.Fatalf("parseParquetTypeSpec(%q) = (%d,%d), want (%d,%d)", tc.raw, pqPlan.precision, pqPlan.scale, tc.wantPrec, tc.wantScale)
+		}
+	}
+
+	invalidBoth := []string{
+		"decimal(38.9)",
+		"decimal(38,9,1)",
+		"decimal(39,2)",
+		"decimal(0,0)",
+		"decimal(10,12)",
+		"decimal(10,-1)",
+		"decimal()",
+		"decimal(38,9",
+		"decimal38,9)",
+	}
+	schema := &columnar.Schema{Fields: []columnar.Field{{Name: "c1", Type: columnar.TypeString}}}
+	for _, raw := range invalidBoth {
+		if _, _, err := parseORCTypeSpec(raw); err == nil {
+			t.Errorf("parseORCTypeSpec(%q) expected error, got nil", raw)
+		}
+		if _, err := parseParquetTypeSpec(raw); err == nil {
+			t.Errorf("parseParquetTypeSpec(%q) expected error, got nil", raw)
+		}
+		var buf bytes.Buffer
+		if _, err := NewORCWriterWithColumns(&buf, schema, "none", []ColumnSpec{{Name: "c1", Type: raw}}); err == nil {
+			t.Errorf("NewORCWriterWithColumns(%q) expected error, got nil", raw)
+		}
+		if _, err := NewParquetWriterWithColumns(&buf, schema, "none", []ColumnSpec{{Name: "c1", Type: raw}}); err == nil {
+			t.Errorf("NewParquetWriterWithColumns(%q) expected error, got nil", raw)
+		}
+	}
+
+	for _, raw := range []string{"char(abc)", "char(0)", "char(-5)", "varchar(abc)", "varchar(0)"} {
+		if _, _, err := parseORCTypeSpec(raw); err == nil {
+			t.Errorf("parseORCTypeSpec(%q) expected error, got nil", raw)
+		}
+	}
+}
