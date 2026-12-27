@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/fileformat"
 	"github.com/wgzhao/addax/internal/spi"
 )
 
@@ -45,6 +46,7 @@ type Writer struct {
 	rawCols    []rawWriteColumn
 	fields     []fieldDesc
 	stagingDir string
+	namer      *fileformat.SplitFileNamer
 }
 
 func (w *Writer) Init(raw json.RawMessage, jobID string) error {
@@ -76,6 +78,7 @@ func (w *Writer) Init(raw json.RawMessage, jobID string) error {
 }
 
 func (w *Writer) Prepare(_ context.Context, schema *columnar.Schema) error {
+	w.namer = fileformat.NewSplitFileNamer()
 	fields, err := buildDBFFields(w.rawCols, schema)
 	if err != nil {
 		return fmt.Errorf("dbfwriter: %w", err)
@@ -101,7 +104,7 @@ func (w *Writer) Prepare(_ context.Context, schema *columnar.Schema) error {
 	switch w.writeMode {
 	case "truncate", "overwrite":
 		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), w.fileName) {
+			if fileformat.MatchesOutputPrefix(entry.Name(), w.fileName) {
 				if err := os.RemoveAll(filepath.Join(w.path, entry.Name())); err != nil {
 					return fmt.Errorf("dbfwriter: clean existing file %s: %w", entry.Name(), err)
 				}
@@ -109,7 +112,7 @@ func (w *Writer) Prepare(_ context.Context, schema *columnar.Schema) error {
 		}
 	case "nonconflict":
 		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), w.fileName) {
+			if fileformat.MatchesOutputPrefix(entry.Name(), w.fileName) {
 				return fmt.Errorf("dbfwriter: file %q already exists under %q in nonConflict mode", entry.Name(), w.path)
 			}
 		}
@@ -123,8 +126,10 @@ func (w *Writer) Prepare(_ context.Context, schema *columnar.Schema) error {
 }
 
 func (w *Writer) outputFileName(splitID string) string {
-	base := strings.TrimSuffix(w.fileName, ".dbf")
-	return fmt.Sprintf("%s__%s.dbf", base, splitID)
+	if w.namer == nil {
+		w.namer = fileformat.NewSplitFileNamer()
+	}
+	return w.namer.Name(splitID, w.fileName, ".dbf", "")
 }
 
 func (w *Writer) OpenSplit(_ context.Context, splitID string) (spi.SplitWriter, error) {

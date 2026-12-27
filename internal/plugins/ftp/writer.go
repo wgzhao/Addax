@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/fileformat"
 	"github.com/wgzhao/addax/internal/spi"
 )
 
@@ -56,6 +57,7 @@ type Writer struct {
 	dateLayout     string
 	compress       string
 	headerLine     string
+	namer          *fileformat.SplitFileNamer
 }
 
 func (w *Writer) Init(raw json.RawMessage, _ string) error {
@@ -115,18 +117,19 @@ func (w *Writer) Init(raw json.RawMessage, _ string) error {
 	if len(p.Header) > 0 {
 		w.headerLine = strings.Join(p.Header, w.fieldDelimiter) + "\n"
 	}
+	w.namer = fileformat.NewSplitFileNamer()
 	return nil
 }
 
 func (w *Writer) outputFileName(splitID string) string {
-	base := fmt.Sprintf("%s__%s", w.fileName, splitID)
-	if !strings.Contains(w.fileName, ".") {
-		base += "." + w.fileFormat
-	}
+	var compressExt string
 	if w.compress == "gzip" || w.compress == "gz" {
-		base += ".gz"
+		compressExt = ".gz"
 	}
-	return base
+	if w.namer == nil {
+		w.namer = fileformat.NewSplitFileNamer()
+	}
+	return w.namer.Name(splitID, w.fileName, "."+w.fileFormat, compressExt)
 }
 
 func (w *Writer) Prepare(_ context.Context, _ *columnar.Schema) error {
@@ -148,7 +151,7 @@ func (w *Writer) Prepare(_ context.Context, _ *columnar.Schema) error {
 		return fmt.Errorf("ftpwriter: list %s: %w", w.remoteDir, err)
 	}
 	for _, e := range entries {
-		if e.IsDir || !strings.HasPrefix(e.Name, w.fileName) {
+		if e.IsDir || !fileformat.MatchesOutputPrefix(e.Name, w.fileName) {
 			continue
 		}
 		if w.writeMode == "nonconflict" {

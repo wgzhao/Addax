@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/fileformat"
 	"github.com/wgzhao/addax/internal/spi"
 )
 
@@ -48,6 +49,7 @@ type Writer struct {
 	schema      *columnar.Schema
 	stagingDir  string
 	devNullMode bool
+	namer       *fileformat.SplitFileNamer
 }
 
 func (w *Writer) Init(raw json.RawMessage, jobID string) error {
@@ -105,6 +107,7 @@ func (w *Writer) Init(raw json.RawMessage, jobID string) error {
 
 func (w *Writer) Prepare(_ context.Context, schema *columnar.Schema) error {
 	w.schema = schema
+	w.namer = fileformat.NewSplitFileNamer()
 	if w.devNullMode {
 		return nil
 	}
@@ -127,7 +130,7 @@ func (w *Writer) Prepare(_ context.Context, schema *columnar.Schema) error {
 	switch w.writeMode {
 	case "truncate", "overwrite":
 		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), w.fileName) {
+			if fileformat.MatchesOutputPrefix(entry.Name(), w.fileName) {
 				if err := os.RemoveAll(filepath.Join(w.path, entry.Name())); err != nil {
 					return fmt.Errorf("jsonfilewriter: clean existing file %s: %w", entry.Name(), err)
 				}
@@ -135,7 +138,7 @@ func (w *Writer) Prepare(_ context.Context, schema *columnar.Schema) error {
 		}
 	case "nonconflict":
 		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), w.fileName) {
+			if fileformat.MatchesOutputPrefix(entry.Name(), w.fileName) {
 				return fmt.Errorf("jsonfilewriter: file %q already exists under %q in nonConflict mode", entry.Name(), w.path)
 			}
 		}
@@ -149,18 +152,18 @@ func (w *Writer) Prepare(_ context.Context, schema *columnar.Schema) error {
 }
 
 func (w *Writer) outputFileName(splitID string) string {
-	base := fmt.Sprintf("%s__%s", w.fileName, splitID)
-	if !strings.Contains(w.fileName, ".") {
-		if w.singleLine {
-			base += ".jsonl"
-		} else {
-			base += ".json"
-		}
+	defaultExt := ".json"
+	if w.singleLine {
+		defaultExt = ".jsonl"
 	}
+	var compressExt string
 	if w.compress == "gzip" || w.compress == "gz" {
-		base += ".gz"
+		compressExt = ".gz"
 	}
-	return base
+	if w.namer == nil {
+		w.namer = fileformat.NewSplitFileNamer()
+	}
+	return w.namer.Name(splitID, w.fileName, defaultExt, compressExt)
 }
 
 func (w *Writer) OpenSplit(_ context.Context, splitID string) (spi.SplitWriter, error) {

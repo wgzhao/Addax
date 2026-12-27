@@ -62,6 +62,7 @@ type Writer struct {
 	dateLayout     string
 	compress       string
 	headerLine     string
+	namer          *fileformat.SplitFileNamer
 }
 
 func (w *Writer) Init(raw json.RawMessage, _ string) error {
@@ -130,6 +131,7 @@ func (w *Writer) Init(raw json.RawMessage, _ string) error {
 		return fmt.Errorf("s3writer: %w", err)
 	}
 	w.client = client
+	w.namer = fileformat.NewSplitFileNamer()
 	return nil
 }
 
@@ -142,17 +144,10 @@ func (w *Writer) objectPrefix() string {
 }
 
 func (w *Writer) outputKey(splitID string) string {
-	ext := path.Ext(w.objectBase)
-	var key string
-	if ext != "" {
-		key = fmt.Sprintf("%s_%s%s", strings.TrimSuffix(w.objectBase, ext), splitID, ext)
-	} else {
-		key = fmt.Sprintf("%s_%s.%s", w.objectBase, splitID, w.fileFormat)
+	if w.namer == nil {
+		w.namer = fileformat.NewSplitFileNamer()
 	}
-	if ext := fileformat.CompressExt(w.compress); ext != "" && !strings.HasSuffix(strings.ToLower(key), ext) {
-		key += ext
-	}
-	return key
+	return w.namer.Name(splitID, w.objectBase, "."+w.fileFormat, fileformat.CompressExt(w.compress))
 }
 
 func (w *Writer) Prepare(ctx context.Context, _ *columnar.Schema) error {

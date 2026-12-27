@@ -12,6 +12,7 @@ import (
 	"github.com/xuri/excelize/v2"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/fileformat"
 	"github.com/wgzhao/addax/internal/spi"
 )
 
@@ -40,6 +41,7 @@ type Writer struct {
 	header     []string
 	dateLayout string
 	stagingDir string
+	namer      *fileformat.SplitFileNamer
 }
 
 func (w *Writer) Init(raw json.RawMessage, jobID string) error {
@@ -79,6 +81,7 @@ func (w *Writer) Init(raw json.RawMessage, jobID string) error {
 }
 
 func (w *Writer) Prepare(_ context.Context, _ *columnar.Schema) error {
+	w.namer = fileformat.NewSplitFileNamer()
 	info, err := os.Stat(w.path)
 	if err == nil && !info.IsDir() {
 		return fmt.Errorf("excelwriter: path %q is a file, not a directory", w.path)
@@ -121,8 +124,10 @@ func (w *Writer) Prepare(_ context.Context, _ *columnar.Schema) error {
 }
 
 func (w *Writer) outputFileName(splitID string) string {
-	base := strings.TrimSuffix(w.fileName, ".xlsx")
-	return fmt.Sprintf("%s__%s.xlsx", base, splitID)
+	if w.namer == nil {
+		w.namer = fileformat.NewSplitFileNamer()
+	}
+	return w.namer.Name(splitID, w.fileName, ".xlsx", "")
 }
 
 func (w *Writer) OpenSplit(_ context.Context, splitID string) (spi.SplitWriter, error) {

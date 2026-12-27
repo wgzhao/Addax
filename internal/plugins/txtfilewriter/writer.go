@@ -58,6 +58,7 @@ type Writer struct {
 	sqlBatchSize       int
 	stagingDir         string
 	devNullMode        bool
+	namer              *fileformat.SplitFileNamer
 	logger             spi.Logger
 }
 
@@ -147,6 +148,7 @@ func (w *Writer) Init(raw json.RawMessage, jobID string) error {
 }
 
 func (w *Writer) Prepare(_ context.Context, _ *columnar.Schema) error {
+	w.namer = fileformat.NewSplitFileNamer()
 	if w.devNullMode {
 		return nil
 	}
@@ -171,7 +173,7 @@ func (w *Writer) Prepare(_ context.Context, _ *columnar.Schema) error {
 	switch w.writeMode {
 	case "truncate", "overwrite":
 		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), w.fileName) {
+			if fileformat.MatchesOutputPrefix(entry.Name(), w.fileName) {
 				if err := os.RemoveAll(filepath.Join(w.path, entry.Name())); err != nil {
 					return fmt.Errorf("txtfilewriter: clean existing file %s: %w", entry.Name(), err)
 				}
@@ -181,7 +183,7 @@ func (w *Writer) Prepare(_ context.Context, _ *columnar.Schema) error {
 		}
 	case "nonconflict":
 		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), w.fileName) {
+			if fileformat.MatchesOutputPrefix(entry.Name(), w.fileName) {
 				return fmt.Errorf("txtfilewriter: file %q already exists under %q in nonConflict mode", entry.Name(), w.path)
 			}
 		}
@@ -197,12 +199,10 @@ func (w *Writer) Prepare(_ context.Context, _ *columnar.Schema) error {
 }
 
 func (w *Writer) outputFileName(splitID string) string {
-	base := fmt.Sprintf("%s__%s", w.fileName, splitID)
-	if !strings.Contains(w.fileName, ".") {
-		base = base + "." + w.fileFormat
+	if w.namer == nil {
+		w.namer = fileformat.NewSplitFileNamer()
 	}
-	base += fileformat.CompressExt(w.compress)
-	return base
+	return w.namer.Name(splitID, w.fileName, "."+w.fileFormat, fileformat.CompressExt(w.compress))
 }
 
 func (w *Writer) OpenSplit(_ context.Context, splitID string) (spi.SplitWriter, error) {

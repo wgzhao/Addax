@@ -68,6 +68,7 @@ type Writer struct {
 	schema         *columnar.Schema
 	emptyMu        sync.Mutex
 	emptySplits    map[string]bool
+	namer          *fileformat.SplitFileNamer
 	logger         spi.Logger
 }
 
@@ -180,27 +181,30 @@ func (w *Writer) ensureFS() (hdfsFS, error) {
 }
 
 func (w *Writer) outputFileName(splitID string) string {
-	base := fmt.Sprintf("%s__%s", w.fileName, splitID)
-	if !strings.Contains(w.fileName, ".") {
-		switch w.fileType {
-		case "CSV":
-			base += ".csv"
-		case "PARQUET":
-			base += ".parquet"
-		case "ORC":
-			base += ".orc"
-		default:
-			base += ".txt"
-		}
+	var defaultExt string
+	switch w.fileType {
+	case "CSV":
+		defaultExt = ".csv"
+	case "PARQUET":
+		defaultExt = ".parquet"
+	case "ORC":
+		defaultExt = ".orc"
+	default:
+		defaultExt = ".txt"
 	}
+	var compressExt string
 	if w.fileType != "PARQUET" && w.fileType != "ORC" {
-		base += fileformat.CompressExt(w.compress)
+		compressExt = fileformat.CompressExt(w.compress)
 	}
-	return base
+	if w.namer == nil {
+		w.namer = fileformat.NewSplitFileNamer()
+	}
+	return w.namer.Name(splitID, w.fileName, defaultExt, compressExt)
 }
 
 func (w *Writer) Prepare(_ context.Context, schema *columnar.Schema) error {
 	w.schema = schema
+	w.namer = fileformat.NewSplitFileNamer()
 	fs, err := w.ensureFS()
 	if err != nil {
 		return fmt.Errorf("hdfswriter: %w", err)
@@ -216,7 +220,7 @@ func (w *Writer) Prepare(_ context.Context, schema *columnar.Schema) error {
 			return fmt.Errorf("hdfswriter: list %s: %w", w.dirPath, err)
 		}
 		for _, info := range infos {
-			if strings.HasPrefix(info.Name(), w.fileName) {
+			if fileformat.MatchesOutputPrefix(info.Name(), w.fileName) {
 				if w.writeMode == "nonconflict" {
 					return fmt.Errorf("hdfswriter: file %q already exists under %s in nonConflict mode", info.Name(), w.dirPath)
 				}
