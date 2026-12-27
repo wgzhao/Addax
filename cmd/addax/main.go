@@ -221,6 +221,7 @@ func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
 
 	_, err = engine.Run(ctx, cfg, engine.Options{
 		JobID:            *jobID,
+		JobName:          vars["jobName"],
 		Version:          version,
 		StateDir:         *stateDir,
 		EnableCheckpoint: *stateDir != "" && *jobID != "",

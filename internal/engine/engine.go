@@ -21,6 +21,7 @@ import (
 
 type Options struct {
 	JobID            string
+	JobName          string
 	Version          string
 	StateDir         string
 	EnableCheckpoint bool
@@ -552,6 +553,7 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 		NumGC:           mem.NumGC,
 		ResumedFromDisk: resumed,
 	}
+	reportJobStatistics(ctx, cfg, opts, stats, logger)
 	logger.PrintSummary(stats)
 	return stats, nil
 }
