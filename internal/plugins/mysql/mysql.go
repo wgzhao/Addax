@@ -80,8 +80,9 @@ func (d *Dialect) BuildDSN(jdbcURL, username, password string) (string, error) {
 	cfg.ParseTime = true
 	cfg.InterpolateParams = true
 	cfg.MultiStatements = true
-	// Pin both driver Loc and MySQL session time_zone to UTC by default so host
-	// TZ (e.g. Asia/Shanghai) never shifts DATETIME or TIMESTAMP instants.
+	// Pin both driver Loc and MySQL session time_zone to UTC so host TZ and
+	// JDBC serverTimezone parameters (such as GMT+8) never break ParseDSN or
+	// shift naive DATETIME values during write interpolation.
 	cfg.Loc = time.UTC
 	cfg.Params = map[string]string{
 		"charset":   "utf8mb4",
@@ -93,18 +94,6 @@ func (d *Dialect) BuildDSN(jdbcURL, username, password string) (string, error) {
 		cfg.TLSConfig = "false"
 	} else if ssl == "true" {
 		cfg.TLSConfig = "skip-verify"
-	}
-	if tz := q.Get("serverTimezone"); tz != "" {
-		if loc, err := loadTimezone(tz); err == nil {
-			cfg.Loc = loc
-			_, offsetSec := time.Now().In(loc).Zone()
-			sign := "+"
-			if offsetSec < 0 {
-				sign = "-"
-				offsetSec = -offsetSec
-			}
-			cfg.Params["time_zone"] = fmt.Sprintf("'%s%02d:%02d'", sign, offsetSec/3600, (offsetSec%3600)/60)
-		}
 	}
 	if cs := q.Get("characterEncoding"); cs != "" {
 		cfg.Params["charset"] = strings.ReplaceAll(strings.ToLower(cs), "-", "")
@@ -166,24 +155,4 @@ func (d *Dialect) BuildInsertSQL(table string, cols []string, rowCount int, mode
 	}
 
 	return sb.String(), nil
-}
-
-func loadTimezone(tz string) (*time.Location, error) {
-	if loc, err := time.LoadLocation(tz); err == nil {
-		return loc, nil
-	}
-	upper := strings.ToUpper(strings.TrimSpace(tz))
-	if strings.HasPrefix(upper, "GMT+") || strings.HasPrefix(upper, "UTC+") {
-		var hrs int
-		if _, err := fmt.Sscanf(upper[4:], "%d", &hrs); err == nil {
-			return time.FixedZone(upper, hrs*3600), nil
-		}
-	}
-	if strings.HasPrefix(upper, "GMT-") || strings.HasPrefix(upper, "UTC-") {
-		var hrs int
-		if _, err := fmt.Sscanf(upper[4:], "%d", &hrs); err == nil {
-			return time.FixedZone(upper, -hrs*3600), nil
-		}
-	}
-	return nil, fmt.Errorf("unknown timezone %q", tz)
 }
