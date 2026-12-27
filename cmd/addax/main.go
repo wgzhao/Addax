@@ -216,10 +216,6 @@ func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
 	if logFile != nil {
 		defer logFile.Close()
 		logOut = io.MultiWriter(stderr, logFile)
-		if logLevel <= engine.LevelInfo {
-			fmt.Fprintf(logOut, "%s INFO  log        - writing job log to %s\n",
-				time.Now().Format("2006-01-02 15:04:05.000"), logPath)
-		}
 	}
 
 	effectiveBatchSize := *batchSize
@@ -238,6 +234,7 @@ func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
 		MaxMemoryMB:      cfg.MaxMemoryMB,
 		ReportInterval:   reportDur,
 		LogWriter:        logOut,
+		LogFilePath:      logPath,
 		LogLevel:         logLevel,
 	})
 	if err != nil {

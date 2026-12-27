@@ -32,6 +32,7 @@ type Options struct {
 	// Zero inherits cfg.ReportInterval; negative disables periodic reporting.
 	ReportInterval time.Duration
 	LogWriter      io.Writer
+	LogFilePath    string
 	LogLevel       LogLevel
 	Quiet          bool
 }
@@ -254,6 +255,9 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 	logger := newJobLogger(logOut, opts.LogLevel, opts.Quiet)
 	logger.PrintBanner(opts.Version)
 	logger.PrintRedactedJob(config.RedactedJSON(cfg))
+	if opts.LogFilePath != "" {
+		logger.Debug("log", "writing job log to %s", opts.LogFilePath)
+	}
 	logger.Debug("env", "os=%s/%s cpus=%d gomaxprocs=%d go=%s",
 		runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), runtime.GOMAXPROCS(0), runtime.Version())
 	if cfg.CoreConfigPath != "" {
@@ -261,7 +265,7 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 		if cfg.Core != nil {
 			tgCh = cfg.Core.Core.Container.TaskGroup.Channel
 		}
-		logger.Info("config", "loaded core config %s (taskGroup.channel=%d reportInterval=%dms)",
+		logger.Debug("config", "loaded core config %s (taskGroup.channel=%d reportInterval=%dms)",
 			cfg.CoreConfigPath, tgCh, cfg.ReportInterval)
 	}
 	logger.Info("engine", "starting job=%s reader=%s writer=%s channel=%d batchSize=%d maxMemory=%dMB",
