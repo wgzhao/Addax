@@ -157,6 +157,12 @@ public class DorisKey
             // under the same prefix would report success without having written a single row
             throw AddaxException.asAddaxException(CONFIG_ERROR, "sequentialLabels requires strictLoadResult");
         }
+        if (isSequentialLabels() && options.getString(LABEL_PREFIX) == null) {
+            // labels are unique per database: under the shared default prefix, the first batch of
+            // any other job, or of the next run, would collide with addax_doris_writer_0_1
+            throw AddaxException.asAddaxException(CONFIG_ERROR,
+                    "sequentialLabels requires a labelPrefix that is different for every run");
+        }
     }
 
     /** Returns the jdbcurl. */
@@ -197,9 +203,9 @@ public class DorisKey
 
     /**
      * Whether batches are labelled {@code <labelPrefix><taskId>_<n>}, with n counting the batches
-     * of the task from 1, instead of the prefix plus a random UUID.  With a prefix per run the
-     * caller knows every label of the run, and Doris rejects the batches of a run that is started
-     * twice instead of loading the rows again.
+     * of the task from 1, instead of the prefix plus a random UUID.  Requires an explicit
+     * labelPrefix.  With a prefix per run the caller knows every label of the run, and Doris
+     * rejects the batches of a run that is started twice instead of loading the rows again.
      */
     public boolean isSequentialLabels()
     {
