@@ -15,6 +15,10 @@ log/
 *.state.json
 *.log
 
+# JDBC bridge local build artifacts & vendor driver JARs
+bridge/jdbc-bridge/*.class
+bridge/jdbc-bridge/drivers/*.jar
+
 # Python / E2E caches & results
 __pycache__/
 *.py[cod]

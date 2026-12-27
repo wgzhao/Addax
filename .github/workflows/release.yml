@@ -10,6 +10,7 @@ name: Release Go Distribution
 #   addax-<version>/
 #     bin/addax(.exe)    single static binary with all built-in plugins
 #     bin/addax.sh       thin compatibility wrapper (Unix archives)
+#     bridge/            optional shared JDBC bridge source, docs, and drivers/
 #     conf/core.json     default runtime configuration (auto-discovered)
 #     job/job.json       ready-to-run sample job
 #     LICENSE
@@ -85,12 +86,17 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
         run: |
           stage="dist/addax-${{ steps.meta.outputs.version }}"
-          mkdir -p "${stage}/bin" "${stage}/conf" "${stage}/job" "${stage}/log"
+          mkdir -p "${stage}/bin" "${stage}/bridge/jdbc-bridge/drivers" "${stage}/conf" "${stage}/job" "${stage}/log"
           go build \
             -trimpath \
             -ldflags="-s -w -X main.version=${{ steps.meta.outputs.version }} -X main.commit=${{ steps.meta.outputs.commit }} -X main.buildDate=${{ steps.meta.outputs.build_date }}" \
             -o "${stage}/bin/addax${{ matrix.bin_ext }}" \
             ./cmd/addax
+          cp bridge/README.md "${stage}/bridge/README.md"
+          cp bridge/jdbc-bridge/AddaxJdbcBridge.java "${stage}/bridge/jdbc-bridge/AddaxJdbcBridge.java"
+          cp bridge/jdbc-bridge/README.md "${stage}/bridge/jdbc-bridge/README.md"
+          cp bridge/jdbc-bridge/USAGE.md "${stage}/bridge/jdbc-bridge/USAGE.md"
+          cp bridge/jdbc-bridge/drivers/README.txt "${stage}/bridge/jdbc-bridge/drivers/README.txt"
           cp conf/core.json "${stage}/conf/core.json"
           cp job/job.json "${stage}/job/job.json"
           if [ "${{ matrix.goos }}" != "windows" ]; then
@@ -174,6 +180,7 @@ jobs:
               echo "addax-${ver}/"
               echo "├── bin/addax       # Single static binary with all built-in plugins"
               echo "├── bin/addax.sh    # Thin compatibility wrapper for legacy tools (Unix)"
+              echo "├── bridge/         # Optional shared JDBC bridge (source, USAGE.md, drivers/)"
               echo "├── conf/core.json  # Default runtime configuration (auto-discovered)"
               echo "├── job/job.json    # Sample job"
               echo "├── LICENSE"

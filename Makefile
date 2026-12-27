@@ -47,7 +47,7 @@ check:
 
 ## install: Build and install Addax layout into PREFIX (default: /opt/app/addax)
 install: build
-	@mkdir -p "$(PREFIX)/bin" "$(PREFIX)/conf" "$(PREFIX)/job" "$(PREFIX)/log"
+	@mkdir -p "$(PREFIX)/bin" "$(PREFIX)/bridge/jdbc-bridge/drivers" "$(PREFIX)/conf" "$(PREFIX)/job" "$(PREFIX)/log"
 	install -m 0755 $(BIN_DIR)/addax$(BIN_EXT) "$(PREFIX)/bin/addax$(BIN_EXT)"
 	@if [ "$(GOOS)" != "windows" ]; then \
 		install -m 0755 scripts/addax.sh "$(PREFIX)/bin/addax.sh"; \
@@ -58,6 +58,11 @@ install: build
 	else \
 		install -m 0644 conf/core.json "$(PREFIX)/conf/core.json"; \
 	fi
+	install -m 0644 bridge/README.md "$(PREFIX)/bridge/README.md"
+	install -m 0644 bridge/jdbc-bridge/AddaxJdbcBridge.java "$(PREFIX)/bridge/jdbc-bridge/AddaxJdbcBridge.java"
+	install -m 0644 bridge/jdbc-bridge/README.md "$(PREFIX)/bridge/jdbc-bridge/README.md"
+	install -m 0644 bridge/jdbc-bridge/USAGE.md "$(PREFIX)/bridge/jdbc-bridge/USAGE.md"
+	install -m 0644 bridge/jdbc-bridge/drivers/README.txt "$(PREFIX)/bridge/jdbc-bridge/drivers/README.txt"
 	install -m 0644 job/job.json "$(PREFIX)/job/job.json"
 	install -m 0644 LICENSE README.md "$(PREFIX)/"
 	@echo "Installed Addax $(VERSION) to $(PREFIX)"
@@ -67,11 +72,16 @@ dist:
 	@stage="$(DIST_DIR)/addax-$(VERSION)"; \
 	archive="addax-$(VERSION)-$(GOOS)-$(GOARCH)"; \
 	rm -rf "$$stage"; \
-	mkdir -p "$$stage/bin" "$$stage/conf" "$$stage/job" "$$stage/log"; \
+	mkdir -p "$$stage/bin" "$$stage/bridge/jdbc-bridge/drivers" "$$stage/conf" "$$stage/job" "$$stage/log"; \
 	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o "$$stage/bin/addax$(BIN_EXT)" ./cmd/addax; \
 	if [ "$(GOOS)" != "windows" ]; then \
 		install -m 0755 scripts/addax.sh "$$stage/bin/addax.sh"; \
 	fi; \
+	install -m 0644 bridge/README.md "$$stage/bridge/README.md"; \
+	install -m 0644 bridge/jdbc-bridge/AddaxJdbcBridge.java "$$stage/bridge/jdbc-bridge/AddaxJdbcBridge.java"; \
+	install -m 0644 bridge/jdbc-bridge/README.md "$$stage/bridge/jdbc-bridge/README.md"; \
+	install -m 0644 bridge/jdbc-bridge/USAGE.md "$$stage/bridge/jdbc-bridge/USAGE.md"; \
+	install -m 0644 bridge/jdbc-bridge/drivers/README.txt "$$stage/bridge/jdbc-bridge/drivers/README.txt"; \
 	install -m 0644 conf/core.json "$$stage/conf/core.json"; \
 	install -m 0644 job/job.json "$$stage/job/job.json"; \
 	install -m 0644 LICENSE README.md "$$stage/"; \
