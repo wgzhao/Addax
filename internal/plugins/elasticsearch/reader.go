@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/config"
 	"github.com/wgzhao/addax/internal/spi"
 )
 
@@ -40,8 +41,8 @@ type readerParam struct {
 	BatchSize      int               `json:"batchSize"`
 	Timeout        int               `json:"timeout"`
 	ConnectTimeout int               `json:"connectTimeout"`
-	Compression    *bool             `json:"compression"`
-	SSLVerify      *bool             `json:"sslVerify"`
+	Compression    *config.FlexBool  `json:"compression"`
+	SSLVerify      *config.FlexBool  `json:"sslVerify"`
 	CACert         string            `json:"caCert"`
 }
 
@@ -103,8 +104,8 @@ func (r *Reader) Init(raw json.RawMessage) error {
 		Headers:        p.Headers,
 		Timeout:        time.Duration(timeoutSec) * time.Second,
 		ConnectTimeout: time.Duration(p.ConnectTimeout) * time.Second,
-		Compression:    boolOrDefault(p.Compression, true),
-		SSLVerify:      boolOrDefault(p.SSLVerify, true),
+		Compression:    p.Compression.BoolOr(true),
+		SSLVerify:      p.SSLVerify.BoolOr(true),
 		CACert:         strings.TrimSpace(p.CACert),
 	})
 	if err != nil {

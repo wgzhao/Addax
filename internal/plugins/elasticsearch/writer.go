@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/config"
 	"github.com/wgzhao/addax/internal/spi"
 )
 
@@ -33,33 +34,33 @@ type writerParam struct {
 	Token            string            `json:"token"`
 	Headers          map[string]string `json:"headers"`
 	Index            string            `json:"index"`
-	Cleanup          bool              `json:"cleanup"`
+	Cleanup          config.FlexBool   `json:"cleanup"`
 	BatchSize        int               `json:"batchSize"`
 	TrySize          int               `json:"trySize"`
 	RetryIntervalMs  int64             `json:"retryIntervalMs"`
 	Timeout          int               `json:"timeout"`
 	ConnectTimeout   int               `json:"connectTimeout"`
-	Compression      *bool             `json:"compression"`
-	SSLVerify        *bool             `json:"sslVerify"`
+	Compression      *config.FlexBool  `json:"compression"`
+	SSLVerify        *config.FlexBool  `json:"sslVerify"`
 	CACert           string            `json:"caCert"`
-	IgnoreWriteError bool              `json:"ignoreWriteError"`
+	IgnoreWriteError config.FlexBool   `json:"ignoreWriteError"`
 	Alias            string            `json:"alias"`
 	AliasMode        string            `json:"aliasMode"`
 	Settings         map[string]any    `json:"settings"`
 	Splitter         string            `json:"splitter"`
 	Column           []writerColumn    `json:"column"`
-	Dynamic          bool              `json:"dynamic"`
+	Dynamic          config.FlexBool   `json:"dynamic"`
 }
 
 type writerColumn struct {
-	Name        string `json:"name"`
-	Type        string `json:"type"`
-	Array       bool   `json:"array"`
-	Format      string `json:"format"`
-	Analyzer    string `json:"analyzer"`
-	Index       *bool  `json:"index"`
-	DocValues   *bool  `json:"doc_values"`
-	IgnoreAbove *int   `json:"ignore_above"`
+	Name        string           `json:"name"`
+	Type        string           `json:"type"`
+	Array       config.FlexBool  `json:"array"`
+	Format      string           `json:"format"`
+	Analyzer    string           `json:"analyzer"`
+	Index       *config.FlexBool `json:"index"`
+	DocValues   *config.FlexBool `json:"doc_values"`
+	IgnoreAbove *int             `json:"ignore_above"`
 }
 
 type Writer struct {
@@ -122,8 +123,8 @@ func (w *Writer) Init(raw json.RawMessage, _ string) error {
 		Headers:         p.Headers,
 		Timeout:         time.Duration(timeoutMs) * time.Millisecond,
 		ConnectTimeout:  time.Duration(p.ConnectTimeout) * time.Millisecond,
-		Compression:     boolOrDefault(p.Compression, true),
-		SSLVerify:       boolOrDefault(p.SSLVerify, true),
+		Compression:     p.Compression.BoolOr(true),
+		SSLVerify:       p.SSLVerify.BoolOr(true),
 		CACert:          strings.TrimSpace(p.CACert),
 		MaxRetries:      trySize,
 		RetryIntervalMs: retryMs,
@@ -150,15 +151,15 @@ func (w *Writer) Init(raw json.RawMessage, _ string) error {
 
 	w.client = client
 	w.index = strings.TrimSpace(p.Index)
-	w.cleanup = p.Cleanup
+	w.cleanup = p.Cleanup.Bool()
 	w.batchSize = batchSize
-	w.ignoreWriteError = p.IgnoreWriteError
+	w.ignoreWriteError = p.IgnoreWriteError.Bool()
 	w.alias = strings.TrimSpace(p.Alias)
 	w.aliasMode = aliasMode
 	w.settings = p.Settings
 	w.splitter = splitter
 	w.columns = p.Column
-	w.dynamic = p.Dynamic
+	w.dynamic = p.Dynamic.Bool()
 	return nil
 }
 
@@ -235,10 +236,10 @@ func (w *Writer) buildMappings() map[string]any {
 			prop["analyzer"] = col.Analyzer
 		}
 		if col.Index != nil {
-			prop["index"] = *col.Index
+			prop["index"] = col.Index.Bool()
 		}
 		if col.DocValues != nil {
-			prop["doc_values"] = *col.DocValues
+			prop["doc_values"] = col.DocValues.Bool()
 		}
 		if col.IgnoreAbove != nil {
 			prop["ignore_above"] = *col.IgnoreAbove
@@ -427,7 +428,7 @@ func (w *Writer) buildDocument(batch *columnar.Batch, row int) (string, map[stri
 
 func (w *Writer) convertColumnValue(cv *columnar.ColumnVector, row int, cfg writerColumn) (any, error) {
 	esType := strings.ToLower(strings.TrimSpace(cfg.Type))
-	if cfg.Array {
+	if cfg.Array.Bool() {
 		raw := columnStringValue(cv, row)
 		if raw == "" {
 			return []any{}, nil

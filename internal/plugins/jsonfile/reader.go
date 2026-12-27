@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/config"
 	"github.com/wgzhao/addax/internal/spi"
 )
 
@@ -28,7 +29,7 @@ func init() {
 
 type readerRawParam struct {
 	Path       json.RawMessage   `json:"path"`
-	SingleLine *bool             `json:"singleLine"`
+	SingleLine *config.FlexBool  `json:"singleLine"`
 	Encoding   string            `json:"encoding"`
 	Compress   string            `json:"compress"`
 	NullFormat *string           `json:"nullFormat"`
@@ -91,11 +92,7 @@ func (r *Reader) Init(raw json.RawMessage) error {
 	}
 	r.files = files
 
-	if p.SingleLine != nil {
-		r.singleLine = *p.SingleLine
-	} else {
-		r.singleLine = true
-	}
+	r.singleLine = p.SingleLine.BoolOr(true)
 	r.compress = strings.ToLower(strings.TrimSpace(p.Compress))
 	if r.compress != "" && r.compress != "gzip" && r.compress != "gz" {
 		return fmt.Errorf("jsonfilereader: unsupported compress %q (supported: gzip/gz)", p.Compress)

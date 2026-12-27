@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/config"
 	"github.com/wgzhao/addax/internal/spi"
 )
 
@@ -34,7 +35,7 @@ type readerRawParam struct {
 	Password   string            `json:"password"`
 	Token      string            `json:"token"`
 	AuthConfig *authConfigParam  `json:"authConfig"`
-	IsPage     bool              `json:"isPage"`
+	IsPage     config.FlexBool   `json:"isPage"`
 	PageParams *pageParamsConfig `json:"pageParams"`
 	ResultKey  string            `json:"resultKey"`
 	NullFormat *string           `json:"nullFormat"`
@@ -135,7 +136,7 @@ func (r *Reader) Init(raw json.RawMessage) error {
 	r.token = p.Token
 	r.resultKey = strings.TrimSpace(p.ResultKey)
 
-	r.isPage = p.IsPage
+	r.isPage = p.IsPage.Bool()
 	if r.isPage {
 		r.pageSizeKey = "pageSize"
 		r.pageSizeVal = 100

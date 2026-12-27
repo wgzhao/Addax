@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/config"
 	"github.com/wgzhao/addax/internal/spi"
 )
 
@@ -25,36 +26,12 @@ func init() {
 	})
 }
 
-// flexBool accepts JSON booleans as well as legacy stringified "true"/"false"
-// values accepted by Java Addax (fastjson2).
-type flexBool bool
-
-func (b *flexBool) UnmarshalJSON(data []byte) error {
-	var rawBool bool
-	if err := json.Unmarshal(data, &rawBool); err == nil {
-		*b = flexBool(rawBool)
-		return nil
-	}
-	var rawStr string
-	if err := json.Unmarshal(data, &rawStr); err == nil {
-		switch strings.ToLower(strings.TrimSpace(rawStr)) {
-		case "true":
-			*b = true
-			return nil
-		case "false":
-			*b = false
-			return nil
-		}
-	}
-	return fmt.Errorf("invalid boolean value %s", strings.TrimSpace(string(data)))
-}
-
 type rawParam struct {
-	Print          *flexBool `json:"print"`
-	FieldDelimiter string    `json:"fieldDelimiter"`
-	NullFormat     string    `json:"nullFormat"`
-	Path           string    `json:"path"`
-	FileName       string    `json:"fileName"`
+	Print          *config.FlexBool `json:"print"`
+	FieldDelimiter string           `json:"fieldDelimiter"`
+	NullFormat     string           `json:"nullFormat"`
+	Path           string           `json:"path"`
+	FileName       string           `json:"fileName"`
 }
 
 type Writer struct {

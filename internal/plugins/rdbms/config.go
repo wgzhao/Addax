@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/wgzhao/addax/internal/config"
 )
 
 // StringList accepts either a single JSON string or a JSON array of strings.
@@ -62,30 +64,8 @@ func (c *ConnectionList) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// FlexBool unmarshals both JSON booleans (true/false) and legacy stringified
-// booleans ("true"/"false") found in existing Addax job files.
-type FlexBool bool
-
-func (b *FlexBool) UnmarshalJSON(data []byte) error {
-	s := strings.TrimSpace(string(data))
-	if s == "" || s == "null" {
-		*b = false
-		return nil
-	}
-	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		s = strings.TrimSpace(s[1 : len(s)-1])
-	}
-	switch strings.ToLower(s) {
-	case "true", "1", "yes":
-		*b = true
-		return nil
-	case "false", "0", "no", "":
-		*b = false
-		return nil
-	default:
-		return fmt.Errorf("invalid boolean value %q", string(data))
-	}
-}
+// FlexBool aliases config.FlexBool for backward compatibility with rdbms callers.
+type FlexBool = config.FlexBool
 
 type ReaderParam struct {
 	Username         string         `json:"username"`

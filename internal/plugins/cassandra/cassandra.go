@@ -17,6 +17,7 @@ import (
 	"gopkg.in/inf.v0"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/config"
 	"github.com/wgzhao/addax/internal/spi"
 )
 
@@ -126,12 +127,12 @@ type readerParam struct {
 	Port             int             `json:"port"`
 	Username         string          `json:"username"`
 	Password         string          `json:"password"`
-	UseSSL           bool            `json:"useSSL"`
+	UseSSL           config.FlexBool `json:"useSSL"`
 	Keyspace         string          `json:"keyspace"`
 	Table            string          `json:"table"`
 	Column           []string        `json:"column"`
 	Where            string          `json:"where"`
-	AllowFiltering   bool            `json:"allowFiltering"`
+	AllowFiltering   config.FlexBool `json:"allowFiltering"`
 	ConsistencyLevel string          `json:"consistencyLevel"`
 	ConsistancyLevel string          `json:"consistancyLevel"`
 }
@@ -195,14 +196,14 @@ func (r *Reader) Init(raw json.RawMessage) error {
 		Port:        port,
 		Username:    strings.TrimSpace(p.Username),
 		Password:    p.Password,
-		UseSSL:      p.UseSSL,
+		UseSSL:      p.UseSSL.Bool(),
 		Keyspace:    strings.TrimSpace(p.Keyspace),
 		Consistency: cons,
 	}
 	r.table = strings.TrimSpace(p.Table)
 	r.columns = cols
 	r.where = strings.TrimSpace(p.Where)
-	r.allowFiltering = p.AllowFiltering
+	r.allowFiltering = p.AllowFiltering.Bool()
 	r.schema = &columnar.Schema{Fields: fields}
 	return nil
 }
@@ -415,7 +416,7 @@ type writerParam struct {
 	Port               int             `json:"port"`
 	Username           string          `json:"username"`
 	Password           string          `json:"password"`
-	UseSSL             bool            `json:"useSSL"`
+	UseSSL             config.FlexBool `json:"useSSL"`
 	ConnectionsPerHost int             `json:"connectionsPerHost"`
 	Keyspace           string          `json:"keyspace"`
 	Table              string          `json:"table"`
@@ -497,7 +498,7 @@ func (w *Writer) Init(raw json.RawMessage, _ string) error {
 		Port:               port,
 		Username:           strings.TrimSpace(p.Username),
 		Password:           p.Password,
-		UseSSL:             p.UseSSL,
+		UseSSL:             p.UseSSL.Bool(),
 		Keyspace:           strings.TrimSpace(p.Keyspace),
 		Consistency:        cons,
 		ConnectionsPerHost: p.ConnectionsPerHost,

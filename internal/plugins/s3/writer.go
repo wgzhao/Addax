@@ -18,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/config"
 	"github.com/wgzhao/addax/internal/fileformat"
 	"github.com/wgzhao/addax/internal/spi"
 )
@@ -29,26 +30,26 @@ func init() {
 }
 
 type writerRawParam struct {
-	Endpoint               string   `json:"endpoint"`
-	Region                 string   `json:"region"`
-	AccessID               string   `json:"accessId"`
-	AccessKeyID            string   `json:"accessKeyId"`
-	AccessKey              string   `json:"accessKey"`
-	SecretAccessKey        string   `json:"secretAccessKey"`
-	SessionToken           string   `json:"sessionToken"`
-	PathStyleAccessEnabled *bool    `json:"pathStyleAccessEnabled"`
-	ForcePathStyle         *bool    `json:"forcePathStyle"`
-	Bucket                 string   `json:"bucket"`
-	Object                 string   `json:"object"`
-	FileName               string   `json:"fileName"`
-	WriteMode              string   `json:"writeMode"`
-	FieldDelimiter         string   `json:"fieldDelimiter"`
-	FileFormat             string   `json:"fileFormat"`
-	NullFormat             *string  `json:"nullFormat"`
-	DateFormat             string   `json:"dateFormat"`
-	Format                 string   `json:"format"`
-	Compress               string   `json:"compress"`
-	Header                 []string `json:"header"`
+	Endpoint               string           `json:"endpoint"`
+	Region                 string           `json:"region"`
+	AccessID               string           `json:"accessId"`
+	AccessKeyID            string           `json:"accessKeyId"`
+	AccessKey              string           `json:"accessKey"`
+	SecretAccessKey        string           `json:"secretAccessKey"`
+	SessionToken           string           `json:"sessionToken"`
+	PathStyleAccessEnabled *config.FlexBool `json:"pathStyleAccessEnabled"`
+	ForcePathStyle         *config.FlexBool `json:"forcePathStyle"`
+	Bucket                 string           `json:"bucket"`
+	Object                 string           `json:"object"`
+	FileName               string           `json:"fileName"`
+	WriteMode              string           `json:"writeMode"`
+	FieldDelimiter         string           `json:"fieldDelimiter"`
+	FileFormat             string           `json:"fileFormat"`
+	NullFormat             *string          `json:"nullFormat"`
+	DateFormat             string           `json:"dateFormat"`
+	Format                 string           `json:"format"`
+	Compress               string           `json:"compress"`
+	Header                 []string         `json:"header"`
 }
 
 type Writer struct {
@@ -125,7 +126,7 @@ func (w *Writer) Init(raw json.RawMessage, _ string) error {
 		AccessID:               firstNonEmpty(p.AccessID, p.AccessKeyID),
 		AccessKey:              firstNonEmpty(p.AccessKey, p.SecretAccessKey),
 		SessionToken:           p.SessionToken,
-		PathStyleAccessEnabled: pathStyle,
+		PathStyleAccessEnabled: pathStyle.BoolPtr(),
 	})
 	if err != nil {
 		return fmt.Errorf("s3writer: %w", err)

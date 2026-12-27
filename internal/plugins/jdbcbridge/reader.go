@@ -11,16 +11,17 @@ import (
 	"time"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/config"
 	"github.com/wgzhao/addax/internal/plugins/rdbms"
 	"github.com/wgzhao/addax/internal/spi"
 )
 
 type readerParam struct {
 	rdbms.ReaderParam
-	DriverClass      string `json:"driverClass"`
-	BridgeEndpoint   string `json:"bridgeEndpoint"`
-	AutoStartBridge  *bool  `json:"autoStartBridge"`
-	BridgeDriversDir string `json:"bridgeDriversDir"`
+	DriverClass      string           `json:"driverClass"`
+	BridgeEndpoint   string           `json:"bridgeEndpoint"`
+	AutoStartBridge  *config.FlexBool `json:"autoStartBridge"`
+	BridgeDriversDir string           `json:"bridgeDriversDir"`
 }
 
 type probeRequest struct {
@@ -76,7 +77,7 @@ func (r *Reader) Init(raw json.RawMessage) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", r.pluginName, err)
 	}
-	r.client = newBridgeClient(r.param.BridgeEndpoint, 0, defaultAutoStartConfig(r.param.AutoStartBridge, r.param.BridgeDriversDir))
+	r.client = newBridgeClient(r.param.BridgeEndpoint, 0, defaultAutoStartConfig(r.param.AutoStartBridge.BoolPtr(), r.param.BridgeDriversDir))
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := r.client.ensureRunning(ctx); err != nil {

@@ -12,6 +12,7 @@ import (
 	_ "github.com/wgzhao/hive-go/driver"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/config"
 	"github.com/wgzhao/addax/internal/plugins/rdbms"
 	"github.com/wgzhao/addax/internal/spi"
 )
@@ -107,41 +108,12 @@ func (d *Dialect) BuildInsertSQL(_ string, _ []string, _ int, _ rdbms.WriteMode)
 	return "", fmt.Errorf("hive dialect is read-only")
 }
 
-// flexBool accepts JSON booleans or stringified booleans ("true"/"false").
-type flexBool bool
-
-func (b *flexBool) UnmarshalJSON(data []byte) error {
-	s := strings.TrimSpace(string(data))
-	if s == "" || s == "null" {
-		*b = false
-		return nil
-	}
-	if s == "true" {
-		*b = true
-		return nil
-	}
-	if s == "false" {
-		*b = false
-		return nil
-	}
-	var str string
-	if err := json.Unmarshal(data, &str); err != nil {
-		return err
-	}
-	parsed, err := strconv.ParseBool(strings.TrimSpace(str))
-	if err != nil {
-		return fmt.Errorf("invalid boolean %q", str)
-	}
-	*b = flexBool(parsed)
-	return nil
-}
-
 type hiveReaderParam struct {
 	rdbms.ReaderParam
 	JDBCURL                rdbms.StringList `json:"jdbcUrl"`
 	Table                  rdbms.StringList `json:"table"`
 	QuerySQL               rdbms.StringList `json:"querySql"`
-	HaveKerberos           flexBool         `json:"haveKerberos"`
+	HaveKerberos           config.FlexBool  `json:"haveKerberos"`
 	KerberosKeytabFilePath string           `json:"kerberosKeytabFilePath"`
 	KerberosPrincipal      string           `json:"kerberosPrincipal"`
 }

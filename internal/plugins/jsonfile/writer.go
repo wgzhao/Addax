@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/config"
 	"github.com/wgzhao/addax/internal/fileformat"
 	"github.com/wgzhao/addax/internal/spi"
 )
@@ -25,16 +26,16 @@ func init() {
 }
 
 type writerRawParam struct {
-	Path       string   `json:"path"`
-	FileName   string   `json:"fileName"`
-	WriteMode  string   `json:"writeMode"`
-	SingleLine *bool    `json:"singleLine"`
-	FileFormat string   `json:"fileFormat"`
-	Compress   string   `json:"compress"`
-	DateFormat string   `json:"dateFormat"`
-	Format     string   `json:"format"`
-	Header     []string `json:"header"`
-	Column     []string `json:"column"`
+	Path       string           `json:"path"`
+	FileName   string           `json:"fileName"`
+	WriteMode  string           `json:"writeMode"`
+	SingleLine *config.FlexBool `json:"singleLine"`
+	FileFormat string           `json:"fileFormat"`
+	Compress   string           `json:"compress"`
+	DateFormat string           `json:"dateFormat"`
+	Format     string           `json:"format"`
+	Header     []string         `json:"header"`
+	Column     []string         `json:"column"`
 }
 
 type Writer struct {
@@ -80,7 +81,7 @@ func (w *Writer) Init(raw json.RawMessage, jobID string) error {
 	}
 
 	if p.SingleLine != nil {
-		w.singleLine = *p.SingleLine
+		w.singleLine = p.SingleLine.Bool()
 	} else {
 		ff := strings.ToLower(strings.TrimSpace(p.FileFormat))
 		w.singleLine = ff != "array" && ff != "jsonarray"

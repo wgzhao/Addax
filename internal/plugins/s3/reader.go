@@ -17,6 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/config"
 	"github.com/wgzhao/addax/internal/fileformat"
 	"github.com/wgzhao/addax/internal/spi"
 )
@@ -35,13 +36,13 @@ type readerRawParam struct {
 	AccessKey              string            `json:"accessKey"`
 	SecretAccessKey        string            `json:"secretAccessKey"`
 	SessionToken           string            `json:"sessionToken"`
-	PathStyleAccessEnabled *bool             `json:"pathStyleAccessEnabled"`
-	ForcePathStyle         *bool             `json:"forcePathStyle"`
+	PathStyleAccessEnabled *config.FlexBool  `json:"pathStyleAccessEnabled"`
+	ForcePathStyle         *config.FlexBool  `json:"forcePathStyle"`
 	Bucket                 string            `json:"bucket"`
 	Object                 json.RawMessage   `json:"object"`
 	FileFormat             string            `json:"fileFormat"`
 	FieldDelimiter         string            `json:"fieldDelimiter"`
-	SkipHeader             bool              `json:"skipHeader"`
+	SkipHeader             config.FlexBool   `json:"skipHeader"`
 	NullFormat             *string           `json:"nullFormat"`
 	Compress               string            `json:"compress"`
 	DateFormat             string            `json:"dateFormat"`
@@ -113,7 +114,7 @@ func (r *Reader) Init(raw json.RawMessage) error {
 		AccessID:               firstNonEmpty(p.AccessID, p.AccessKeyID),
 		AccessKey:              firstNonEmpty(p.AccessKey, p.SecretAccessKey),
 		SessionToken:           p.SessionToken,
-		PathStyleAccessEnabled: pathStyle,
+		PathStyleAccessEnabled: pathStyle.BoolPtr(),
 	})
 	if err != nil {
 		return fmt.Errorf("s3reader: %w", err)
@@ -125,7 +126,7 @@ func (r *Reader) Init(raw json.RawMessage) error {
 		r.fieldDelimiter = ","
 	}
 	r.fileFormat = strings.ToLower(strings.TrimSpace(p.FileFormat))
-	r.skipHeader = p.SkipHeader
+	r.skipHeader = p.SkipHeader.Bool()
 	if p.NullFormat != nil {
 		r.nullFormat = *p.NullFormat
 		r.hasNullFormat = true

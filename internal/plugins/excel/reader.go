@@ -15,6 +15,7 @@ import (
 	"github.com/xuri/excelize/v2"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/config"
 	"github.com/wgzhao/addax/internal/spi"
 )
 
@@ -27,10 +28,10 @@ func init() {
 type readerRawParam struct {
 	Path       json.RawMessage   `json:"path"`
 	Sheet      string            `json:"sheet"`
-	Header     bool              `json:"header"`
-	SkipHeader bool              `json:"skipHeader"`
+	Header     config.FlexBool   `json:"header"`
+	SkipHeader config.FlexBool   `json:"skipHeader"`
 	SkipRows   int               `json:"skipRows"`
-	Trim       bool              `json:"trim"`
+	Trim       config.FlexBool   `json:"trim"`
 	NullFormat *string           `json:"nullFormat"`
 	DateFormat string            `json:"dateFormat"`
 	Column     []json.RawMessage `json:"column"`
@@ -93,12 +94,12 @@ func (r *Reader) Init(raw json.RawMessage) error {
 	}
 	r.files = files
 	r.sheet = strings.TrimSpace(p.Sheet)
-	r.hasHeaderRow = p.Header || p.SkipHeader
+	r.hasHeaderRow = p.Header.Bool() || p.SkipHeader.Bool()
 	r.skipRows = p.SkipRows
 	if r.skipRows == 0 && r.hasHeaderRow {
 		r.skipRows = 1
 	}
-	r.trim = p.Trim
+	r.trim = p.Trim.Bool()
 	if p.NullFormat != nil {
 		r.nullFormat = *p.NullFormat
 		r.hasNullFormat = true

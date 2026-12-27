@@ -8,16 +8,17 @@ import (
 	"time"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/config"
 	"github.com/wgzhao/addax/internal/plugins/rdbms"
 	"github.com/wgzhao/addax/internal/spi"
 )
 
 type writerParam struct {
 	rdbms.WriterParam
-	DriverClass      string `json:"driverClass"`
-	BridgeEndpoint   string `json:"bridgeEndpoint"`
-	AutoStartBridge  *bool  `json:"autoStartBridge"`
-	BridgeDriversDir string `json:"bridgeDriversDir"`
+	DriverClass      string           `json:"driverClass"`
+	BridgeEndpoint   string           `json:"bridgeEndpoint"`
+	AutoStartBridge  *config.FlexBool `json:"autoStartBridge"`
+	BridgeDriversDir string           `json:"bridgeDriversDir"`
 }
 
 type execRequest struct {
@@ -59,7 +60,7 @@ func (w *Writer) Init(raw json.RawMessage, _ string) error {
 	w.jdbcURL = jdbcURL
 	w.table = table
 	w.columns = w.param.Column
-	w.client = newBridgeClient(w.param.BridgeEndpoint, 0, defaultAutoStartConfig(w.param.AutoStartBridge, w.param.BridgeDriversDir))
+	w.client = newBridgeClient(w.param.BridgeEndpoint, 0, defaultAutoStartConfig(w.param.AutoStartBridge.BoolPtr(), w.param.BridgeDriversDir))
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := w.client.ensureRunning(ctx); err != nil {

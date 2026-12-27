@@ -12,6 +12,7 @@ import (
 	goredis "github.com/redis/go-redis/v9"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/config"
 	"github.com/wgzhao/addax/internal/spi"
 )
 
@@ -144,7 +145,7 @@ type readerParam struct {
 	Exclude      string          `json:"exclude"`
 	Match        string          `json:"match"`
 	BatchSize    int             `json:"batchSize"`
-	RedisCluster bool            `json:"redisCluster"`
+	RedisCluster config.FlexBool `json:"redisCluster"`
 	Timeout      int             `json:"timeout"`
 }
 
@@ -163,7 +164,7 @@ func (r *Reader) Init(raw json.RawMessage) error {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return fmt.Errorf("parse redisreader parameter: %w", err)
 	}
-	cfg, err := parseRedisTargets(p.URI, p.Host, p.Port, p.Username, p.Password, p.DB, p.RedisCluster, p.Timeout)
+	cfg, err := parseRedisTargets(p.URI, p.Host, p.Port, p.Username, p.Password, p.DB, p.RedisCluster.Bool(), p.Timeout)
 	if err != nil {
 		return fmt.Errorf("redisreader: %w", err)
 	}
@@ -366,8 +367,8 @@ type writerParam struct {
 	Username     string          `json:"username"`
 	Password     string          `json:"password"`
 	DB           int             `json:"db"`
-	RedisCluster bool            `json:"redisCluster"`
-	FlushDB      bool            `json:"flushDB"`
+	RedisCluster config.FlexBool `json:"redisCluster"`
+	FlushDB      config.FlexBool `json:"flushDB"`
 	BatchSize    int             `json:"batchSize"`
 	Timeout      int             `json:"timeout"`
 	WriteMode    string          `json:"writeMode"`
@@ -390,7 +391,7 @@ func (w *Writer) Init(raw json.RawMessage, _ string) error {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return fmt.Errorf("parse rediswriter parameter: %w", err)
 	}
-	cfg, err := parseRedisTargets(p.URI, p.Host, p.Port, p.Username, p.Password, p.DB, p.RedisCluster, p.Timeout)
+	cfg, err := parseRedisTargets(p.URI, p.Host, p.Port, p.Username, p.Password, p.DB, p.RedisCluster.Bool(), p.Timeout)
 	if err != nil {
 		return fmt.Errorf("rediswriter: %w", err)
 	}
@@ -409,7 +410,7 @@ func (w *Writer) Init(raw json.RawMessage, _ string) error {
 	}
 
 	w.cfg = cfg
-	w.flushDB = p.FlushDB
+	w.flushDB = p.FlushDB.Bool()
 	w.batchSize = batchSize
 	w.writeMode = mode
 	if p.Expire > 0 {

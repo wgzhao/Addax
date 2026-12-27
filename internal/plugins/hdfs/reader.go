@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/config"
 	"github.com/wgzhao/addax/internal/fileformat"
 	"github.com/wgzhao/addax/internal/spi"
 )
@@ -30,7 +31,7 @@ type readerRawParam struct {
 	HadoopConfig             map[string]string `json:"hadoopConfig"`
 	Username                 string            `json:"username"`
 	HadoopUser               string            `json:"hadoopUser"`
-	HaveKerberos             bool              `json:"haveKerberos"`
+	HaveKerberos             config.FlexBool   `json:"haveKerberos"`
 	KerberosKeytabFilePath   string            `json:"kerberosKeytabFilePath"`
 	KerberosPrincipal        string            `json:"kerberosPrincipal"`
 	KerberosKrb5ConfPath     string            `json:"kerberosKrb5ConfPath"`
@@ -39,7 +40,7 @@ type readerRawParam struct {
 	Path                     json.RawMessage   `json:"path"`
 	FileType                 string            `json:"fileType"`
 	FieldDelimiter           string            `json:"fieldDelimiter"`
-	SkipHeader               bool              `json:"skipHeader"`
+	SkipHeader               config.FlexBool   `json:"skipHeader"`
 	NullFormat               *string           `json:"nullFormat"`
 	Compress                 string            `json:"compress"`
 	DateFormat               string            `json:"dateFormat"`
@@ -99,7 +100,7 @@ func (r *Reader) Init(raw json.RawMessage) error {
 	if err != nil {
 		return fmt.Errorf("hdfsreader: %w", err)
 	}
-	if p.HaveKerberos {
+	if p.HaveKerberos.Bool() {
 		cfg.Kerberos.Enabled = true
 		cfg.Kerberos.KeytabPath = p.KerberosKeytabFilePath
 		cfg.Kerberos.Principal = p.KerberosPrincipal
@@ -136,7 +137,7 @@ func (r *Reader) Init(raw json.RawMessage) error {
 	if r.fieldDelimiter == "" {
 		r.fieldDelimiter = ","
 	}
-	r.skipHeader = p.SkipHeader
+	r.skipHeader = p.SkipHeader.Bool()
 	if p.NullFormat != nil {
 		r.nullFormat = *p.NullFormat
 		r.hasNullFormat = true

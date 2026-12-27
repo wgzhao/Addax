@@ -19,6 +19,7 @@ import (
 	"google.golang.org/api/option"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/config"
 	"github.com/wgzhao/addax/internal/spi"
 )
 
@@ -95,7 +96,7 @@ type readerParam struct {
 	CredentialsJSON    string          `json:"credentialsJson"`
 	Endpoint           string          `json:"endpoint"`
 	PageSize           int64           `json:"pageSize"`
-	UseLegacySQL       bool            `json:"useLegacySql"`
+	UseLegacySQL       config.FlexBool `json:"useLegacySql"`
 	MaximumBytesBilled int64           `json:"maximumBytesBilled"`
 }
 
@@ -159,7 +160,7 @@ func (r *Reader) Init(raw json.RawMessage) error {
 	r.where = strings.TrimSpace(p.Where)
 	r.querySQLs = querySQLs
 	r.pageSize = pageSize
-	r.useLegacySQL = p.UseLegacySQL
+	r.useLegacySQL = p.UseLegacySQL.Bool()
 	r.maximumBytesBilled = p.MaximumBytesBilled
 
 	// Determine schema field names for the bounded batch pool.
@@ -380,21 +381,21 @@ func formatBQValue(v bigquery.Value) string {
 }
 
 type writerParam struct {
-	ProjectID           string   `json:"projectId"`
-	Dataset             string   `json:"dataset"`
-	Table               string   `json:"table"`
-	Column              []string `json:"column"`
-	Location            string   `json:"location"`
-	CredentialsFile     string   `json:"credentialsFile"`
-	CredentialsJSON     string   `json:"credentialsJson"`
-	Endpoint            string   `json:"endpoint"`
-	WriteMode           string   `json:"writeMode"`
-	PreSQL              []string `json:"preSql"`
-	PostSQL             []string `json:"postSql"`
-	BatchSize           int      `json:"batchSize"`
-	BatchByteSize       int64    `json:"batchByteSize"`
-	MaxBadRecords       int64    `json:"maxBadRecords"`
-	IgnoreUnknownValues bool     `json:"ignoreUnknownValues"`
+	ProjectID           string          `json:"projectId"`
+	Dataset             string          `json:"dataset"`
+	Table               string          `json:"table"`
+	Column              []string        `json:"column"`
+	Location            string          `json:"location"`
+	CredentialsFile     string          `json:"credentialsFile"`
+	CredentialsJSON     string          `json:"credentialsJson"`
+	Endpoint            string          `json:"endpoint"`
+	WriteMode           string          `json:"writeMode"`
+	PreSQL              []string        `json:"preSql"`
+	PostSQL             []string        `json:"postSql"`
+	BatchSize           int             `json:"batchSize"`
+	BatchByteSize       int64           `json:"batchByteSize"`
+	MaxBadRecords       int64           `json:"maxBadRecords"`
+	IgnoreUnknownValues config.FlexBool `json:"ignoreUnknownValues"`
 }
 
 type Writer struct {
@@ -465,7 +466,7 @@ func (w *Writer) Init(raw json.RawMessage, _ string) error {
 	w.batchSize = batchSize
 	w.batchByteSize = batchByteSize
 	w.maxBadRecords = p.MaxBadRecords
-	w.ignoreUnknownValues = p.IgnoreUnknownValues
+	w.ignoreUnknownValues = p.IgnoreUnknownValues.Bool()
 	return nil
 }
 

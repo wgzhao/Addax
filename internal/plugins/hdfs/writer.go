@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/config"
 	"github.com/wgzhao/addax/internal/fileformat"
 	"github.com/wgzhao/addax/internal/spi"
 )
@@ -30,7 +31,7 @@ type writerRawParam struct {
 	HadoopConfig             map[string]string       `json:"hadoopConfig"`
 	Username                 string                  `json:"username"`
 	HadoopUser               string                  `json:"hadoopUser"`
-	HaveKerberos             bool                    `json:"haveKerberos"`
+	HaveKerberos             config.FlexBool         `json:"haveKerberos"`
 	KerberosKeytabFilePath   string                  `json:"kerberosKeytabFilePath"`
 	KerberosPrincipal        string                  `json:"kerberosPrincipal"`
 	KerberosKrb5ConfPath     string                  `json:"kerberosKrb5ConfPath"`
@@ -100,7 +101,7 @@ func (w *Writer) Init(raw json.RawMessage, jobID string) error {
 	if err != nil {
 		return fmt.Errorf("hdfswriter: %w", err)
 	}
-	if p.HaveKerberos {
+	if p.HaveKerberos.Bool() {
 		cfg.Kerberos.Enabled = true
 		cfg.Kerberos.KeytabPath = p.KerberosKeytabFilePath
 		cfg.Kerberos.Principal = p.KerberosPrincipal

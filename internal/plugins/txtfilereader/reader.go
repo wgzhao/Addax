@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/wgzhao/addax/internal/columnar"
+	"github.com/wgzhao/addax/internal/config"
 	"github.com/wgzhao/addax/internal/fileformat"
 	"github.com/wgzhao/addax/internal/spi"
 )
@@ -31,7 +32,7 @@ type rawParam struct {
 	Path           json.RawMessage   `json:"path"`
 	Encoding       string            `json:"encoding"`
 	FieldDelimiter string            `json:"fieldDelimiter"`
-	SkipHeader     bool              `json:"skipHeader"`
+	SkipHeader     config.FlexBool   `json:"skipHeader"`
 	NullFormat     *string           `json:"nullFormat"`
 	Compress       string            `json:"compress"`
 	FileFormat     string            `json:"fileFormat"`
@@ -104,7 +105,7 @@ func (r *Reader) Init(raw json.RawMessage) error {
 	if r.fieldDelimiter == "" {
 		r.fieldDelimiter = ","
 	}
-	r.skipHeader = p.SkipHeader
+	r.skipHeader = p.SkipHeader.Bool()
 	if p.NullFormat != nil {
 		r.nullFormat = *p.NullFormat
 		r.hasNullFormat = true
