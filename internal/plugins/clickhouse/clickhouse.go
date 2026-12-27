@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 
 	_ "github.com/ClickHouse/clickhouse-go/v2"
@@ -218,6 +219,17 @@ func (d *Dialect) WriteBatchFast(
 	cols []string,
 	batch *columnar.Batch,
 ) error {
+	return d.writeBatchWithTypes(ctx, db, table, cols, nil, batch)
+}
+
+func (d *Dialect) writeBatchWithTypes(
+	ctx context.Context,
+	db *sql.DB,
+	table string,
+	cols []string,
+	colTypes []string,
+	batch *columnar.Batch,
+) error {
 	quotedCols := make([]string, len(cols))
 	for i, c := range cols {
 		quotedCols[i] = d.QuoteIdent(c)
@@ -239,7 +251,11 @@ func (d *Dialect) WriteBatchFast(
 	args := make([]any, numCols)
 	for row := range batch.NumRows {
 		for col := range numCols {
-			args[col] = rdbms.ExtractRowValue(&batch.Columns[col], row)
+			val := rdbms.ExtractRowValue(&batch.Columns[col], row)
+			if col < len(colTypes) && colTypes[col] != "" {
+				val = coerceClickHouseValue(val, colTypes[col])
+			}
+			args[col] = val
 		}
 		if _, err := stmt.ExecContext(ctx, args...); err != nil {
 			_ = tx.Rollback()
@@ -251,6 +267,31 @@ func (d *Dialect) WriteBatchFast(
 		return fmt.Errorf("clickhouse commit batch (%d rows): %w", batch.NumRows, err)
 	}
 	return nil
+}
+
+// coerceClickHouseValue converts numeric Go values to decimal strings when the
+// destination ClickHouse column is Decimal*, because clickhouse-go/v2 rejects
+// raw float64/int64 arguments for Decimal columns.
+func coerceClickHouseValue(val any, chType string) any {
+	if val == nil {
+		return nil
+	}
+	base := strings.ToUpper(unwrapClickHouseType(chType))
+	if !strings.HasPrefix(base, "DECIMAL") {
+		return val
+	}
+	switch v := val.(type) {
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	case float32:
+		return strconv.FormatFloat(float64(v), 'f', -1, 32)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case int:
+		return strconv.Itoa(v)
+	default:
+		return val
+	}
 }
 
 type describedColumn struct {

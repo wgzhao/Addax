@@ -256,3 +256,21 @@ func TestDescribeSchemaDiscoveryAndPreSQLOrder(t *testing.T) {
 		t.Fatalf("unexpected mapped types: %+v", rd.Schema().Fields)
 	}
 }
+
+func TestCoerceClickHouseValueDecimal(t *testing.T) {
+	if got := coerceClickHouseValue(12.34, "Decimal(10, 2)"); got != "12.34" {
+		t.Fatalf("float64 -> Decimal: got %#v, want \"12.34\"", got)
+	}
+	if got := coerceClickHouseValue(0.0, "Nullable(Decimal(10, 2))"); got != "0" {
+		t.Fatalf("float64 -> Nullable(Decimal): got %#v, want \"0\"", got)
+	}
+	if got := coerceClickHouseValue(int64(42), "Decimal64(2)"); got != "42" {
+		t.Fatalf("int64 -> Decimal64: got %#v, want \"42\"", got)
+	}
+	if got := coerceClickHouseValue(12.34, "Float64"); got != 12.34 {
+		t.Fatalf("float64 -> Float64 should stay float64, got %#v", got)
+	}
+	if got := coerceClickHouseValue(nil, "Nullable(Decimal(10, 2))"); got != nil {
+		t.Fatalf("nil should stay nil, got %#v", got)
+	}
+}

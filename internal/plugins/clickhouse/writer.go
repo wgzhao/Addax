@@ -21,6 +21,7 @@ type Writer struct {
 	param      rdbms.WriterParam
 	table      string
 	columns    []string
+	colTypes   []string
 	db         *sql.DB
 }
 
@@ -99,21 +100,30 @@ func (w *Writer) Prepare(ctx context.Context, _ *columnar.Schema) error {
 }
 
 func (w *Writer) resolveColumns(ctx context.Context) error {
+	describeSQL := fmt.Sprintf("DESCRIBE TABLE %s", w.dialect.QuoteIdent(w.table))
+	described, descErr := describeColumns(ctx, w.db, describeSQL)
+	typeByName := make(map[string]string, len(described))
+	for _, c := range described {
+		typeByName[strings.ToLower(strings.TrimSpace(c.Name))] = c.Type
+	}
+
 	if len(w.param.Column) > 0 && !(len(w.param.Column) == 1 && strings.TrimSpace(w.param.Column[0]) == "*") {
 		w.columns = make([]string, len(w.param.Column))
+		w.colTypes = make([]string, len(w.param.Column))
 		for i, c := range w.param.Column {
-			w.columns[i] = strings.Trim(strings.TrimSpace(c), "`")
+			name := strings.Trim(strings.TrimSpace(c), "`")
+			w.columns[i] = name
+			w.colTypes[i] = typeByName[strings.ToLower(name)]
 		}
 		return nil
 	}
 
-	describeSQL := fmt.Sprintf("DESCRIBE TABLE %s", w.dialect.QuoteIdent(w.table))
-	described, err := describeColumns(ctx, w.db, describeSQL)
-	if err != nil {
-		return fmt.Errorf("clickhouse writer resolve target columns (%s): %w", describeSQL, err)
+	if descErr != nil {
+		return fmt.Errorf("clickhouse writer resolve target columns (%s): %w", describeSQL, descErr)
 	}
 
 	cols := make([]string, 0, len(described))
+	colTypes := make([]string, 0, len(described))
 	for _, c := range described {
 		// MATERIALIZED and ALIAS columns cannot be listed in INSERT statements.
 		dt := strings.ToUpper(strings.TrimSpace(c.DefaultType))
@@ -121,11 +131,13 @@ func (w *Writer) resolveColumns(ctx context.Context) error {
 			continue
 		}
 		cols = append(cols, c.Name)
+		colTypes = append(colTypes, c.Type)
 	}
 	if len(cols) == 0 {
 		return fmt.Errorf("clickhouse writer: target table %q has no insertable columns", w.table)
 	}
 	w.columns = cols
+	w.colTypes = colTypes
 	return nil
 }
 
@@ -166,7 +178,7 @@ func (s *splitWriter) WriteBatch(ctx context.Context, batch *columnar.Batch) err
 		return fmt.Errorf("clickhouse writer: reader has %d columns, writer expects %d",
 			len(batch.Columns), len(s.parent.columns))
 	}
-	return s.parent.dialect.WriteBatchFast(ctx, s.parent.db, s.parent.table, s.parent.columns, batch)
+	return s.parent.dialect.writeBatchWithTypes(ctx, s.parent.db, s.parent.table, s.parent.columns, s.parent.colTypes, batch)
 }
 
 func (s *splitWriter) Commit(_ context.Context) error { return nil }
