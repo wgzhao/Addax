@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"io"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -272,5 +273,33 @@ func TestCoerceClickHouseValueDecimal(t *testing.T) {
 	}
 	if got := coerceClickHouseValue(nil, "Nullable(Decimal(10, 2))"); got != nil {
 		t.Fatalf("nil should stay nil, got %#v", got)
+	}
+}
+
+type stubFixedDecimal struct{ s string }
+
+func (d stubFixedDecimal) StringFixed(places int32) string {
+	return d.s + ":" + strconv.Itoa(int(places))
+}
+
+func TestParseClickHouseDecimalScaleAndReadFormatting(t *testing.T) {
+	cases := map[string]int32{
+		"Decimal(10, 2)":           2,
+		"Nullable(Decimal(18, 4))": 4,
+		"Decimal64(3)":             3,
+		"Nullable(Decimal128(0))":  0,
+		"Float64":                  -1,
+		"String":                   -1,
+	}
+	for typ, want := range cases {
+		if got := parseClickHouseDecimalScale(typ); got != want {
+			t.Errorf("parseClickHouseDecimalScale(%q) = %d, want %d", typ, got, want)
+		}
+	}
+
+	cv := columnar.NewColumnVector(columnar.TypeString, 2)
+	appendClickHouseValue(&cv, stubFixedDecimal{s: "0"}, 2)
+	if got := string(cv.BytesAt(0)); got != "0:2" {
+		t.Fatalf("expected StringFixed(2) to be called, got %q", got)
 	}
 }

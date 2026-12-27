@@ -24,12 +24,13 @@ type readerSplitPayload struct {
 // It uses DESCRIBE for schema discovery so empty result sets over ClickHouse's
 // HTTP protocol still yield full column metadata.
 type Reader struct {
-	dialect    *Dialect
-	driverName string
-	param      rdbms.ReaderParam
-	db         *sql.DB
-	schema     *columnar.Schema
-	selects    []string
+	dialect       *Dialect
+	driverName    string
+	param         rdbms.ReaderParam
+	db            *sql.DB
+	schema        *columnar.Schema
+	selects       []string
+	decimalScales []int32 // >= 0 for Decimal* columns, -1 otherwise
 }
 
 func NewReader() *Reader {
@@ -127,13 +128,16 @@ func (r *Reader) discoverSchema(ctx context.Context) error {
 	}
 
 	fields := make([]columnar.Field, len(described))
+	scales := make([]int32, len(described))
 	for i, c := range described {
 		fields[i] = columnar.Field{
 			Name: c.Name,
 			Type: r.dialect.MapSQLType(c.Type),
 		}
+		scales[i] = parseClickHouseDecimalScale(c.Type)
 	}
 	r.schema = &columnar.Schema{Fields: fields}
+	r.decimalScales = scales
 	return nil
 }
 
@@ -299,7 +303,11 @@ func (r *Reader) ReadSplit(
 		}
 
 		for i := range numCols {
-			appendClickHouseValue(&batch.Columns[i], rawVals[i])
+			scale := int32(-1)
+			if i < len(r.decimalScales) {
+				scale = r.decimalScales[i]
+			}
+			appendClickHouseValue(&batch.Columns[i], rawVals[i], scale)
 		}
 		batch.NumRows++
 
@@ -340,7 +348,7 @@ func derefValue(val any) any {
 	return rv.Interface()
 }
 
-func appendClickHouseValue(cv *columnar.ColumnVector, val any) {
+func appendClickHouseValue(cv *columnar.ColumnVector, val any, decimalScale int32) {
 	val = derefValue(val)
 	if val == nil {
 		cv.AppendNull()
@@ -468,6 +476,12 @@ func appendClickHouseValue(cv *columnar.ColumnVector, val any) {
 		}
 
 	default:
+		if decimalScale >= 0 {
+			if dec, ok := val.(interface{ StringFixed(int32) string }); ok {
+				cv.AppendString(dec.StringFixed(decimalScale))
+				return
+			}
+		}
 		switch v := val.(type) {
 		case string:
 			cv.AppendString(v)
@@ -479,6 +493,34 @@ func appendClickHouseValue(cv *columnar.ColumnVector, val any) {
 			cv.AppendString(fmt.Sprint(v))
 		}
 	}
+}
+
+// parseClickHouseDecimalScale extracts the fixed scale from ClickHouse Decimal
+// types (e.g. "Decimal(10, 2)" -> 2, "Nullable(Decimal64(4))" -> 4). Returns -1
+// for non-decimal types.
+func parseClickHouseDecimalScale(chType string) int32 {
+	t := strings.ToUpper(unwrapClickHouseType(chType))
+	idx := strings.IndexByte(t, '(')
+	if idx <= 0 || !strings.HasSuffix(t, ")") {
+		return -1
+	}
+	base := strings.TrimSpace(t[:idx])
+	args := strings.TrimSpace(t[idx+1 : len(t)-1])
+	switch base {
+	case "DECIMAL":
+		parts := strings.Split(args, ",")
+		if len(parts) != 2 {
+			return -1
+		}
+		if s, err := strconv.Atoi(strings.TrimSpace(parts[1])); err == nil && s >= 0 {
+			return int32(s)
+		}
+	case "DECIMAL32", "DECIMAL64", "DECIMAL128", "DECIMAL256":
+		if s, err := strconv.Atoi(strings.TrimSpace(args)); err == nil && s >= 0 {
+			return int32(s)
+		}
+	}
+	return -1
 }
 
 func parseFlexibleTime(s string) (time.Time, error) {
