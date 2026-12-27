@@ -50,6 +50,8 @@ import java.util.logging.Logger;
 public final class AddaxJdbcBridge {
 
     private static volatile BoundedJdbcPool pool;
+    private static volatile ClassLoader driverClassLoader = AddaxJdbcBridge.class.getClassLoader();
+    private static final ConcurrentHashMap<String, Boolean> registeredDrivers = new ConcurrentHashMap<>();
     private static final AtomicInteger inflightRequests = new AtomicInteger(0);
     private static final AtomicLong lastActivityNanos = new AtomicLong(System.nanoTime());
 
@@ -168,8 +170,31 @@ public final class AddaxJdbcBridge {
             urls[i] = jars[i].toURI().toURL();
         }
         URLClassLoader cl = new URLClassLoader(urls, AddaxJdbcBridge.class.getClassLoader());
+        driverClassLoader = cl;
         for (Driver d : ServiceLoader.load(Driver.class, cl)) {
             DriverManager.registerDriver(new DriverShim(d));
+            registeredDrivers.put(d.getClass().getName(), Boolean.TRUE);
+        }
+    }
+
+    private static void ensureDriverLoaded(String driverClass) throws Exception {
+        if (driverClass == null || driverClass.isBlank()) {
+            return;
+        }
+        if (registeredDrivers.containsKey(driverClass)) {
+            return;
+        }
+        // Load from the dynamic drivers classloader and register via DriverShim so
+        // DriverManager accepts drivers loaded outside the application classloader.
+        Class<?> cls = Class.forName(driverClass, true, driverClassLoader);
+        if (Driver.class.isAssignableFrom(cls)) {
+            synchronized (registeredDrivers) {
+                if (!registeredDrivers.containsKey(driverClass)) {
+                    Driver d = (Driver) cls.getDeclaredConstructor().newInstance();
+                    DriverManager.registerDriver(new DriverShim(d));
+                    registeredDrivers.put(driverClass, Boolean.TRUE);
+                }
+            }
         }
     }
 
@@ -182,10 +207,15 @@ public final class AddaxJdbcBridge {
             String pass = jsonStr(body, "password");
             String table = jsonStr(body, "table");
             String querySql = jsonStr(body, "querySql");
+            List<String> columns = jsonStringArray(body, "column");
 
+            String selectCols = "*";
+            if (!columns.isEmpty() && !(columns.size() == 1 && "*".equals(columns.get(0).trim()))) {
+                selectCols = String.join(", ", columns);
+            }
             String probeSql = (querySql != null && !querySql.isBlank())
                     ? "SELECT * FROM (" + querySql + ") _addax_p WHERE 1=0"
-                    : "SELECT * FROM " + table + " WHERE 1=0";
+                    : "SELECT " + selectCols + " FROM " + table + " WHERE 1=0";
 
             StringBuilder sb = new StringBuilder("{\"schema\":[");
             try (PooledConnection lease = pool.borrow(jdbcUrl, driverClass, user, pass);
@@ -415,9 +445,7 @@ public final class AddaxJdbcBridge {
 
                 Connection conn = takeValidIdle(sub);
                 if (conn == null) {
-                    if (driverClass != null && !driverClass.isBlank()) {
-                        Class.forName(driverClass);
-                    }
+                    ensureDriverLoaded(driverClass);
                     conn = DriverManager.getConnection(jdbcUrl, user, pass);
                 }
                 activeConns.incrementAndGet();
