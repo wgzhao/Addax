@@ -2,8 +2,10 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
 import java.io.BufferedWriter;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.net.InetSocketAddress;
@@ -42,7 +44,7 @@ import java.util.logging.Logger;
  * Shared resident JVM daemon for Addax Go Engine long-tail JDBC sources
  * (DM, Kingbase, DB2, Sybase, OceanBase, HBase/Phoenix, SAP HANA, etc.).
  *
- * Zero external dependencies: compiles and runs with plain JDK 17+.
+ * Zero external dependencies: compiles with `--release 8` and runs on any JRE 8+.
  * Drop vendor JDBC driver JARs into --drivers-dir and start once (or let Addax
  * auto-start it on demand); dozens of concurrent `addax` Go processes share
  * this single JVM with per-datasource bounded connection pooling and throttling.
@@ -67,15 +69,32 @@ public final class AddaxJdbcBridge {
 
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
-                case "--host" -> host = args[++i];
-                case "--port" -> port = Integer.parseInt(args[++i]);
-                case "--drivers-dir" -> driversDir = args[++i];
-                case "--max-pool-size" -> maxPoolSize = Integer.parseInt(args[++i]);
-                case "--max-total-conns" -> maxTotalConns = Integer.parseInt(args[++i]);
-                case "--acquire-timeout-ms" -> acquireTimeoutMs = Long.parseLong(args[++i]);
-                case "--idle-timeout-sec" -> idleTimeoutSec = Long.parseLong(args[++i]);
-                case "--idle-exit-sec" -> idleExitSec = Long.parseLong(args[++i]);
-                default -> { }
+                case "--host":
+                    host = args[++i];
+                    break;
+                case "--port":
+                    port = Integer.parseInt(args[++i]);
+                    break;
+                case "--drivers-dir":
+                    driversDir = args[++i];
+                    break;
+                case "--max-pool-size":
+                    maxPoolSize = Integer.parseInt(args[++i]);
+                    break;
+                case "--max-total-conns":
+                    maxTotalConns = Integer.parseInt(args[++i]);
+                    break;
+                case "--acquire-timeout-ms":
+                    acquireTimeoutMs = Long.parseLong(args[++i]);
+                    break;
+                case "--idle-timeout-sec":
+                    idleTimeoutSec = Long.parseLong(args[++i]);
+                    break;
+                case "--idle-exit-sec":
+                    idleExitSec = Long.parseLong(args[++i]);
+                    break;
+                default:
+                    break;
             }
         }
 
@@ -177,8 +196,22 @@ public final class AddaxJdbcBridge {
         }
     }
 
+    private static boolean isBlank(String s) {
+        return s == null || s.trim().isEmpty();
+    }
+
+    private static String readAllUtf8(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = in.read(buf)) != -1) {
+            out.write(buf, 0, n);
+        }
+        return new String(out.toByteArray(), StandardCharsets.UTF_8);
+    }
+
     private static void ensureDriverLoaded(String driverClass) throws Exception {
-        if (driverClass == null || driverClass.isBlank()) {
+        if (isBlank(driverClass)) {
             return;
         }
         if (registeredDrivers.containsKey(driverClass)) {
@@ -200,7 +233,7 @@ public final class AddaxJdbcBridge {
 
     private static void handleProbe(HttpExchange ex) throws IOException {
         try {
-            String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            String body = readAllUtf8(ex.getRequestBody());
             String jdbcUrl = jsonStr(body, "jdbcUrl");
             String driverClass = jsonStr(body, "driverClass");
             String user = jsonStr(body, "username");
@@ -213,7 +246,7 @@ public final class AddaxJdbcBridge {
             if (!columns.isEmpty() && !(columns.size() == 1 && "*".equals(columns.get(0).trim()))) {
                 selectCols = String.join(", ", columns);
             }
-            String probeSql = (querySql != null && !querySql.isBlank())
+            String probeSql = !isBlank(querySql)
                     ? "SELECT * FROM (" + querySql + ") _addax_p WHERE 1=0"
                     : "SELECT " + selectCols + " FROM " + table + " WHERE 1=0";
 
@@ -241,7 +274,7 @@ public final class AddaxJdbcBridge {
     private static void handleRead(HttpExchange ex) throws IOException {
         boolean headersSent = false;
         try {
-            String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            String body = readAllUtf8(ex.getRequestBody());
             String jdbcUrl = jsonStr(body, "jdbcUrl");
             String driverClass = jsonStr(body, "driverClass");
             String user = jsonStr(body, "username");
@@ -281,7 +314,7 @@ public final class AddaxJdbcBridge {
 
     private static void handleExec(HttpExchange ex) throws IOException {
         try {
-            String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            String body = readAllUtf8(ex.getRequestBody());
             String jdbcUrl = jsonStr(body, "jdbcUrl");
             String driverClass = jsonStr(body, "driverClass");
             String user = jsonStr(body, "username");
@@ -291,7 +324,7 @@ public final class AddaxJdbcBridge {
             try (PooledConnection lease = pool.borrow(jdbcUrl, driverClass, user, pass);
                  Statement st = lease.conn().createStatement()) {
                 for (String s : sqls) {
-                    if (s != null && !s.isBlank()) {
+                    if (!isBlank(s)) {
                         st.execute(s);
                     }
                 }
@@ -306,7 +339,7 @@ public final class AddaxJdbcBridge {
 
     private static void handleWrite(HttpExchange ex) throws IOException {
         try {
-            String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            String body = readAllUtf8(ex.getRequestBody());
             String jdbcUrl = jsonStr(body, "jdbcUrl");
             String driverClass = jsonStr(body, "driverClass");
             String user = jsonStr(body, "username");
@@ -359,7 +392,32 @@ public final class AddaxJdbcBridge {
         PoolExhaustedException(String msg) { super(msg); }
     }
 
-    private record PoolKey(String jdbcUrl, String driverClass, String username) {}
+    private static final class PoolKey {
+        final String jdbcUrl;
+        final String driverClass;
+        final String username;
+
+        PoolKey(String jdbcUrl, String driverClass, String username) {
+            this.jdbcUrl = jdbcUrl;
+            this.driverClass = driverClass;
+            this.username = username;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof PoolKey)) return false;
+            PoolKey that = (PoolKey) o;
+            return Objects.equals(jdbcUrl, that.jdbcUrl)
+                    && Objects.equals(driverClass, that.driverClass)
+                    && Objects.equals(username, that.username);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(jdbcUrl, driverClass, username);
+        }
+    }
 
     private static final class IdleEntry {
         final Connection conn;
@@ -547,16 +605,33 @@ public final class AddaxJdbcBridge {
     }
 
     private static String mapSqlType(int sqlType) {
-        return switch (sqlType) {
-            case Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT -> "long";
-            case Types.FLOAT, Types.REAL, Types.DOUBLE -> "double";
-            case Types.BOOLEAN, Types.BIT -> "bool";
-            case Types.DATE -> "date";
-            case Types.TIMESTAMP -> "timestamp";
-            case Types.TIMESTAMP_WITH_TIMEZONE -> "timestamptz";
-            case Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY, Types.BLOB -> "bytes";
-            default -> "string";
-        };
+        switch (sqlType) {
+            case Types.TINYINT:
+            case Types.SMALLINT:
+            case Types.INTEGER:
+            case Types.BIGINT:
+                return "long";
+            case Types.FLOAT:
+            case Types.REAL:
+            case Types.DOUBLE:
+                return "double";
+            case Types.BOOLEAN:
+            case Types.BIT:
+                return "bool";
+            case Types.DATE:
+                return "date";
+            case Types.TIMESTAMP:
+                return "timestamp";
+            case Types.TIMESTAMP_WITH_TIMEZONE:
+                return "timestamptz";
+            case Types.BINARY:
+            case Types.VARBINARY:
+            case Types.LONGVARBINARY:
+            case Types.BLOB:
+                return "bytes";
+            default:
+                return "string";
+        }
     }
 
     private static void respond(HttpExchange ex, int status, String msg) throws IOException {
@@ -579,12 +654,24 @@ public final class AddaxJdbcBridge {
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
             switch (c) {
-                case '"' -> sb.append("\\\"");
-                case '\\' -> sb.append("\\\\");
-                case '\n' -> sb.append("\\n");
-                case '\r' -> sb.append("\\r");
-                case '\t' -> sb.append("\\t");
-                default -> sb.append(c);
+                case '"':
+                    sb.append("\\\"");
+                    break;
+                case '\\':
+                    sb.append("\\\\");
+                    break;
+                case '\n':
+                    sb.append("\\n");
+                    break;
+                case '\r':
+                    sb.append("\\r");
+                    break;
+                case '\t':
+                    sb.append("\\t");
+                    break;
+                default:
+                    sb.append(c);
+                    break;
             }
         }
         return sb.append('"').toString();
@@ -726,7 +813,13 @@ public final class AddaxJdbcBridge {
         }
     }
 
-    private record DriverShim(Driver delegate) implements Driver {
+    private static final class DriverShim implements Driver {
+        private final Driver delegate;
+
+        DriverShim(Driver delegate) {
+            this.delegate = delegate;
+        }
+
         @Override public Connection connect(String u, Properties p) throws SQLException { return delegate.connect(u, p); }
         @Override public boolean acceptsURL(String u) throws SQLException { return delegate.acceptsURL(u); }
         @Override public DriverPropertyInfo[] getPropertyInfo(String u, Properties p) throws SQLException { return delegate.getPropertyInfo(u, p); }
