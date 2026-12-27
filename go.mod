@@ -13,7 +13,7 @@ require (
 	github.com/colinmarc/hdfs/v2 v2.13.0
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/gocql/gocql v1.7.0
-	github.com/golang/snappy v0.0.4
+	github.com/golang/snappy v1.0.0
 	github.com/influxdata/influxdb-client-go/v2 v2.14.0
 	github.com/jackc/pgx/v5 v5.14.0
 	github.com/jcmturner/gokrb5/v8 v8.4.4
@@ -30,7 +30,7 @@ require (
 	github.com/wgzhao/hive-go v0.8.1
 	github.com/wgzhao/orc-go v0.2.1
 	github.com/xuri/excelize/v2 v2.11.1
-	go.mongodb.org/mongo-driver/v2 v2.11.0
+	go.mongodb.org/mongo-driver/v2 v2.5.0
 	golang.org/x/crypto v0.62.0
 	google.golang.org/api v0.319.0
 	gopkg.in/inf.v0 v0.9.1
@@ -138,3 +138,7 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )
+
+// Pin mongo-driver/v2 to v2.3.1 to preserve MongoDB 4.0 (wire version 7) compatibility.
+// v2.4+ dropped 4.0, v2.9+ dropped 4.2, and paulmach/orb transitively pulls v2.5.0.
+replace go.mongodb.org/mongo-driver/v2 => go.mongodb.org/mongo-driver/v2 v2.3.1
