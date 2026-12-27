@@ -54,3 +54,31 @@ func TestOpenJobLogFileDefaultName(t *testing.T) {
 		t.Fatalf("unexpected default log file name %q", base)
 	}
 }
+
+func TestOpenJobLogFileTruncatesExisting(t *testing.T) {
+	dir := t.TempDir()
+	name := "rerun.log"
+	target := filepath.Join(dir, name)
+	if err := os.WriteFile(target, []byte("previous run output\n"), 0o644); err != nil {
+		t.Fatalf("seed existing log: %v", err)
+	}
+
+	f, _, err := openJobLogFile(dir, name, "/tmp/job.json", false)
+	if err != nil {
+		t.Fatalf("openJobLogFile failed: %v", err)
+	}
+	if _, err := f.WriteString("current run\n"); err != nil {
+		t.Fatalf("write new log: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close log: %v", err)
+	}
+
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	if string(got) != "current run\n" {
+		t.Fatalf("log content = %q, want %q", string(got), "current run\n")
+	}
+}

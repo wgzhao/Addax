@@ -43,7 +43,7 @@ func openJobLogFile(explicitDir, explicitFileName, jobPath string, disable bool)
 		return nil, "", fmt.Errorf("create log dir %s: %w", filepath.Dir(fullPath), err)
 	}
 
-	f, err := os.OpenFile(fullPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(fullPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
 		return nil, "", fmt.Errorf("open log file %s: %w", fullPath, err)
 	}
