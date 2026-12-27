@@ -46,4 +46,10 @@ func TestRedactedJSON(t *testing.T) {
 	if !strings.Contains(out, `"username": "root"`) || !strings.Contains(out, `"orders"`) {
 		t.Fatalf("non-sensitive fields should remain intact:\n%s", out)
 	}
+	if strings.Contains(out, `\u0026`) {
+		t.Fatalf("RedactedJSON should not HTML-escape '&' as \\u0026:\n%s", out)
+	}
+	if !strings.Contains(out, "&sslmode=disable") {
+		t.Fatalf("expected literal '&' in jdbcUrl:\n%s", out)
+	}
 }

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/url"
 	"strings"
@@ -37,11 +38,14 @@ func RedactedJSON(cfg *JobConfig) string {
 		return "{}"
 	}
 	sanitized := redactValue("", generic)
-	out, err := json.MarshalIndent(sanitized, "", "  ")
-	if err != nil {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(sanitized); err != nil {
 		return "{}"
 	}
-	return string(out)
+	return strings.TrimRight(buf.String(), "\n")
 }
 
 func redactValue(key string, val any) any {
