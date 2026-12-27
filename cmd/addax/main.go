@@ -184,6 +184,9 @@ func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
 	}
 
 	if strings.TrimSpace(logLevelStr) == "" {
+		logLevelStr = strings.TrimSpace(vars["loglevel"])
+	}
+	if strings.TrimSpace(logLevelStr) == "" {
 		logLevelStr = os.Getenv("ADDAX_LOG_LEVEL")
 	}
 	logLevel, err := engine.ParseLogLevel(logLevelStr)
@@ -193,8 +196,13 @@ func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
 	}
 
 	logOut := stderr
-	explicitLogDir := strings.TrimSpace(*logDir) != ""
-	logFile, logPath, logErr := openJobLogFile(*logDir, jobPath, *noLogFile)
+	effectiveLogDir := strings.TrimSpace(*logDir)
+	if effectiveLogDir == "" {
+		effectiveLogDir = strings.TrimSpace(vars["addax.log"])
+	}
+	explicitLogDir := effectiveLogDir != ""
+	explicitLogFile := strings.TrimSpace(vars["log.file.name"])
+	logFile, logPath, logErr := openJobLogFile(effectiveLogDir, explicitLogFile, jobPath, *noLogFile)
 	if logErr != nil {
 		if explicitLogDir {
 			fmt.Fprintf(stderr, "ERROR: %v\n", logErr)

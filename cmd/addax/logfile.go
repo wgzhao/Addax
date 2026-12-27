@@ -9,27 +9,40 @@ import (
 )
 
 // openJobLogFile creates a per-run log file under the resolved log directory.
+// When explicitFileName is provided (e.g. via -Dlog.file.name=...), it is used
+// directly instead of generating an auto-timestamped file name.
 // Returns (nil, "", nil) when file logging is explicitly disabled.
-func openJobLogFile(explicitDir, jobPath string, disable bool) (*os.File, string, error) {
+func openJobLogFile(explicitDir, explicitFileName, jobPath string, disable bool) (*os.File, string, error) {
 	if disable {
 		return nil, "", nil
 	}
-	dir := strings.TrimSpace(explicitDir)
-	if dir == "" {
-		dir = strings.TrimSpace(os.Getenv("ADDAX_LOG_DIR"))
-	}
-	if strings.EqualFold(dir, "none") || strings.EqualFold(dir, "off") {
-		return nil, "", nil
-	}
-	if dir == "" {
-		dir = resolveDefaultLogDir()
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, "", fmt.Errorf("create log dir %s: %w", dir, err)
+
+	explicitFileName = strings.TrimSpace(explicitFileName)
+	var fullPath string
+	if explicitFileName != "" && filepath.IsAbs(explicitFileName) {
+		fullPath = explicitFileName
+	} else {
+		dir := strings.TrimSpace(explicitDir)
+		if dir == "" {
+			dir = strings.TrimSpace(os.Getenv("ADDAX_LOG_DIR"))
+		}
+		if strings.EqualFold(dir, "none") || strings.EqualFold(dir, "off") {
+			return nil, "", nil
+		}
+		if dir == "" {
+			dir = resolveDefaultLogDir()
+		}
+		name := explicitFileName
+		if name == "" {
+			name = buildLogFileName(jobPath, time.Now(), os.Getpid())
+		}
+		fullPath = filepath.Join(dir, name)
 	}
 
-	name := buildLogFileName(jobPath, time.Now(), os.Getpid())
-	fullPath := filepath.Join(dir, name)
+	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+		return nil, "", fmt.Errorf("create log dir %s: %w", filepath.Dir(fullPath), err)
+	}
+
 	f, err := os.OpenFile(fullPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return nil, "", fmt.Errorf("open log file %s: %w", fullPath, err)
