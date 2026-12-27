@@ -278,7 +278,12 @@ func formatBSONValue(v any) string {
 	case int:
 		return strconv.Itoa(val)
 	case float64:
-		return strconv.FormatFloat(val, 'f', -1, 64)
+		s := strconv.FormatFloat(val, 'f', -1, 64)
+		// Match Java Double.toString() so whole numbers render as "0.0" rather than "0".
+		if !strings.ContainsAny(s, ".eE") {
+			s += ".0"
+		}
+		return s
 	case bool:
 		return strconv.FormatBool(val)
 	case bson.DateTime:
@@ -300,11 +305,20 @@ func formatBSONValue(v any) string {
 	case bson.Binary:
 		return hex.EncodeToString(val.Data)
 	case bson.A:
-		b, err := json.Marshal(val)
-		if err != nil {
-			return fmt.Sprintf("%v", val)
+		if len(val) == 0 {
+			return "[]"
 		}
-		return string(b)
+		parts := make([]string, len(val))
+		for i, elem := range val {
+			b, err := json.Marshal(elem)
+			if err != nil {
+				parts[i] = fmt.Sprintf("%v", elem)
+			} else {
+				parts[i] = string(b)
+			}
+		}
+		// Match Java JSON/List formatting (", " between elements).
+		return "[" + strings.Join(parts, ", ") + "]"
 	default:
 		if ext, err := bson.MarshalExtJSON(bson.M{"v": val}, false, false); err == nil {
 			var wrap map[string]json.RawMessage

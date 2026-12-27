@@ -326,7 +326,12 @@ func (w *Writer) buildRowDoc(batch *columnar.Batch, row int) (bson.M, error) {
 	for i, colCfg := range w.columns {
 		cv := &batch.Columns[i]
 		if cv.IsNull(row) {
-			setNestedValue(doc, colCfg.Name, nil)
+			// Match Java mongodbwriter behavior: null input for an array column writes an empty array.
+			if strings.EqualFold(strings.TrimSpace(colCfg.Type), "array") {
+				setNestedValue(doc, colCfg.Name, bson.A{})
+			} else {
+				setNestedValue(doc, colCfg.Name, nil)
+			}
 			continue
 		}
 		val, err := convertToBSON(cv, row, colCfg)

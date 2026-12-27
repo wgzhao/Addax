@@ -119,3 +119,47 @@ func TestMongoWriteModeValidation(t *testing.T) {
 		t.Fatalf("unexpected parsed merge mode: %+v err=%v", m, err)
 	}
 }
+
+func TestMongoFormatBSONValueAndNullArray(t *testing.T) {
+	if got := formatBSONValue(0.0); got != "0.0" {
+		t.Fatalf("formatBSONValue(0.0) = %q, want \"0.0\"", got)
+	}
+	if got := formatBSONValue(1.25); got != "1.25" {
+		t.Fatalf("formatBSONValue(1.25) = %q, want \"1.25\"", got)
+	}
+	if got := formatBSONValue(bson.A{"a", "b"}); got != `["a", "b"]` {
+		t.Fatalf("formatBSONValue(bson.A) = %q, want [\"a\", \"b\"]", got)
+	}
+	if got := formatBSONValue(bson.A{}); got != "[]" {
+		t.Fatalf("formatBSONValue(empty bson.A) = %q, want []", got)
+	}
+
+	w := &Writer{
+		columns: []writerColumn{
+			{Name: "tags", Type: "array", Splitter: "|"},
+			{Name: "meta", Type: "json"},
+		},
+	}
+	schema := &columnar.Schema{
+		Fields: []columnar.Field{
+			{Name: "tags", Type: columnar.TypeString},
+			{Name: "meta", Type: columnar.TypeString},
+		},
+	}
+	batch := columnar.NewBatch(schema, 2)
+	batch.Columns[0].AppendNull()
+	batch.Columns[1].AppendNull()
+	batch.NumRows = 1
+
+	doc, err := w.buildRowDoc(batch, 0)
+	if err != nil {
+		t.Fatalf("buildRowDoc: %v", err)
+	}
+	arr, ok := doc["tags"].(bson.A)
+	if !ok || len(arr) != 0 {
+		t.Fatalf("expected empty bson.A for null array column, got %#v", doc["tags"])
+	}
+	if doc["meta"] != nil {
+		t.Fatalf("expected nil for null json column, got %#v", doc["meta"])
+	}
+}
