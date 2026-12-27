@@ -11,11 +11,10 @@ mkdir -p drivers
 cp /path/to/DmJdbcDriver18.jar drivers/
 ```
 
-2. Compile and start the shared daemon (requires JDK 17+; optional because `addax` can also auto-start it on demand for local endpoints):
+2. Start the shared daemon using the prebuilt `addax-jdbc-bridge.jar` (runs on any JRE 8+; optional because `addax` can also auto-start it on demand for local endpoints):
 
 ```bash
-javac AddaxJdbcBridge.java
-java AddaxJdbcBridge \
+java -jar addax-jdbc-bridge.jar \
   --host 127.0.0.1 \
   --port 17654 \
   --drivers-dir ./drivers \
@@ -25,6 +24,8 @@ java AddaxJdbcBridge \
   --idle-timeout-sec 300 \
   --idle-exit-sec 0
 ```
+
+> Building from source: `make build-bridge` (compiles with `javac --release 8` into `addax-jdbc-bridge.jar`).
 
 ### On-Demand Auto-Start & Connection Pooling
 

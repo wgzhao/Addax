@@ -10,7 +10,7 @@ name: Release Go Distribution
 #   addax-<version>/
 #     bin/addax(.exe)    single static binary with all built-in plugins
 #     bin/addax.sh       thin compatibility wrapper (Unix archives)
-#     bridge/            optional shared JDBC bridge source, docs, and drivers/
+#     bridge/            optional shared JDBC bridge (prebuilt Java 8+ JAR, docs, drivers/)
 #     conf/core.json     default runtime configuration (auto-discovered)
 #     job/job.json       ready-to-run sample job
 #     LICENSE
@@ -67,6 +67,11 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
       - name: Resolve version metadata
         id: meta
         run: |
@@ -97,6 +102,10 @@ jobs:
           cp bridge/jdbc-bridge/README.md "${stage}/bridge/jdbc-bridge/README.md"
           cp bridge/jdbc-bridge/USAGE.md "${stage}/bridge/jdbc-bridge/USAGE.md"
           cp bridge/jdbc-bridge/drivers/README.txt "${stage}/bridge/jdbc-bridge/drivers/README.txt"
+          bridge_tmp="$(mktemp -d)"
+          javac -Xlint:-options --release 8 -d "${bridge_tmp}" bridge/jdbc-bridge/AddaxJdbcBridge.java
+          jar cfe "${stage}/bridge/jdbc-bridge/addax-jdbc-bridge.jar" AddaxJdbcBridge -C "${bridge_tmp}" .
+          rm -rf "${bridge_tmp}"
           cp conf/core.json "${stage}/conf/core.json"
           cp job/job.json "${stage}/job/job.json"
           if [ "${{ matrix.goos }}" != "windows" ]; then
@@ -115,6 +124,7 @@ jobs:
           "${stage}/bin/addax" "${stage}/job/job.json"
           "${stage}/bin/addax.sh" -v
           "${stage}/bin/addax.sh" -j "-Xmx1G" -L info "${stage}/job/job.json"
+          test -f "${stage}/bridge/jdbc-bridge/addax-jdbc-bridge.jar"
           rm -rf "${stage}/log"/*
 
       - name: Package archive
@@ -180,7 +190,7 @@ jobs:
               echo "addax-${ver}/"
               echo "├── bin/addax       # Single static binary with all built-in plugins"
               echo "├── bin/addax.sh    # Thin compatibility wrapper for legacy tools (Unix)"
-              echo "├── bridge/         # Optional shared JDBC bridge (source, USAGE.md, drivers/)"
+              echo "├── bridge/         # Optional shared JDBC bridge (prebuilt JAR, USAGE.md, drivers/)"
               echo "├── conf/core.json  # Default runtime configuration (auto-discovered)"
               echo "├── job/job.json    # Sample job"
               echo "├── LICENSE"

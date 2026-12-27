@@ -8,7 +8,8 @@
 bridge/
 ├── README.md
 └── jdbc-bridge/
-    ├── AddaxJdbcBridge.java   # 零依赖共享 JDBC Bridge 守护进程（需 JDK 17+）
+    ├── addax-jdbc-bridge.jar  # 预编译零依赖共享 JDBC Bridge（仅需 JRE 8+，免编译）
+    ├── AddaxJdbcBridge.java   # Bridge 源码（便于审计或自定义编译）
     ├── USAGE.md               # 中文详细使用指南（推荐先读）
     ├── README.md              # English quick start
     └── drivers/               # 放置第三方 JDBC 驱动 JAR（*.jar）

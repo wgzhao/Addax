@@ -17,6 +17,7 @@ log/
 
 # JDBC bridge local build artifacts & vendor driver JARs
 bridge/jdbc-bridge/*.class
+bridge/jdbc-bridge/addax-jdbc-bridge.jar
 bridge/jdbc-bridge/drivers/*.jar
 
 # Python / E2E caches & results

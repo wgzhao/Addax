@@ -1,5 +1,7 @@
 GO        ?= $(shell command -v go 2>/dev/null || echo /usr/local/go/bin/go)
 GOFMT     ?= $(shell command -v gofmt 2>/dev/null || echo /usr/local/go/bin/gofmt)
+JAVAC     ?= javac
+JAR       ?= jar
 
 GOOS      ?= $(shell $(GO) env GOOS)
 GOARCH    ?= $(shell $(GO) env GOARCH)
@@ -12,11 +14,13 @@ BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 PREFIX    ?= /opt/app/addax
 BIN_DIR   := bin
 DIST_DIR  := dist
+BRIDGE_DIR := bridge/jdbc-bridge
+BRIDGE_JAR := $(BRIDGE_DIR)/addax-jdbc-bridge.jar
 
 BIN_EXT   := $(if $(filter windows,$(GOOS)),.exe,)
 LDFLAGS   := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.buildDate=$(BUILD_DATE)
 
-.PHONY: all build build-linux test check install dist dist-linux clean help
+.PHONY: all build build-linux build-bridge test check install dist dist-linux clean help
 
 all: build
 
@@ -29,6 +33,14 @@ build:
 build-linux:
 	@mkdir -p $(BIN_DIR)
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/addax-linux ./cmd/addax
+
+## build-bridge: Compile Java 8-compatible addax-jdbc-bridge.jar (requires JDK 9+ for --release 8)
+build-bridge:
+	@tmp=$$(mktemp -d); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	$(JAVAC) -Xlint:-options --release 8 -d "$$tmp" $(BRIDGE_DIR)/AddaxJdbcBridge.java; \
+	$(JAR) cfe $(BRIDGE_JAR) AddaxJdbcBridge -C "$$tmp" .; \
+	ls -lh $(BRIDGE_JAR)
 
 ## test: Run unit tests across all packages
 test:
@@ -59,16 +71,27 @@ install: build
 		install -m 0644 conf/core.json "$(PREFIX)/conf/core.json"; \
 	fi
 	install -m 0644 bridge/README.md "$(PREFIX)/bridge/README.md"
-	install -m 0644 bridge/jdbc-bridge/AddaxJdbcBridge.java "$(PREFIX)/bridge/jdbc-bridge/AddaxJdbcBridge.java"
-	install -m 0644 bridge/jdbc-bridge/README.md "$(PREFIX)/bridge/jdbc-bridge/README.md"
-	install -m 0644 bridge/jdbc-bridge/USAGE.md "$(PREFIX)/bridge/jdbc-bridge/USAGE.md"
-	install -m 0644 bridge/jdbc-bridge/drivers/README.txt "$(PREFIX)/bridge/jdbc-bridge/drivers/README.txt"
+	install -m 0644 $(BRIDGE_DIR)/AddaxJdbcBridge.java "$(PREFIX)/bridge/jdbc-bridge/AddaxJdbcBridge.java"
+	install -m 0644 $(BRIDGE_DIR)/README.md "$(PREFIX)/bridge/jdbc-bridge/README.md"
+	install -m 0644 $(BRIDGE_DIR)/USAGE.md "$(PREFIX)/bridge/jdbc-bridge/USAGE.md"
+	install -m 0644 $(BRIDGE_DIR)/drivers/README.txt "$(PREFIX)/bridge/jdbc-bridge/drivers/README.txt"
+	@if $(JAVAC) -version >/dev/null 2>&1; then \
+		$(MAKE) build-bridge; \
+	fi
+	@if [ -f "$(BRIDGE_JAR)" ]; then \
+		install -m 0644 "$(BRIDGE_JAR)" "$(PREFIX)/bridge/jdbc-bridge/addax-jdbc-bridge.jar"; \
+	fi
 	install -m 0644 job/job.json "$(PREFIX)/job/job.json"
 	install -m 0644 LICENSE README.md "$(PREFIX)/"
 	@echo "Installed Addax $(VERSION) to $(PREFIX)"
 
 ## dist: Package static release archive into dist/ (override GOOS/GOARCH/VERSION as needed)
 dist:
+	@if $(JAVAC) -version >/dev/null 2>&1; then \
+		$(MAKE) build-bridge; \
+	else \
+		echo "Note: javac not available locally; skipping addax-jdbc-bridge.jar build"; \
+	fi
 	@stage="$(DIST_DIR)/addax-$(VERSION)"; \
 	archive="addax-$(VERSION)-$(GOOS)-$(GOARCH)"; \
 	rm -rf "$$stage"; \
@@ -78,10 +101,13 @@ dist:
 		install -m 0755 scripts/addax.sh "$$stage/bin/addax.sh"; \
 	fi; \
 	install -m 0644 bridge/README.md "$$stage/bridge/README.md"; \
-	install -m 0644 bridge/jdbc-bridge/AddaxJdbcBridge.java "$$stage/bridge/jdbc-bridge/AddaxJdbcBridge.java"; \
-	install -m 0644 bridge/jdbc-bridge/README.md "$$stage/bridge/jdbc-bridge/README.md"; \
-	install -m 0644 bridge/jdbc-bridge/USAGE.md "$$stage/bridge/jdbc-bridge/USAGE.md"; \
-	install -m 0644 bridge/jdbc-bridge/drivers/README.txt "$$stage/bridge/jdbc-bridge/drivers/README.txt"; \
+	install -m 0644 $(BRIDGE_DIR)/AddaxJdbcBridge.java "$$stage/bridge/jdbc-bridge/AddaxJdbcBridge.java"; \
+	install -m 0644 $(BRIDGE_DIR)/README.md "$$stage/bridge/jdbc-bridge/README.md"; \
+	install -m 0644 $(BRIDGE_DIR)/USAGE.md "$$stage/bridge/jdbc-bridge/USAGE.md"; \
+	install -m 0644 $(BRIDGE_DIR)/drivers/README.txt "$$stage/bridge/jdbc-bridge/drivers/README.txt"; \
+	if [ -f "$(BRIDGE_JAR)" ]; then \
+		install -m 0644 "$(BRIDGE_JAR)" "$$stage/bridge/jdbc-bridge/addax-jdbc-bridge.jar"; \
+	fi; \
 	install -m 0644 conf/core.json "$$stage/conf/core.json"; \
 	install -m 0644 job/job.json "$$stage/job/job.json"; \
 	install -m 0644 LICENSE README.md "$$stage/"; \
@@ -106,7 +132,7 @@ dist-linux:
 
 ## clean: Remove build and packaging outputs
 clean:
-	rm -rf $(BIN_DIR) $(DIST_DIR) target
+	rm -rf $(BIN_DIR) $(DIST_DIR) target $(BRIDGE_JAR) $(BRIDGE_DIR)/*.class
 
 ## help: Show available make targets
 help:

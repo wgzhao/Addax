@@ -2,7 +2,7 @@
 
 `addax-jdbc-bridge` 是 Addax Go 引擎的**共享常驻 JDBC 桥接进程**，用于接入依赖专有 JDBC 驱动的长尾数据库（如达梦 DM、人大金仓 Kingbase、DB2、Sybase ASE、OceanBase、SAP HANA 等）。
 
-- **零外部依赖**：仅需标准 **JDK 17+**，单文件即可运行。
+- **零外部依赖、免编译**：发行包已自带预编译的 `addax-jdbc-bridge.jar`（Java 8 字节码），目标机器只需 **JRE 8+**，无需安装 JDK 或现场编译。
 - **单 JVM 多任务共享**：数十个并发 `addax` 进程共享同一个常驻 JVM，内置按数据源隔离的有界连接池与 429 自动重试背压，避免每任务拉起一个 JVM。
 - **按需自动拉起**：默认情况下，无需手动启动 Bridge 进程；`addax` 首次执行桥接任务时会自动拉起并在空闲后自动退出。
 
@@ -27,12 +27,13 @@
 
 ## 2. 前置条件
 
-1. 目标运行机器已安装 **JDK 17 或更高版本**（验证命令：`java -version`）。
+1. 目标运行机器已安装 **JRE 8 或更高版本**（验证命令：`java -version`，无需 JDK / `javac`）。
+   - 若多台采集机中不希望每台都装 Java，也可只在 1 台有 JRE 的机器上启动常驻 Bridge，其余节点配置 `bridgeEndpoint` 远程访问。
 2. 准备好对应数据库的厂商 JDBC 驱动 JAR 文件（如 `jconn4-16.0.jar`、`DmJdbcDriver18.jar`、`kingbase8-*.jar`、`jcc-*.jar` 等）。
 
 ---
 
-## 3. 快速上手（3 步）
+## 3. 快速上手（2 步）
 
 假设 Addax 安装目录为 `<ADDAX_HOME>`（即包含 `bin/`、`bridge/`、`conf/` 的目录）。
 
@@ -46,24 +47,15 @@ cp /path/to/jconn4-16.0.jar <ADDAX_HOME>/bridge/jdbc-bridge/drivers/
 
 可同时放入多个不同数据库的驱动 JAR，Bridge 启动时会自动扫描该目录下全部 `*.jar`。
 
-### 步骤 2（推荐）：预编译 `.class`
+### 步骤 2：编写 Job 并执行
 
-`addax` 支持直接以源码模式运行 `AddaxJdbcBridge.java`，但预编译为 `.class` 可减少首次自动拉起的耗时：
-
-```bash
-cd <ADDAX_HOME>/bridge/jdbc-bridge
-javac --release 17 AddaxJdbcBridge.java
-```
-
-> 若机器同时安装了高版本 `javac`（如 JDK 21）和低版本 `java`（如 JDK 17），务必加上 `--release 17`，避免运行时报 `UnsupportedClassVersionError`。
-
-### 步骤 3：编写 Job 并执行
-
-直接运行 `bin/addax <job.json>` 即可，默认会自动拉起本机 `http://127.0.0.1:17654` 的 Bridge 进程：
+直接运行 `bin/addax <job.json>` 即可，默认会自动加载 `<ADDAX_HOME>/bridge/jdbc-bridge/addax-jdbc-bridge.jar` 并拉起本机 `http://127.0.0.1:17654` 的共享 Bridge 进程：
 
 ```bash
 <ADDAX_HOME>/bin/addax job.json
 ```
+
+> 若从源码仓库自行构建且未生成 `addax-jdbc-bridge.jar`，可执行 `make build-bridge` 预编译，或直接保留 `AddaxJdbcBridge.java`（源码模式需 JDK 11+）。
 
 ---
 
@@ -83,9 +75,8 @@ javac --release 17 AddaxJdbcBridge.java
 
 ```bash
 cd <ADDAX_HOME>/bridge/jdbc-bridge
-javac --release 17 AddaxJdbcBridge.java
 
-nohup java -cp . AddaxJdbcBridge \
+nohup java -jar addax-jdbc-bridge.jar \
   --host 127.0.0.1 \
   --port 17654 \
   --drivers-dir ./drivers \
@@ -248,9 +239,9 @@ curl http://127.0.0.1:17654/health
 ## 7. 常见问题排查
 
 1. **`java runtime "java" not found in PATH`**
-   安装 JDK 17+，或设置 `export ADDAX_JAVA_BIN=/path/to/jdk17/bin/java`。
+   安装 JRE 8+，或设置 `export ADDAX_JAVA_BIN=/path/to/jre/bin/java`。
 2. **`UnsupportedClassVersionError`**
-   编译用的 `javac` 版本高于运行用的 `java` 版本。删除旧 `.class` 后使用 `javac --release 17 AddaxJdbcBridge.java` 重新编译。
+   官方发行包中的 `addax-jdbc-bridge.jar` 已按 Java 8 字节码编译；若自行编译请使用 `javac --release 8 AddaxJdbcBridge.java`（或运行 `make build-bridge`）。
 3. **`No suitable driver found` 或 `ClassNotFoundException`**
    - 确认厂商驱动 JAR 已放入 `<ADDAX_HOME>/bridge/jdbc-bridge/drivers/`（且扩展名为 `.jar`）。
    - 如果是在 Bridge 已启动后才放入新 JAR，需重启 `AddaxJdbcBridge` 进程使其重新扫描加载。
