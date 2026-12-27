@@ -21,6 +21,7 @@ func init() {
 	spi.RegisterWriter("sqlitewriter", func() spi.Writer {
 		return rdbms.NewWriter(d)
 	})
+	rdbms.RegisterPluginMetadata("sqlitereader", "sqlitewriter", "rdbms", d)
 }
 
 type Dialect struct{}

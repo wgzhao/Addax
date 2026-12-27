@@ -18,6 +18,7 @@ func init() {
 	spi.RegisterWriter("starrockswriter", func() spi.Writer {
 		return NewWriter()
 	})
+	rdbms.RegisterPluginMetadata("starrocksreader", "starrockswriter", "olap", d)
 }
 
 // Dialect implements rdbms.Dialect for StarRocks using its MySQL-compatible

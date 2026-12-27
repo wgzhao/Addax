@@ -21,6 +21,7 @@ func init() {
 	spi.RegisterReader("hivereader", func() spi.Reader {
 		return NewReader()
 	})
+	rdbms.RegisterPluginMetadata("hivereader", "", "olap", &Dialect{})
 }
 
 // Dialect implements rdbms.Dialect for Apache HiveServer2 via github.com/wgzhao/hive-go.

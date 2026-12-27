@@ -44,6 +44,10 @@ func main() {
 }
 
 func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
+	if len(rawArgs) > 0 && rawArgs[0] == "inspect" {
+		return runInspectCLI(rawArgs[1:], stdout, stderr)
+	}
+
 	fs := flag.NewFlagSet("addax", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
@@ -77,7 +81,7 @@ func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
 	fs.Var(&defines, "D", "define a job variable as key=value (repeatable)")
 
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "Usage: addax [flags] <job.(json|jsonc|yaml|yml)>\n\nFlags:\n")
+		fmt.Fprintf(stderr, "Usage: addax [flags] <job.(json|jsonc|yaml|yml)>\n       addax inspect <test-conn|schemas|tables|describe|plugin-schema> [flags]\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
 

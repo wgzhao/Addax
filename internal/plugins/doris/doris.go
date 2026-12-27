@@ -18,6 +18,7 @@ func init() {
 	spi.RegisterWriter("doriswriter", func() spi.Writer {
 		return NewWriter()
 	})
+	rdbms.RegisterPluginMetadata("dorisreader", "doriswriter", "olap", d)
 }
 
 // Dialect implements rdbms.Dialect for Apache Doris using its MySQL-compatible

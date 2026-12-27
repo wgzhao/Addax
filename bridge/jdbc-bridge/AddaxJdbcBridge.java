@@ -13,6 +13,7 @@ import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.Driver;
 import java.sql.DriverManager;
 import java.sql.DriverPropertyInfo;
@@ -25,10 +26,13 @@ import java.sql.Statement;
 import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.ServiceLoader;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ExecutorService;
@@ -112,6 +116,7 @@ public final class AddaxJdbcBridge {
 
         server.createContext("/health", AddaxJdbcBridge::handleHealth);
         server.createContext("/v1/probe", ex -> track(ex, AddaxJdbcBridge::handleProbe));
+        server.createContext("/v1/inspect", ex -> track(ex, AddaxJdbcBridge::handleInspect));
         server.createContext("/v1/read", ex -> track(ex, AddaxJdbcBridge::handleRead));
         server.createContext("/v1/exec", ex -> track(ex, AddaxJdbcBridge::handleExec));
         server.createContext("/v1/write", ex -> track(ex, AddaxJdbcBridge::handleWrite));
@@ -264,6 +269,146 @@ public final class AddaxJdbcBridge {
             }
             sb.append("],\"splits\":[]}");
             respond(ex, 200, sb.toString());
+        } catch (PoolExhaustedException e) {
+            respond(ex, 429, e.getMessage());
+        } catch (Exception e) {
+            respond(ex, 500, e.toString());
+        }
+    }
+
+    private static void handleInspect(HttpExchange ex) throws IOException {
+        try {
+            String body = readAllUtf8(ex.getRequestBody());
+            String action = jsonStr(body, "action");
+            String jdbcUrl = jsonStr(body, "jdbcUrl");
+            String driverClass = jsonStr(body, "driverClass");
+            String user = jsonStr(body, "username");
+            String pass = jsonStr(body, "password");
+            String schema = jsonStr(body, "schema");
+            String table = jsonStr(body, "table");
+
+            try (PooledConnection lease = pool.borrow(jdbcUrl, driverClass, user, pass)) {
+                Connection conn = lease.conn();
+                if ("test".equalsIgnoreCase(action)) {
+                    respond(ex, 200, "{\"ok\":true}");
+                    return;
+                }
+                DatabaseMetaData md = conn.getMetaData();
+                if ("schemas".equalsIgnoreCase(action)) {
+                    Set<String> schemas = new LinkedHashSet<>();
+                    try (ResultSet rs = md.getSchemas()) {
+                        while (rs.next()) {
+                            String s = rs.getString("TABLE_SCHEM");
+                            if (!isBlank(s)) schemas.add(s.trim());
+                        }
+                    } catch (SQLException ignored) {
+                        // Fall through to catalogs if driver does not support schemas.
+                    }
+                    if (schemas.isEmpty()) {
+                        try (ResultSet rs = md.getCatalogs()) {
+                            while (rs.next()) {
+                                String c = rs.getString("TABLE_CAT");
+                                if (!isBlank(c)) schemas.add(c.trim());
+                            }
+                        }
+                    }
+                    StringBuilder sb = new StringBuilder("{\"schemas\":[");
+                    int i = 0;
+                    for (String s : schemas) {
+                        if (i++ > 0) sb.append(',');
+                        sb.append(quote(s));
+                    }
+                    sb.append("]}");
+                    respond(ex, 200, sb.toString());
+                    return;
+                }
+                if ("tables".equalsIgnoreCase(action)) {
+                    String catalog = null;
+                    String schemaPattern = isBlank(schema) ? null : schema.trim();
+                    StringBuilder sb = new StringBuilder("{\"tables\":[");
+                    int count = 0;
+                    try (ResultSet rs = md.getTables(catalog, schemaPattern, "%", new String[]{"TABLE", "VIEW"})) {
+                        while (rs.next()) {
+                            if (count++ > 0) sb.append(',');
+                            String tSchema = rs.getString("TABLE_SCHEM");
+                            if (isBlank(tSchema)) tSchema = rs.getString("TABLE_CAT");
+                            String tName = rs.getString("TABLE_NAME");
+                            String tType = rs.getString("TABLE_TYPE");
+                            String tComment = rs.getString("REMARKS");
+                            sb.append("{\"schema\":").append(quote(tSchema == null ? "" : tSchema))
+                              .append(",\"name\":").append(quote(tName == null ? "" : tName))
+                              .append(",\"type\":").append(quote(tType == null ? "TABLE" : tType))
+                              .append(",\"comment\":").append(quote(tComment == null ? "" : tComment))
+                              .append('}');
+                        }
+                    }
+                    sb.append("]}");
+                    respond(ex, 200, sb.toString());
+                    return;
+                }
+                if ("describe".equalsIgnoreCase(action)) {
+                    if (isBlank(table)) {
+                        respond(ex, 400, "table is required for describe action");
+                        return;
+                    }
+                    String schemaPattern = isBlank(schema) ? null : schema.trim();
+                    String tableName = table.trim();
+                    Set<String> pkCols = new HashSet<>();
+                    try (ResultSet pkRs = md.getPrimaryKeys(null, schemaPattern, tableName)) {
+                        while (pkRs.next()) {
+                            String col = pkRs.getString("COLUMN_NAME");
+                            if (!isBlank(col)) pkCols.add(col.trim().toLowerCase());
+                        }
+                    } catch (SQLException ignored) {
+                        // Some JDBC drivers do not implement getPrimaryKeys.
+                    }
+
+                    StringBuilder colsJson = new StringBuilder("[");
+                    List<String> primaryKeys = new ArrayList<>();
+                    int count = 0;
+                    try (ResultSet rs = md.getColumns(null, schemaPattern, tableName, "%")) {
+                        while (rs.next()) {
+                            if (count++ > 0) colsJson.append(',');
+                            String colName = rs.getString("COLUMN_NAME");
+                            String rawType = rs.getString("TYPE_NAME");
+                            int dataType = rs.getInt("DATA_TYPE");
+                            int colSize = rs.getInt("COLUMN_SIZE");
+                            int decimalDigits = rs.getInt("DECIMAL_DIGITS");
+                            int nullable = rs.getInt("NULLABLE");
+                            String remarks = rs.getString("REMARKS");
+                            boolean isPk = colName != null && pkCols.contains(colName.trim().toLowerCase());
+                            if (isPk) primaryKeys.add(colName);
+                            colsJson.append("{\"name\":").append(quote(colName == null ? "" : colName))
+                                    .append(",\"rawType\":").append(quote(rawType == null ? "" : rawType))
+                                    .append(",\"canonicalType\":").append(quote(mapSqlType(dataType)))
+                                    .append(",\"nullable\":").append(nullable != DatabaseMetaData.columnNoNulls)
+                                    .append(",\"primaryKey\":").append(isPk)
+                                    .append(",\"length\":").append(colSize)
+                                    .append(",\"precision\":").append(colSize)
+                                    .append(",\"scale\":").append(decimalDigits)
+                                    .append(",\"comment\":").append(quote(remarks == null ? "" : remarks))
+                                    .append('}');
+                        }
+                    }
+                    colsJson.append(']');
+
+                    StringBuilder pkJson = new StringBuilder("[");
+                    for (int i = 0; i < primaryKeys.size(); i++) {
+                        if (i > 0) pkJson.append(',');
+                        pkJson.append(quote(primaryKeys.get(i)));
+                    }
+                    pkJson.append(']');
+
+                    String resp = "{\"schema\":" + quote(schemaPattern == null ? "" : schemaPattern)
+                            + ",\"name\":" + quote(tableName)
+                            + ",\"type\":\"TABLE\""
+                            + ",\"columns\":" + colsJson
+                            + ",\"primaryKeys\":" + pkJson + "}";
+                    respond(ex, 200, resp);
+                    return;
+                }
+                respond(ex, 400, "unsupported inspect action: " + action);
+            }
         } catch (PoolExhaustedException e) {
             respond(ex, 429, e.getMessage());
         } catch (Exception e) {

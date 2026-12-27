@@ -21,6 +21,7 @@ func init() {
 	spi.RegisterWriter("clickhousewriter", func() spi.Writer {
 		return NewWriter()
 	})
+	rdbms.RegisterPluginMetadata("clickhousereader", "clickhousewriter", "olap", &Dialect{})
 }
 
 // Dialect implements rdbms.Dialect and rdbms.FastBatchWriter for ClickHouse

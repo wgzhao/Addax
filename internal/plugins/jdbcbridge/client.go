@@ -43,10 +43,26 @@ func init() {
 	for _, name := range readerNames {
 		n := name
 		spi.RegisterReader(n, func() spi.Reader { return &Reader{pluginName: n} })
+		spi.RegisterIntrospector(&Introspector{pluginName: n}, n)
+		spi.RegisterDescriptor(spi.PluginDescriptor{
+			Name:         n,
+			Kind:         "reader",
+			Family:       "bridge",
+			Capabilities: []string{"introspect", "split_pk", "jdbc_bridge"},
+			Params:       bridgeReaderParams(),
+		})
 	}
 	for _, name := range writerNames {
 		n := name
 		spi.RegisterWriter(n, func() spi.Writer { return &Writer{pluginName: n} })
+		spi.RegisterIntrospector(&Introspector{pluginName: n}, n)
+		spi.RegisterDescriptor(spi.PluginDescriptor{
+			Name:         n,
+			Kind:         "writer",
+			Family:       "bridge",
+			Capabilities: []string{"introspect", "jdbc_bridge"},
+			Params:       bridgeWriterParams(),
+		})
 	}
 }
 

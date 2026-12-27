@@ -21,6 +21,7 @@ func init() {
 	spi.RegisterWriter("mysqlwriter", func() spi.Writer {
 		return rdbms.NewWriter(d)
 	})
+	rdbms.RegisterPluginMetadata("mysqlreader", "mysqlwriter", "rdbms", d)
 }
 
 type Dialect struct{}

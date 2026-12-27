@@ -24,6 +24,7 @@ func init() {
 	spi.RegisterWriter("greenplumwriter", func() spi.Writer {
 		return rdbms.NewWriter(d)
 	})
+	rdbms.RegisterPluginMetadata("greenplumreader", "greenplumwriter", "rdbms", d)
 }
 
 type Dialect struct{}
