@@ -32,7 +32,7 @@
 2. **高频生产特性补齐**
    - [x] **列式文件格式与压缩**：新增共享 `internal/fileformat` 包，为 `hdfs`、`s3`、`txtfile` 补齐纯 Go **Snappy / Zstd** 压缩，为 `hdfs` 补齐纯 Go **Parquet / ORC** 读写。
    - [x] **企业安全认证**：为 `hdfs` 补齐纯 Go Kerberos 认证（Keytab / Ticket Cache / SPN / DataTransferProtection，基于 `wgzhao/hdfs` + `gokrb5/v8`）；`hive` 显式校验 `haveKerberos`（纯 Go `hive-go` 暂不支持，需 Kerberos 时走 `addax-jdbc-bridge`）。
-   - [x] **RDBMS 分片与边界加固**：补齐 `splitPk` 整数/日期/字符串分片、抗倾斜分位采样分片（`splitMode: "sample"`）、可空主键独立 `IS NULL` 分片、以及多库多表并发连接池。
+   - [x] **RDBMS 分片与边界加固**：补齐 `splitPk` 整数/日期轻量 `MIN/MAX` range 分片、可空主键独立 `IS NULL` 分片、以及多库多表并发连接池（已移除全表 `ORDER BY` 采样的 `splitMode: "sample"`，见 #1847）。
    - [x] **轻量化 Transformer**：新增 `internal/transformer` 流水线，内置 `dx_substr`、`dx_replace`、`dx_filter`、`dx_pad`、`dx_trim`、`dx_lower`、`dx_upper`、`dx_md5`。
 
 ---

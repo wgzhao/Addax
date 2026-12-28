@@ -73,7 +73,7 @@ type ReaderParam struct {
 	Column           []string       `json:"column"`
 	Where            string         `json:"where"`
 	SplitPk          string         `json:"splitPk"`
-	SplitMode        string         `json:"splitMode"` // "range" (default) or "sample" (skew-resistant quantile sampling)
+	SplitMode        string         `json:"splitMode"` // "range" (default); legacy "sample" is deprecated and falls back to range
 	AutoPk           FlexBool       `json:"autoPk"`
 	AutoKey          FlexBool       `json:"autoKey"` // alias for autoPk
 	PreSQL           []string       `json:"preSql"`
