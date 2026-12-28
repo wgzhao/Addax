@@ -24,10 +24,10 @@ type readerSplitPayload struct {
 // It uses DESCRIBE for schema discovery so empty result sets over ClickHouse's
 // HTTP protocol still yield full column metadata.
 type Reader struct {
-	dialect       *Dialect
-	driverName    string
-	param         rdbms.ReaderParam
-	db            *sql.DB
+	dialect            *Dialect
+	driverName         string
+	param              rdbms.ReaderParam
+	db                 *sql.DB
 	schema             *columnar.Schema
 	selects            []string
 	decimalScales      []int32 // >= 0 for Decimal* columns, -1 otherwise
