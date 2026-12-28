@@ -1,0 +1,28 @@
+// Scan keys from Redis (pure-Go minimal RESP2 client) and print to stdout.
+{
+  "job": {
+    "setting": {
+      "parallelism": 1
+    },
+    "content": {
+      "reader": {
+        "name": "redisreader",
+        "parameter": {
+          "host": "127.0.0.1",
+          "port": 6379,
+          "password": "${REDIS_PASSWORD}",
+          "db": 0,
+          // Optional glob pattern passed to SCAN MATCH.
+          "match": "user:*",
+          "batchSize": 500
+        }
+      },
+      "writer": {
+        "name": "streamwriter",
+        "parameter": {
+          "print": true
+        }
+      }
+    }
+  }
+}

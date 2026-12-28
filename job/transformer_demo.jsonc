@@ -1,0 +1,51 @@
+// Demonstrates built-in column transformers executed in order inside each worker.
+// Supported names include: dx_trim, dx_lower, dx_upper, dx_md5, dx_substr,
+// dx_replace, dx_pad, dx_filter.
+// Run with: addax job/transformer_demo.jsonc
+{
+  "job": {
+    "setting": {
+      "parallelism": 1
+    },
+    "content": {
+      "reader": {
+        "name": "streamreader",
+        "parameter": {
+          "sliceRecordCount": 5,
+          "column": [
+            { "type": "string", "value": "  hello addax  " },
+            { "type": "long", "value": "42" }
+          ]
+        }
+      },
+      "transformer": [
+        {
+          "name": "dx_trim",
+          "parameter": {
+            "columnIndex": 0
+          }
+        },
+        {
+          "name": "dx_upper",
+          "parameter": {
+            "columnIndex": 0
+          }
+        },
+        {
+          // dx_filter DROPS rows matching the condition (42 < 10 is false, so rows are kept).
+          "name": "dx_filter",
+          "parameter": {
+            "columnIndex": 1,
+            "paras": ["<", "10"]
+          }
+        }
+      ],
+      "writer": {
+        "name": "streamwriter",
+        "parameter": {
+          "print": true
+        }
+      }
+    }
+  }
+}

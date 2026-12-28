@@ -1,0 +1,38 @@
+// Export a PostgreSQL table to local CSV files using range splits.
+// Note: PostgreSQL timestamps with time zone (timestamptz) are stored internally
+// as UTC instant microseconds; naive timestamps preserve wall-clock time.
+{
+  "job": {
+    "setting": {
+      "parallelism": 2
+    },
+    "content": {
+      "reader": {
+        "name": "postgresqlreader",
+        "parameter": {
+          "username": "${PG_USER}",
+          "password": "${PG_PASSWORD}",
+          "column": ["id", "name", "balance", "created_at"],
+          "splitPk": "id",
+          "splitCount": 4,
+          "connection": {
+            "jdbcUrl": "jdbc:postgresql://127.0.0.1:5432/demo",
+            "table": ["accounts"]
+          }
+        }
+      },
+      "writer": {
+        "name": "txtfilewriter",
+        "parameter": {
+          "path": "/tmp/addax_out/pg_export",
+          "fileName": "accounts",
+          "writeMode": "truncate",
+          "fileFormat": "csv",
+          "fieldDelimiter": ",",
+          "nullFormat": "\\N",
+          "header": ["id", "name", "balance", "created_at"]
+        }
+      }
+    }
+  }
+}

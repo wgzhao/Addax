@@ -1,0 +1,36 @@
+// ClickHouse read example using querySql.
+// Note: querySql executes as a single split per query; to split a large table
+// into parallel ranges, use "table": ["orders"] with "splitPk" and "splitCount".
+{
+  "job": {
+    "setting": {
+      "parallelism": 3,
+      "errorLimit": {
+        "record": 0,
+        "percentage": 0.02
+      }
+    },
+    "content": {
+      "reader": {
+        "name": "clickhousereader",
+        "parameter": {
+          "username": "default",
+          "password": "",
+          "column": ["*"],
+          "connection": {
+            "jdbcUrl": "jdbc:clickhouse://127.0.0.1:8123/tpch",
+            "querySql": [
+              "SELECT * FROM orders LIMIT 10"
+            ]
+          }
+        }
+      },
+      "writer": {
+        "name": "streamwriter",
+        "parameter": {
+          "print": true
+        }
+      }
+    }
+  }
+}

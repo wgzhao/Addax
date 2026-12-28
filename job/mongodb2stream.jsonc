@@ -1,0 +1,31 @@
+// Read documents from a MongoDB collection and print to stdout.
+{
+  "job": {
+    "setting": {
+      "parallelism": 2
+    },
+    "content": {
+      "reader": {
+        "name": "mongodbreader",
+        "parameter": {
+          "address": ["127.0.0.1:27017"],
+          "username": "${MONGO_USER}",
+          "password": "${MONGO_PASSWORD}",
+          "authDb": "admin",
+          "database": "demo",
+          "collection": "users",
+          "column": ["_id", "name", "email"],
+          // Optional MongoDB filter document.
+          "query": { "active": true },
+          "fetchSize": 1000
+        }
+      },
+      "writer": {
+        "name": "streamwriter",
+        "parameter": {
+          "print": true
+        }
+      }
+    }
+  }
+}

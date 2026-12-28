@@ -1,0 +1,45 @@
+// Export a MySQL table to Parquet files on HDFS.
+// Note: hdfswriter requires an explicit column schema for structured formats
+// such as "parquet" and "orc".
+{
+  "job": {
+    "setting": {
+      "parallelism": 4
+    },
+    "content": {
+      "reader": {
+        "name": "mysqlreader",
+        "parameter": {
+          "username": "${MYSQL_USER}",
+          "password": "${MYSQL_PASSWORD}",
+          "column": ["id", "name", "amount", "created_at"],
+          "splitPk": "id",
+          "splitCount": 8,
+          "connection": {
+            "jdbcUrl": "jdbc:mysql://127.0.0.1:3306/shop",
+            "table": ["orders"]
+          }
+        }
+      },
+      "writer": {
+        "name": "hdfswriter",
+        "parameter": {
+          "defaultFS": "hdfs://127.0.0.1:9000",
+          "username": "hdfs",
+          "path": "/warehouse/shop/orders",
+          "fileName": "orders",
+          // Supported fileType values: text, parquet, orc.
+          "fileType": "parquet",
+          "compress": "snappy",
+          "writeMode": "truncate",
+          "column": [
+            { "name": "id", "type": "bigint" },
+            { "name": "name", "type": "string" },
+            { "name": "amount", "type": "double" },
+            { "name": "created_at", "type": "timestamp" }
+          ]
+        }
+      }
+    }
+  }
+}
