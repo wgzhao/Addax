@@ -49,6 +49,8 @@ type Stats struct {
 	TotalBytes      int64
 	RowsPerSec      float64
 	MBPerSec        float64
+	WaitWriterTime  time.Duration
+	WaitReaderTime  time.Duration
 	HeapAllocMB     float64
 	SysMemMB        float64
 	NumGC           uint32
@@ -65,12 +67,23 @@ type DryRunResult struct {
 }
 
 type channelSink struct {
-	ch chan<- *columnar.Batch
+	ch              chan<- *columnar.Batch
+	waitWriterNanos *atomic.Int64
 }
 
 func (s channelSink) Send(ctx context.Context, batch *columnar.Batch) error {
 	select {
 	case s.ch <- batch:
+		return nil
+	default:
+	}
+	// Only pay for time.Now() when the reader actually blocks on backpressure.
+	waitStart := time.Now()
+	select {
+	case s.ch <- batch:
+		if s.waitWriterNanos != nil {
+			s.waitWriterNanos.Add(time.Since(waitStart).Nanoseconds())
+		}
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -218,6 +231,8 @@ type runCounters struct {
 	totalRows       atomic.Int64
 	totalBytes      atomic.Int64
 	completedSplits atomic.Int64
+	waitWriterNanos atomic.Int64
+	waitReaderNanos atomic.Int64
 }
 
 // Run executes a single offline batch job using bounded columnar batches,
@@ -450,13 +465,16 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 					if len(splits) > 0 {
 						pct = float64(doneSplits) * 100.0 / float64(len(splits))
 					}
+					waitWriter := time.Duration(counters.waitWriterNanos.Load()).Seconds()
+					waitReader := time.Duration(counters.waitReaderNanos.Load()).Seconds()
 					logger.Info("progress",
-						"splits=%d/%d (%.1f%%) | rows=%d (failed=%d) | %.2f MB | %.0f rec/s | %.2f MB/s",
+						"splits=%d/%d (%.1f%%) | rows=%d (failed=%d) | %.2f MB | %.0f rec/s | %.2f MB/s | waitWriter=%.3fs | waitReader=%.3fs",
 						doneSplits, len(splits), pct,
 						rows, failed,
 						float64(bytes)/(1024*1024),
 						float64(rows)/elapsed,
 						float64(bytes)/(1024*1024)/elapsed,
+						waitWriter, waitReader,
 					)
 				case <-reportStop:
 					return
@@ -542,6 +560,8 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 		TotalBytes:      bytes,
 		RowsPerSec:      float64(rows) / secs,
 		MBPerSec:        float64(bytes) / (1024 * 1024) / secs,
+		WaitWriterTime:  time.Duration(counters.waitWriterNanos.Load()),
+		WaitReaderTime:  time.Duration(counters.waitReaderNanos.Load()),
 		HeapAllocMB:     float64(mem.HeapAlloc) / (1024 * 1024),
 		SysMemMB:        float64(mem.Sys) / (1024 * 1024),
 		NumGC:           mem.NumGC,
@@ -575,7 +595,10 @@ func executeSplit(
 
 	go func() {
 		defer close(batchCh)
-		readErrCh <- reader.ReadSplit(ctx, sp, pool, channelSink{ch: batchCh})
+		readErrCh <- reader.ReadSplit(ctx, sp, pool, channelSink{
+			ch:              batchCh,
+			waitWriterNanos: &counters.waitWriterNanos,
+		})
 	}()
 
 	var (
@@ -584,7 +607,20 @@ func executeSplit(
 		writeErr error
 	)
 
-	for batch := range batchCh {
+	for {
+		var batch *columnar.Batch
+		var ok bool
+		select {
+		case batch, ok = <-batchCh:
+		default:
+			// Only pay for time.Now() when the writer actually waits for a batch.
+			waitStart := time.Now()
+			batch, ok = <-batchCh
+			counters.waitReaderNanos.Add(time.Since(waitStart).Nanoseconds())
+		}
+		if !ok {
+			break
+		}
 		if writeErr == nil {
 			if txChain != nil {
 				transformed, err := txChain.Apply(ctx, batch, pool)

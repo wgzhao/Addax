@@ -128,6 +128,8 @@ func (l *jobLogger) PrintSummary(s *Stats) {
 	rpsStr := fmt.Sprintf("%.0frec/s", s.RowsPerSec)
 	memStr := fmt.Sprintf("%.2fMB/%.2fMB (gc=%d)", s.HeapAllocMB, s.SysMemMB, s.NumGC)
 	splitStr := fmt.Sprintf("%d (exec=%d skip=%d)", s.TotalSplits, s.ExecutedSplits, s.SkippedSplits)
+	waitWriterStr := fmt.Sprintf("%.3fs", s.WaitWriterTime.Seconds())
+	waitReaderStr := fmt.Sprintf("%.3fs", s.WaitReaderTime.Seconds())
 
 	summary := fmt.Sprintf("\n"+
 		"%-25s : %19s\n"+
@@ -136,6 +138,8 @@ func (l *jobLogger) PrintSummary(s *Stats) {
 		"%-25s : %19s\n"+
 		"%-25s : %19s\n"+
 		"%-25s : %19d\n"+
+		"%-25s : %19s\n"+
+		"%-25s : %19s\n"+
 		"%-25s : %19s\n"+
 		"%-25s : %19s\n"+
 		"%-25s : %19d\n"+
@@ -148,6 +152,8 @@ func (l *jobLogger) PrintSummary(s *Stats) {
 		"Total   bytes", s.TotalBytes,
 		"Average   bps", bpsStr,
 		"Average   rps", rpsStr,
+		"Wait writer", waitWriterStr,
+		"Wait reader", waitReaderStr,
 		"Number of rec", s.TotalRows,
 		"Failed record", s.FailedRows,
 	)
