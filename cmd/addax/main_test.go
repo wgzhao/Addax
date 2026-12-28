@@ -42,7 +42,7 @@ func TestCLICheckDryRunAndAttachedParams(t *testing.T) {
 	job := `{
   // test job
   "job": {
-    "setting": { "speed": { "channel": 2 } },
+    "setting": { "parallelism": 2 },
     "content": {
       "reader": {
         "name": "streamreader",
@@ -93,7 +93,7 @@ func TestCLIJobLogFilePersistence(t *testing.T) {
 	jobPath := filepath.Join(dir, "mysql2hdfs.json")
 	job := `{
   "job": {
-    "setting": { "speed": { "channel": 1 } },
+    "setting": { "parallelism": 1 },
     "content": {
       "reader": {
         "name": "streamreader",

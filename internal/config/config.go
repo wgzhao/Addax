@@ -26,17 +26,12 @@ type JobSpec struct {
 }
 
 type SettingSpec struct {
-	Speed          SpeedSpec      `json:"speed"`
-	ErrorLimit     ErrorLimitSpec `json:"errorLimit"`
-	ReportInterval *int           `json:"reportInterval,omitempty"`
-}
-
-type SpeedSpec struct {
-	Channel   int   `json:"channel"`
-	Byte      int64 `json:"byte"`
-	Bytes     int64 `json:"bytes,omitempty"` // alias for byte in legacy Addax jobs
-	Record    int64 `json:"record"`
-	BatchSize int   `json:"batchSize,omitempty"`
+	Parallelism      int             `json:"parallelism,omitempty"`
+	RateLimit        RateLimitConfig `json:"rateLimit,omitempty"`
+	MaxMemoryMB      int             `json:"maxMemoryMB,omitempty"`
+	ReportIntervalMs *int            `json:"reportIntervalMs,omitempty"`
+	BatchSize        int             `json:"batchSize,omitempty"`
+	ErrorLimit       ErrorLimitSpec  `json:"errorLimit"`
 }
 
 type ErrorLimitSpec struct {
@@ -156,28 +151,31 @@ func LoadFileWithOptions(path string, opts LoadOptions) (*JobConfig, error) {
 }
 
 // normalizeSettingLocations merges setting blocks placed at top level or inside
-// job.content[0] into job.setting, and normalizes legacy speed.bytes -> speed.byte.
+// job.content[0] into job.setting. Legacy fields such as job.setting.speed are
+// silently ignored by JSON unmarshaling.
 func normalizeSettingLocations(cfg *JobConfig) {
 	mergeSetting := func(src *SettingSpec) {
 		if src == nil {
 			return
 		}
 		dst := &cfg.Job.Setting
-		if dst.Speed.Channel <= 0 && src.Speed.Channel > 0 {
-			dst.Speed.Channel = src.Speed.Channel
+		if dst.Parallelism <= 0 && src.Parallelism > 0 {
+			dst.Parallelism = src.Parallelism
 		}
-		if dst.Speed.Byte == 0 {
-			if src.Speed.Byte != 0 {
-				dst.Speed.Byte = src.Speed.Byte
-			} else if src.Speed.Bytes != 0 {
-				dst.Speed.Byte = src.Speed.Bytes
-			}
+		if dst.RateLimit.BytesPerSec == 0 && src.RateLimit.BytesPerSec != 0 {
+			dst.RateLimit.BytesPerSec = src.RateLimit.BytesPerSec
 		}
-		if dst.Speed.Record == 0 && src.Speed.Record != 0 {
-			dst.Speed.Record = src.Speed.Record
+		if dst.RateLimit.RowsPerSec == 0 && src.RateLimit.RowsPerSec != 0 {
+			dst.RateLimit.RowsPerSec = src.RateLimit.RowsPerSec
 		}
-		if dst.Speed.BatchSize <= 0 && src.Speed.BatchSize > 0 {
-			dst.Speed.BatchSize = src.Speed.BatchSize
+		if dst.MaxMemoryMB <= 0 && src.MaxMemoryMB > 0 {
+			dst.MaxMemoryMB = src.MaxMemoryMB
+		}
+		if dst.ReportIntervalMs == nil && src.ReportIntervalMs != nil {
+			dst.ReportIntervalMs = src.ReportIntervalMs
+		}
+		if dst.BatchSize <= 0 && src.BatchSize > 0 {
+			dst.BatchSize = src.BatchSize
 		}
 		if dst.ErrorLimit.Record == nil && src.ErrorLimit.Record != nil {
 			dst.ErrorLimit.Record = src.ErrorLimit.Record
@@ -185,15 +183,7 @@ func normalizeSettingLocations(cfg *JobConfig) {
 		if dst.ErrorLimit.Percentage == nil && src.ErrorLimit.Percentage != nil {
 			dst.ErrorLimit.Percentage = src.ErrorLimit.Percentage
 		}
-		if dst.ReportInterval == nil && src.ReportInterval != nil {
-			dst.ReportInterval = src.ReportInterval
-		}
 	}
-
-	if cfg.Job.Setting.Speed.Byte == 0 && cfg.Job.Setting.Speed.Bytes != 0 {
-		cfg.Job.Setting.Speed.Byte = cfg.Job.Setting.Speed.Bytes
-	}
-	cfg.Job.Setting.Speed.Bytes = 0
 
 	if len(cfg.Job.Content) > 0 && cfg.Job.Content[0].Setting != nil {
 		mergeSetting(cfg.Job.Content[0].Setting)
@@ -206,48 +196,45 @@ func normalizeSettingLocations(cfg *JobConfig) {
 }
 
 func mergePrecedence(cfg *JobConfig, coreCfg *CoreConfig, opts LoadOptions) {
-	// Channel precedence:
-	//   CLI -channel > job.setting.speed.channel > core.json parallelism > 1.
-	// speed.byte / speed.record and rateLimit only throttle throughput and never
-	// implicitly change concurrency.
+	// Precedence for all aligned fields:
+	//   CLI flags > job.setting.<field> > core.json.<field> > built-in defaults.
+	// rateLimit only throttles throughput and never implicitly changes parallelism.
 	if opts.ChannelOverride > 0 {
-		cfg.Job.Setting.Speed.Channel = opts.ChannelOverride
-	} else if cfg.Job.Setting.Speed.Channel <= 0 {
+		cfg.Job.Setting.Parallelism = opts.ChannelOverride
+	} else if cfg.Job.Setting.Parallelism <= 0 {
 		if coreCfg != nil && coreCfg.Parallelism > 0 {
-			cfg.Job.Setting.Speed.Channel = coreCfg.Parallelism
+			cfg.Job.Setting.Parallelism = coreCfg.Parallelism
 		} else {
-			cfg.Job.Setting.Speed.Channel = 1
+			cfg.Job.Setting.Parallelism = 1
 		}
 	}
 
-	// Speed byte limit: CLI > Job > core.json rateLimit.bytesPerSec > unlimited.
 	if opts.SpeedByteOverride > 0 {
-		cfg.Job.Setting.Speed.Byte = opts.SpeedByteOverride
-	} else if cfg.Job.Setting.Speed.Byte == 0 && coreCfg != nil && coreCfg.RateLimit.BytesPerSec > 0 {
-		cfg.Job.Setting.Speed.Byte = coreCfg.RateLimit.BytesPerSec
+		cfg.Job.Setting.RateLimit.BytesPerSec = opts.SpeedByteOverride
+	} else if cfg.Job.Setting.RateLimit.BytesPerSec == 0 && coreCfg != nil && coreCfg.RateLimit.BytesPerSec > 0 {
+		cfg.Job.Setting.RateLimit.BytesPerSec = coreCfg.RateLimit.BytesPerSec
 	}
 
-	// Speed record limit: CLI > Job > core.json rateLimit.rowsPerSec > unlimited.
 	if opts.SpeedRecordOverride > 0 {
-		cfg.Job.Setting.Speed.Record = opts.SpeedRecordOverride
-	} else if cfg.Job.Setting.Speed.Record == 0 && coreCfg != nil && coreCfg.RateLimit.RowsPerSec > 0 {
-		cfg.Job.Setting.Speed.Record = coreCfg.RateLimit.RowsPerSec
+		cfg.Job.Setting.RateLimit.RowsPerSec = opts.SpeedRecordOverride
+	} else if cfg.Job.Setting.RateLimit.RowsPerSec == 0 && coreCfg != nil && coreCfg.RateLimit.RowsPerSec > 0 {
+		cfg.Job.Setting.RateLimit.RowsPerSec = coreCfg.RateLimit.RowsPerSec
 	}
 
-	// MaxMemoryMB: CLI > core.json maxMemoryMB > default (64 MB).
 	if opts.MaxMemoryMBOverride > 0 {
 		cfg.MaxMemoryMB = opts.MaxMemoryMBOverride
+	} else if cfg.Job.Setting.MaxMemoryMB > 0 {
+		cfg.MaxMemoryMB = cfg.Job.Setting.MaxMemoryMB
 	} else if coreCfg != nil && coreCfg.MaxMemoryMB > 0 {
 		cfg.MaxMemoryMB = coreCfg.MaxMemoryMB
 	} else {
 		cfg.MaxMemoryMB = 64
 	}
 
-	// ReportInterval (ms): CLI > Job > core.json reportIntervalMs > default (10000 ms).
 	if opts.ReportIntervalOverride != nil {
 		cfg.ReportInterval = *opts.ReportIntervalOverride
-	} else if cfg.Job.Setting.ReportInterval != nil {
-		cfg.ReportInterval = *cfg.Job.Setting.ReportInterval
+	} else if cfg.Job.Setting.ReportIntervalMs != nil {
+		cfg.ReportInterval = *cfg.Job.Setting.ReportIntervalMs
 	} else if coreCfg != nil {
 		cfg.ReportInterval = coreCfg.ReportIntervalMs
 	} else {

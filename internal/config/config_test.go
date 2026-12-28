@@ -101,7 +101,7 @@ func TestStripJSONCAndYAMLJobLoading(t *testing.T) {
   // single line comment
   "job": {
     "setting": {
-      "speed": { "channel": 3, }, /* trailing comma */
+      "parallelism": 3, /* trailing comma */
     },
     "content": {
       "reader": {
@@ -128,8 +128,8 @@ func TestStripJSONCAndYAMLJobLoading(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadFileWithOptions JSONC: %v", err)
 	}
-	if cfg.Job.Setting.Speed.Channel != 3 {
-		t.Fatalf("channel = %d, want 3", cfg.Job.Setting.Speed.Channel)
+	if cfg.Job.Setting.Parallelism != 3 {
+		t.Fatalf("parallelism = %d, want 3", cfg.Job.Setting.Parallelism)
 	}
 	if !strings.Contains(string(cfg.Job.Content[0].Reader.Parameter), "http://example.com/api/*not-a-comment*/") {
 		t.Fatalf("URL mangled by StripJSONC: %s", cfg.Job.Content[0].Reader.Parameter)
@@ -146,8 +146,7 @@ func TestStripJSONCAndYAMLJobLoading(t *testing.T) {
 	yamlJob := `
 job:
   setting:
-    speed:
-      channel: 2
+    parallelism: 2
   content:
     - reader:
         name: streamreader
@@ -167,8 +166,8 @@ job:
 	if err != nil {
 		t.Fatalf("LoadFileWithOptions YAML: %v", err)
 	}
-	if ycfg.Job.Setting.Speed.Channel != 2 {
-		t.Fatalf("YAML channel = %d, want 2", ycfg.Job.Setting.Speed.Channel)
+	if ycfg.Job.Setting.Parallelism != 2 {
+		t.Fatalf("YAML parallelism = %d, want 2", ycfg.Job.Setting.Parallelism)
 	}
 	if !strings.Contains(string(ycfg.Job.Content[0].Reader.Parameter), "yaml-secret") {
 		t.Fatalf("YAML secret not decrypted: %s", ycfg.Job.Content[0].Reader.Parameter)
@@ -206,7 +205,8 @@ func TestCoreConfigPrecedenceAndFlatSchema(t *testing.T) {
 	jobJSON := `{
   "job": {
     "setting": {
-      "speed": { "record": 2000 }
+      "rateLimit": { "rowsPerSec": 2000 },
+      "speed": { "channel": 99, "byte": 123 }
     },
     "content": {
       "reader": { "name": "streamreader", "parameter": {} },
@@ -219,19 +219,20 @@ func TestCoreConfigPrecedenceAndFlatSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Job + flat core.json (no CLI overrides): speed.record must NOT derive/override channel.
+	// 1. Job + flat core.json (no CLI overrides): legacy job.setting.speed is ignored
+	//    and rateLimit.rowsPerSec must NOT derive/override parallelism.
 	cfg, err := LoadFileWithOptions(jobPath, LoadOptions{CoreConfigPath: corePath})
 	if err != nil {
 		t.Fatalf("LoadFileWithOptions: %v", err)
 	}
-	if cfg.Job.Setting.Speed.Channel != 5 {
-		t.Fatalf("channel = %d, want 5 from core.json parallelism", cfg.Job.Setting.Speed.Channel)
+	if cfg.Job.Setting.Parallelism != 5 {
+		t.Fatalf("parallelism = %d, want 5 from core.json parallelism", cfg.Job.Setting.Parallelism)
 	}
-	if cfg.Job.Setting.Speed.Byte != 1048576 {
-		t.Fatalf("speed.byte = %d, want 1048576 from core.json rateLimit.bytesPerSec", cfg.Job.Setting.Speed.Byte)
+	if cfg.Job.Setting.RateLimit.BytesPerSec != 1048576 {
+		t.Fatalf("rateLimit.bytesPerSec = %d, want 1048576 from core.json", cfg.Job.Setting.RateLimit.BytesPerSec)
 	}
-	if cfg.Job.Setting.Speed.Record != 2000 {
-		t.Fatalf("speed.record = %d, want 2000 from job.json", cfg.Job.Setting.Speed.Record)
+	if cfg.Job.Setting.RateLimit.RowsPerSec != 2000 {
+		t.Fatalf("rateLimit.rowsPerSec = %d, want 2000 from job.json", cfg.Job.Setting.RateLimit.RowsPerSec)
 	}
 	if cfg.MaxMemoryMB != 128 {
 		t.Fatalf("MaxMemoryMB = %d, want 128 from core.json maxMemoryMB", cfg.MaxMemoryMB)
@@ -256,9 +257,9 @@ func TestCoreConfigPrecedenceAndFlatSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadFileWithOptions with CLI overrides: %v", err)
 	}
-	if cfg2.Job.Setting.Speed.Channel != 8 ||
-		cfg2.Job.Setting.Speed.Byte != 2048 ||
-		cfg2.Job.Setting.Speed.Record != 100 ||
+	if cfg2.Job.Setting.Parallelism != 8 ||
+		cfg2.Job.Setting.RateLimit.BytesPerSec != 2048 ||
+		cfg2.Job.Setting.RateLimit.RowsPerSec != 100 ||
 		cfg2.MaxMemoryMB != 32 ||
 		cfg2.ReportInterval != 500 {
 		t.Fatalf("CLI override precedence failed: %+v", cfg2)
@@ -284,7 +285,7 @@ func TestSettingFallbackLocationsAndFormatting(t *testing.T) {
       "reader": { "name": "streamreader", "parameter": {} },
       "writer": { "name": "streamwriter", "parameter": {} },
       "setting": {
-        "speed": { "batchSize": 20480, "bytes": -1, "channel": 2 }
+        "batchSize": 20480, "rateLimit": { "bytesPerSec": -1 }, "parallelism": 2
       }
     }
   }
@@ -294,7 +295,7 @@ func TestSettingFallbackLocationsAndFormatting(t *testing.T) {
 			name: "setting at top level",
 			body: `{
   "setting": {
-    "speed": { "batchSize": 20480, "bytes": -1, "channel": 2 }
+    "batchSize": 20480, "rateLimit": { "bytesPerSec": -1 }, "parallelism": 2
   },
   "job": {
     "content": {
@@ -316,14 +317,14 @@ func TestSettingFallbackLocationsAndFormatting(t *testing.T) {
 			if err != nil {
 				t.Fatalf("LoadFileWithOptions: %v", err)
 			}
-			if cfg.Job.Setting.Speed.Channel != 2 {
-				t.Fatalf("channel = %d, want 2", cfg.Job.Setting.Speed.Channel)
+			if cfg.Job.Setting.Parallelism != 2 {
+				t.Fatalf("parallelism = %d, want 2", cfg.Job.Setting.Parallelism)
 			}
-			if cfg.Job.Setting.Speed.Byte != -1 {
-				t.Fatalf("byte = %d, want -1", cfg.Job.Setting.Speed.Byte)
+			if cfg.Job.Setting.RateLimit.BytesPerSec != -1 {
+				t.Fatalf("rateLimit.bytesPerSec = %d, want -1", cfg.Job.Setting.RateLimit.BytesPerSec)
 			}
-			if cfg.Job.Setting.Speed.BatchSize != 20480 {
-				t.Fatalf("batchSize = %d, want 20480", cfg.Job.Setting.Speed.BatchSize)
+			if cfg.Job.Setting.BatchSize != 20480 {
+				t.Fatalf("batchSize = %d, want 20480", cfg.Job.Setting.BatchSize)
 			}
 			pretty := RedactedJSON(cfg)
 			if strings.Contains(pretty, "\t") {

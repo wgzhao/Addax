@@ -135,7 +135,7 @@ func DryRun(cfg *config.JobConfig, jobID string) (*DryRunResult, error) {
 		jobID = "dry-run"
 	}
 	content := cfg.Job.Content[0]
-	concurrency := cfg.Job.Setting.Speed.Channel
+	concurrency := cfg.Job.Setting.Parallelism
 	if concurrency <= 0 {
 		concurrency = 1
 	}
@@ -243,7 +243,7 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 		return nil, fmt.Errorf("job.content must not be empty")
 	}
 	content := cfg.Job.Content[0]
-	concurrency := cfg.Job.Setting.Speed.Channel
+	concurrency := cfg.Job.Setting.Parallelism
 	if concurrency <= 0 {
 		concurrency = 1
 	}
@@ -404,12 +404,12 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 	pool := columnar.NewBoundedPool(schema, poolSlots, opts.BatchSize)
 	logger.Debug("engine", "initialized poolSlots=%d batchSize=%d maxMemory=%dMB workers=%d",
 		poolSlots, opts.BatchSize, opts.MaxMemoryMB, min(concurrency, len(pendingRecords)))
-	limiter := newSpeedLimiter(cfg.Job.Setting.Speed.Byte, cfg.Job.Setting.Speed.Record)
+	limiter := newSpeedLimiter(cfg.Job.Setting.RateLimit.BytesPerSec, cfg.Job.Setting.RateLimit.RowsPerSec)
 	errTracker := newErrorTracker(cfg.Job.Setting.ErrorLimit)
 
-	if cfg.Job.Setting.Speed.Byte > 0 || cfg.Job.Setting.Speed.Record > 0 {
+	if cfg.Job.Setting.RateLimit.BytesPerSec > 0 || cfg.Job.Setting.RateLimit.RowsPerSec > 0 {
 		logger.Info("engine", "rate limit active: byte=%d/s record=%d/s",
-			cfg.Job.Setting.Speed.Byte, cfg.Job.Setting.Speed.Record)
+			cfg.Job.Setting.RateLimit.BytesPerSec, cfg.Job.Setting.RateLimit.RowsPerSec)
 	}
 
 	// Shared dynamic split queue: workers claim splits as they become free.
