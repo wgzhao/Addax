@@ -154,7 +154,9 @@ func (r *Reader) Plan(concurrency int) ([]spi.Split, error) {
 	}
 
 	var eachTableSplits int
-	if totalTables <= 1 {
+	if r.param.SplitCount > 0 {
+		eachTableSplits = r.param.SplitCount
+	} else if totalTables <= 1 {
 		factor := r.param.SplitsPerChannel
 		if factor <= 0 {
 			factor = r.defaultSplitFactor

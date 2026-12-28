@@ -232,7 +232,7 @@ func TestEngineRunCheckDryRunAndProgress(t *testing.T) {
 	cfg := makeMockJobConfig("run-basic", mockReaderParam{
 		Splits: 4, RowsPerSplit: 40, BatchSize: 10, DelayMs: 15,
 	}, config.SettingSpec{
-		Speed: config.SpeedSpec{Channel: 2},
+		Parallelism: 2,
 	})
 
 	if err := Check(cfg, "chk-1"); err != nil {
@@ -281,7 +281,8 @@ func TestEngineSpeedRateLimit(t *testing.T) {
 	cfg := makeMockJobConfig("rate-limit", mockReaderParam{
 		Splits: 2, RowsPerSplit: 300, BatchSize: 50,
 	}, config.SettingSpec{
-		Speed: config.SpeedSpec{Channel: 2, Record: 400},
+		Parallelism: 2,
+		RateLimit:   config.RateLimitConfig{RowsPerSec: 400},
 	})
 
 	start := time.Now()
@@ -308,7 +309,7 @@ func TestEngineErrorLimitDefaultFailFastAndTolerance(t *testing.T) {
 	st1.failEveryN = 2
 	cfg1 := makeMockJobConfig("err-failfast", mockReaderParam{
 		Splits: 1, RowsPerSplit: 40, BatchSize: 10,
-	}, config.SettingSpec{Speed: config.SpeedSpec{Channel: 1}})
+	}, config.SettingSpec{Parallelism: 1})
 	if _, err := Run(context.Background(), cfg1, Options{BatchSize: 10, ReportInterval: -1}); err == nil {
 		t.Fatal("expected Fail-Fast error when errorLimit is unset")
 	}
@@ -320,8 +321,8 @@ func TestEngineErrorLimitDefaultFailFastAndTolerance(t *testing.T) {
 	cfg2 := makeMockJobConfig("err-tolerate", mockReaderParam{
 		Splits: 1, RowsPerSplit: 40, BatchSize: 10,
 	}, config.SettingSpec{
-		Speed:      config.SpeedSpec{Channel: 1},
-		ErrorLimit: config.ErrorLimitSpec{Record: &limit20},
+		Parallelism: 1,
+		ErrorLimit:  config.ErrorLimitSpec{Record: &limit20},
 	})
 	stats2, err := Run(context.Background(), cfg2, Options{BatchSize: 10, ReportInterval: -1})
 	if err != nil {
@@ -338,8 +339,8 @@ func TestEngineErrorLimitDefaultFailFastAndTolerance(t *testing.T) {
 	cfg3 := makeMockJobConfig("err-exceed-rec", mockReaderParam{
 		Splits: 1, RowsPerSplit: 40, BatchSize: 10,
 	}, config.SettingSpec{
-		Speed:      config.SpeedSpec{Channel: 1},
-		ErrorLimit: config.ErrorLimitSpec{Record: &limit10},
+		Parallelism: 1,
+		ErrorLimit:  config.ErrorLimitSpec{Record: &limit10},
 	})
 	if _, err := Run(context.Background(), cfg3, Options{BatchSize: 10, ReportInterval: -1}); err == nil {
 		t.Fatal("expected error when dirty records exceed errorLimit.record")
@@ -352,8 +353,8 @@ func TestEngineErrorLimitDefaultFailFastAndTolerance(t *testing.T) {
 	cfg4 := makeMockJobConfig("err-exceed-pct", mockReaderParam{
 		Splits: 1, RowsPerSplit: 40, BatchSize: 10,
 	}, config.SettingSpec{
-		Speed:      config.SpeedSpec{Channel: 1},
-		ErrorLimit: config.ErrorLimitSpec{Percentage: &pct25},
+		Parallelism: 1,
+		ErrorLimit:  config.ErrorLimitSpec{Percentage: &pct25},
 	})
 	if _, err := Run(context.Background(), cfg4, Options{BatchSize: 10, ReportInterval: -1}); err == nil {
 		t.Fatal("expected error when dirty percentage exceeds errorLimit.percentage")
@@ -369,7 +370,7 @@ func TestEngineResumeIdempotencyAfterMidJobFailure(t *testing.T) {
 	cfg := makeMockJobConfig("resume-test", mockReaderParam{
 		Splits: 4, RowsPerSplit: 50, BatchSize: 25,
 	}, config.SettingSpec{
-		Speed: config.SpeedSpec{Channel: 1},
+		Parallelism: 1,
 	})
 
 	opts := Options{

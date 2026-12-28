@@ -161,9 +161,9 @@ func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		content := cfg.Job.Content[0]
-		fmt.Fprintf(stdout, "CHECK OK: reader=%s writer=%s channel=%d maxMemoryMB=%d reportIntervalMs=%d\n",
+		fmt.Fprintf(stdout, "CHECK OK: reader=%s writer=%s parallelism=%d maxMemoryMB=%d reportIntervalMs=%d\n",
 			content.Reader.Name, content.Writer.Name,
-			cfg.Job.Setting.Speed.Channel, cfg.MaxMemoryMB, cfg.ReportInterval)
+			cfg.Job.Setting.Parallelism, cfg.MaxMemoryMB, cfg.ReportInterval)
 		return 0
 	}
 
@@ -223,8 +223,8 @@ func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
 	}
 
 	effectiveBatchSize := *batchSize
-	if !isFlagPassed(fs, "batch-size") && cfg.Job.Setting.Speed.BatchSize > 0 {
-		effectiveBatchSize = cfg.Job.Setting.Speed.BatchSize
+	if !isFlagPassed(fs, "batch-size") && cfg.Job.Setting.BatchSize > 0 {
+		effectiveBatchSize = cfg.Job.Setting.BatchSize
 	}
 
 	_, err = engine.Run(ctx, cfg, engine.Options{

@@ -1,10 +1,10 @@
 {
   "job": {
     "setting": {
-      "speed": {
-        "channel": ${perf_channel},
-        "byte": -1,
-        "record": -1
+      "parallelism": ${perf_channel},
+      "rateLimit": {
+        "bytesPerSec": -1,
+        "rowsPerSec": -1
       },
       "errorLimit": {
         "record": 0

@@ -9,7 +9,7 @@ import (
 func TestRedactedJSON(t *testing.T) {
 	cfg := &JobConfig{
 		Job: JobSpec{
-			Setting: SettingSpec{Speed: SpeedSpec{Channel: 4}},
+			Setting: SettingSpec{Parallelism: 4},
 			Content: ContentList{
 				{
 					Reader: PluginSpec{
