@@ -260,34 +260,42 @@ func (w *Writer) OpenSplit(_ context.Context, _ string) (spi.SplitWriter, error)
 }
 
 func (w *Writer) CommitJob(ctx context.Context, _ []string) error {
-	if w.alias == "" {
-		return nil
-	}
-	var actions []map[string]any
-	if w.aliasMode == "exclusive" {
+	if w.alias != "" {
+		var actions []map[string]any
+		if w.aliasMode == "exclusive" {
+			actions = append(actions, map[string]any{
+				"remove": map[string]any{
+					"index": "*",
+					"alias": w.alias,
+				},
+			})
+		}
 		actions = append(actions, map[string]any{
-			"remove": map[string]any{
-				"index": "*",
+			"add": map[string]any{
+				"index": w.index,
 				"alias": w.alias,
 			},
 		})
+		body, err := json.Marshal(map[string]any{"actions": actions})
+		if err != nil {
+			return err
+		}
+		status, resp, err := w.client.do(ctx, http.MethodPost, "/_aliases", body, "application/json")
+		if err != nil {
+			return fmt.Errorf("elasticsearchwriter: update alias %q: %w", w.alias, err)
+		}
+		if status < 200 || status >= 300 {
+			return fmt.Errorf("elasticsearchwriter: update alias %q HTTP %d: %s", w.alias, status, truncateString(string(resp), 256))
+		}
 	}
-	actions = append(actions, map[string]any{
-		"add": map[string]any{
-			"index": w.index,
-			"alias": w.alias,
-		},
-	})
-	body, err := json.Marshal(map[string]any{"actions": actions})
+	// Refresh so documents written by this job are immediately searchable.
+	refreshPath := fmt.Sprintf("/%s/_refresh", url.PathEscape(w.index))
+	status, resp, err := w.client.do(ctx, http.MethodPost, refreshPath, nil, "application/json")
 	if err != nil {
-		return err
-	}
-	status, resp, err := w.client.do(ctx, http.MethodPost, "/_aliases", body, "application/json")
-	if err != nil {
-		return fmt.Errorf("elasticsearchwriter: update alias %q: %w", w.alias, err)
+		return fmt.Errorf("elasticsearchwriter: refresh index %q: %w", w.index, err)
 	}
 	if status < 200 || status >= 300 {
-		return fmt.Errorf("elasticsearchwriter: update alias %q HTTP %d: %s", w.alias, status, truncateString(string(resp), 256))
+		return fmt.Errorf("elasticsearchwriter: refresh index %q HTTP %d: %s", w.index, status, truncateString(string(resp), 256))
 	}
 	return nil
 }
@@ -473,7 +481,7 @@ func (w *Writer) convertColumnValue(cv *columnar.ColumnVector, row int, cfg writ
 	case columnar.TypeLong:
 		return cv.Int64s[row], nil
 	case columnar.TypeDouble:
-		return cv.Float64s[row], nil
+		return jsonDouble(cv.Float64s[row]), nil
 	case columnar.TypeBool:
 		return cv.Bools[row], nil
 	case columnar.TypeDate:
@@ -485,6 +493,19 @@ func (w *Writer) convertColumnValue(cv *columnar.ColumnVector, row int, cfg writ
 	default:
 		return coerceScalar(string(cv.BytesAt(row)), esType)
 	}
+}
+
+// jsonDouble preserves a trailing .0 for integral floats so ES _source matches Java Double.toString.
+type jsonDouble float64
+
+func (d jsonDouble) MarshalJSON() ([]byte, error) {
+	b := strconv.AppendFloat(nil, float64(d), 'f', -1, 64)
+	for _, c := range b {
+		if c == '.' || c == 'e' || c == 'E' {
+			return b, nil
+		}
+	}
+	return append(b, '.', '0'), nil
 }
 
 func coerceScalar(s string, esType string) (any, error) {
