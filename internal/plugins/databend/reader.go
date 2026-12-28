@@ -142,9 +142,9 @@ func (r *Reader) Plan(concurrency int) ([]spi.Split, error) {
 	if concurrency < 1 {
 		concurrency = 1
 	}
-	// Align split count calculation with rdbms.Reader: single-table jobs use
-	// core.json taskGroup.channel (default 5) * job speed.channel unless
-	// overridden via splitsPerChannel; multi-table jobs distribute via ceil(total/tables).
+	// Align split count calculation with rdbms.Reader: single-table jobs default
+	// to concurrency * 1 unless overridden via splitsPerChannel; multi-table jobs
+	// distribute via ceil(total/tables).
 	totalTables := 0
 	for _, conn := range r.param.Connection {
 		if len(conn.QuerySQL) > 0 {
@@ -160,7 +160,7 @@ func (r *Reader) Plan(concurrency int) ([]spi.Split, error) {
 			factor = r.defaultSplitFactor
 		}
 		if factor <= 0 {
-			factor = 5
+			factor = 1
 		}
 		eachTableSplits = concurrency * factor
 	} else {
