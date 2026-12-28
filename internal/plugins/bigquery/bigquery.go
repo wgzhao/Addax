@@ -707,21 +707,21 @@ func serializeNDJSONRow(batch *columnar.Batch, row int, fields []*bigquery.Field
 
 func convertColumnForBQ(cv *columnar.ColumnVector, row int, f *bigquery.FieldSchema) (any, error) {
 	switch f.Type {
-	case bigquery.IntegerFieldType:
+	case bigquery.IntegerFieldType, "INT64":
 		switch cv.Type {
 		case columnar.TypeLong:
 			return cv.Int64s[row], nil
 		default:
 			return strconv.ParseInt(strings.TrimSpace(columnToText(cv, row)), 10, 64)
 		}
-	case bigquery.FloatFieldType:
+	case bigquery.FloatFieldType, "FLOAT64":
 		switch cv.Type {
 		case columnar.TypeDouble:
 			return cv.Float64s[row], nil
 		default:
 			return strconv.ParseFloat(strings.TrimSpace(columnToText(cv, row)), 64)
 		}
-	case bigquery.BooleanFieldType:
+	case bigquery.BooleanFieldType, "BOOL":
 		switch cv.Type {
 		case columnar.TypeBool:
 			return cv.Bools[row], nil
