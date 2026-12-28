@@ -10,9 +10,9 @@ import (
 	"github.com/wgzhao/addax/internal/columnar"
 )
 
-// planSplitsForTable selects the appropriate split strategy based on the
-// splitPk column type and configured splitMode ("range" vs "sample").
-// Supports integer, date/timestamp, string, and skew-resistant quantile sampling.
+// planSplitsForTable selects a lightweight MIN/MAX range split strategy based on the
+// splitPk column type. Full-table ORDER BY sampling (legacy splitMode: "sample") has
+// been removed to avoid expensive scans on large tables.
 // Appends a dedicated IS NULL split only when the split key may contain NULLs
 // (omitted for PRIMARY KEYs and columns reported NOT NULL by the driver).
 func (r *Reader) planSplitsForTable(
@@ -30,29 +30,26 @@ func (r *Reader) planSplitsForTable(
 	pk := r.dialect.QuoteIdent(splitPk)
 	pkType, colNullable := r.probeSplitPkMeta(ctx, db, quotedTable, pk)
 
-	mode := strings.ToLower(strings.TrimSpace(r.param.SplitMode))
+	if strings.EqualFold(strings.TrimSpace(r.param.SplitMode), "sample") {
+		r.log().Warn(r.dialect.Name(), "splitMode=sample is deprecated and removed (avoids full-table ORDER BY scan); falling back to range splitting for table=%s", quotedTable)
+	}
+
 	var (
 		queries []string
 		ok      bool
 		err     error
 	)
-	if mode == "sample" {
-		queries, ok, err = r.planSampledSplits(ctx, db, quotedTable, selectExpr, pk, pkType, targetSplits)
-	} else {
-		switch pkType {
-		case columnar.TypeLong:
-			queries, ok, err = r.planIntRangeSplits(ctx, db, quotedTable, selectExpr, pk, targetSplits)
-		case columnar.TypeDate, columnar.TypeTimestamp, columnar.TypeTimestampTZ:
-			queries, ok, err = r.planTimeRangeSplits(ctx, db, quotedTable, selectExpr, pk, pkType, targetSplits)
-		case columnar.TypeString:
-			queries, ok, err = r.planSampledSplits(ctx, db, quotedTable, selectExpr, pk, pkType, targetSplits)
-		default:
-			// Try integer range first; fall back to sampled splits for non-integer keys.
-			queries, ok, err = r.planIntRangeSplits(ctx, db, quotedTable, selectExpr, pk, targetSplits)
-			if !ok && err == nil {
-				queries, ok, err = r.planSampledSplits(ctx, db, quotedTable, selectExpr, pk, columnar.TypeString, targetSplits)
-			}
-		}
+	switch pkType {
+	case columnar.TypeLong:
+		queries, ok, err = r.planIntRangeSplits(ctx, db, quotedTable, selectExpr, pk, targetSplits)
+	case columnar.TypeDate, columnar.TypeTimestamp, columnar.TypeTimestampTZ:
+		queries, ok, err = r.planTimeRangeSplits(ctx, db, quotedTable, selectExpr, pk, pkType, targetSplits)
+	case columnar.TypeString:
+		// Lightweight MIN/MAX range splitting is not supported for string keys.
+		return nil, false, nil
+	default:
+		// Try lightweight integer range splitting; fall back to single split if inapplicable.
+		queries, ok, err = r.planIntRangeSplits(ctx, db, quotedTable, selectExpr, pk, targetSplits)
 	}
 	if err != nil || !ok {
 		return queries, ok, err
@@ -208,75 +205,6 @@ func (r *Reader) planTimeRangeSplits(
 	return r.buildBoundaryQueries(quotedTable, selectExpr, pk, boundaries), true, nil
 }
 
-// planSampledSplits computes skew-resistant quantile split boundaries by
-// sampling ordered non-null splitPk values. Works uniformly for strings,
-// skewed integers, and timestamps.
-func (r *Reader) planSampledSplits(
-	ctx context.Context,
-	db *sql.DB,
-	quotedTable, selectExpr, pk string,
-	pkType columnar.DataType,
-	targetSplits int,
-) ([]string, bool, error) {
-	if targetSplits <= 1 {
-		return nil, false, nil
-	}
-	cond := r.appendWhere(pk + " IS NOT NULL")
-	// Read sorted non-null keys with a bounded reservoir cap to stay lightweight.
-	sampleSQL := fmt.Sprintf("SELECT %s FROM %s WHERE %s ORDER BY %s", pk, quotedTable, cond, pk)
-	rows, err := db.QueryContext(ctx, sampleSQL)
-	if err != nil {
-		return nil, false, nil
-	}
-	defer rows.Close()
-
-	const maxSample = 10000
-	var samples []string
-	var raw any
-	count := 0
-	for rows.Next() {
-		if err := rows.Scan(&raw); err != nil {
-			return nil, false, nil
-		}
-		if raw == nil {
-			continue
-		}
-		lit, ok := formatSampleLiteral(raw, pkType)
-		if !ok {
-			continue
-		}
-		count++
-		if len(samples) < maxSample {
-			samples = append(samples, lit)
-		} else {
-			// Strided downsampling preserves sorted order across arbitrarily large tables.
-			stride := (count / maxSample) + 1
-			if count%stride == 0 {
-				idx := (count / stride) % maxSample
-				samples[idx] = lit
-			}
-		}
-	}
-	if len(samples) < targetSplits {
-		return nil, false, nil
-	}
-
-	boundaries := make([]string, 0, targetSplits-1)
-	prev := ""
-	for i := 1; i < targetSplits; i++ {
-		idx := (i * len(samples)) / targetSplits
-		b := samples[idx]
-		if b != prev && b != samples[0] {
-			boundaries = append(boundaries, b)
-			prev = b
-		}
-	}
-	if len(boundaries) == 0 {
-		return nil, false, nil
-	}
-	return r.buildBoundaryQueries(quotedTable, selectExpr, pk, boundaries), true, nil
-}
-
 func (r *Reader) buildBoundaryQueries(quotedTable, selectExpr, pk string, boundaries []string) []string {
 	queries := make([]string, 0, len(boundaries)+2)
 	// First range: pk < b[0]
@@ -291,37 +219,6 @@ func (r *Reader) buildBoundaryQueries(quotedTable, selectExpr, pk string, bounda
 	queries = append(queries, fmt.Sprintf("SELECT %s FROM %s WHERE %s",
 		selectExpr, quotedTable, r.appendWhere(fmt.Sprintf("%s >= %s", pk, boundaries[len(boundaries)-1]))))
 	return queries
-}
-
-func formatSampleLiteral(v any, pkType columnar.DataType) (string, bool) {
-	if pkType == columnar.TypeLong {
-		switch x := v.(type) {
-		case int64:
-			return fmt.Sprintf("%d", x), true
-		case int32:
-			return fmt.Sprintf("%d", x), true
-		case int:
-			return fmt.Sprintf("%d", x), true
-		case []byte:
-			return strings.TrimSpace(string(x)), true
-		}
-	}
-	if t, ok := anyToTimeUTC(v); ok && (pkType == columnar.TypeDate || pkType == columnar.TypeTimestamp || pkType == columnar.TypeTimestampTZ) {
-		if pkType == columnar.TypeDate {
-			return "'" + t.Format("2006-01-02") + "'", true
-		}
-		return "'" + t.Format("2006-01-02 15:04:05") + "'", true
-	}
-	var s string
-	switch x := v.(type) {
-	case string:
-		s = x
-	case []byte:
-		s = string(x)
-	default:
-		s = fmt.Sprint(x)
-	}
-	return "'" + strings.ReplaceAll(s, "'", "''") + "'", true
 }
 
 func anyToTimeUTC(v any) (time.Time, bool) {
