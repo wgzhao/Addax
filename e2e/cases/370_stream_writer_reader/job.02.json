@@ -1,7 +1,7 @@
 {
   "job": {
     "setting": {
-      "parallelism": 2,
+      "speed": { "channel": 2 },
       "errorLimit": { "record": 0 }
     },
     "content": [
