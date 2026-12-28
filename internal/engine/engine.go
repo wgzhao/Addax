@@ -353,8 +353,9 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 		return stats, nil
 	}
 
-	logger.Info("plan", "columns=%d splits=%d pending=%d skipped=%d resumed=%v",
-		len(schema.Fields), len(splits), len(pendingRecords), len(splits)-len(pendingRecords), resumed)
+	workerCount := min(concurrency, len(pendingRecords))
+	logger.Info("plan", "columns=%d splits=%d pending=%d workers=%d skipped=%d resumed=%v",
+		len(schema.Fields), len(splits), len(pendingRecords), workerCount, len(splits)-len(pendingRecords), resumed)
 	if logger.Enabled(LevelDebug) {
 		colDescs := make([]string, len(schema.Fields))
 		for i, f := range schema.Fields {
@@ -402,11 +403,6 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 		splitQueue <- spi.Split{ID: rec.ID, Payload: rec.Payload}
 	}
 	close(splitQueue)
-
-	workerCount := concurrency
-	if len(pendingRecords) < workerCount {
-		workerCount = len(pendingRecords)
-	}
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
