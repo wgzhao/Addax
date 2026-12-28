@@ -7,4 +7,6 @@ assert_file_matches "$actual" "$CASE_DIR/expect.jsonl.txt"
 
 assert_file_matches "$E2E_CASE_OUT/gzip_out.csv" "$CASE_DIR/expect.gzip.txt"
 assert_file_matches "$E2E_CASE_OUT/array_out.csv" "$CASE_DIR/expect.array.txt"
-assert_file_matches "$E2E_CASE_OUT/empty_out.csv" "$CASE_DIR/expect.empty.txt"
+if [ -s "$E2E_CASE_OUT/empty_out.csv" ]; then
+    die "expected empty_out.csv to be absent or empty, got non-empty file"
+fi

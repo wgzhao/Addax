@@ -370,7 +370,7 @@ func formatBQValue(v bigquery.Value) string {
 		if val == nil {
 			return ""
 		}
-		return bigquery.NumericString(val)
+		return trimDecimalTrailingZeros(bigquery.NumericString(val))
 	default:
 		b, err := json.Marshal(val)
 		if err == nil {
@@ -378,6 +378,14 @@ func formatBQValue(v bigquery.Value) string {
 		}
 		return fmt.Sprintf("%v", val)
 	}
+}
+
+func trimDecimalTrailingZeros(s string) string {
+	if !strings.ContainsRune(s, '.') {
+		return s
+	}
+	s = strings.TrimRight(s, "0")
+	return strings.TrimSuffix(s, ".")
 }
 
 type writerParam struct {
@@ -594,16 +602,35 @@ type bqSplitWriter struct {
 	pending int
 }
 
+type dirtyRecordError struct {
+	count int64
+	err   error
+}
+
+func (e *dirtyRecordError) Error() string {
+	return fmt.Sprintf("%d dirty row(s): %v", e.count, e.err)
+}
+
+func (e *dirtyRecordError) Unwrap() error { return e.err }
+
+func (e *dirtyRecordError) FailedRows() int64 { return e.count }
+
 func (s *bqSplitWriter) WriteBatch(ctx context.Context, batch *columnar.Batch) error {
 	if len(batch.Columns) != len(s.parent.resolvedCols) {
 		return fmt.Errorf("bigquerywriter: batch has %d columns, expected %d",
 			len(batch.Columns), len(s.parent.resolvedCols))
 	}
 
+	var (
+		dirtyCount int64
+		lastErr    error
+	)
 	for row := range batch.NumRows {
 		line, err := serializeNDJSONRow(batch, row, s.parent.resolvedCols)
 		if err != nil {
-			return fmt.Errorf("bigquerywriter: serialize row %d: %w", row, err)
+			dirtyCount++
+			lastErr = fmt.Errorf("bigquerywriter: serialize row %d: %w", row, err)
+			continue
 		}
 		s.buf.Write(line)
 		s.buf.WriteByte('\n')
@@ -614,6 +641,9 @@ func (s *bqSplitWriter) WriteBatch(ctx context.Context, batch *columnar.Batch) e
 				return err
 			}
 		}
+	}
+	if dirtyCount > 0 {
+		return &dirtyRecordError{count: dirtyCount, err: lastErr}
 	}
 	return nil
 }
@@ -677,6 +707,27 @@ func serializeNDJSONRow(batch *columnar.Batch, row int, fields []*bigquery.Field
 
 func convertColumnForBQ(cv *columnar.ColumnVector, row int, f *bigquery.FieldSchema) (any, error) {
 	switch f.Type {
+	case bigquery.IntegerFieldType, "INT64":
+		switch cv.Type {
+		case columnar.TypeLong:
+			return cv.Int64s[row], nil
+		default:
+			return strconv.ParseInt(strings.TrimSpace(columnToText(cv, row)), 10, 64)
+		}
+	case bigquery.FloatFieldType, "FLOAT64":
+		switch cv.Type {
+		case columnar.TypeDouble:
+			return cv.Float64s[row], nil
+		default:
+			return strconv.ParseFloat(strings.TrimSpace(columnToText(cv, row)), 64)
+		}
+	case bigquery.BooleanFieldType, "BOOL":
+		switch cv.Type {
+		case columnar.TypeBool:
+			return cv.Bools[row], nil
+		default:
+			return strconv.ParseBool(strings.TrimSpace(columnToText(cv, row)))
+		}
 	case bigquery.BytesFieldType:
 		if cv.Type == columnar.TypeBytes {
 			return base64.StdEncoding.EncodeToString(cv.BytesAt(row)), nil
@@ -686,6 +737,13 @@ func convertColumnForBQ(cv *columnar.ColumnVector, row int, f *bigquery.FieldSch
 		switch cv.Type {
 		case columnar.TypeDate, columnar.TypeTimestamp, columnar.TypeTimestampTZ:
 			return time.UnixMicro(cv.Int64s[row]).UTC().Format("2006-01-02"), nil
+		default:
+			return columnToText(cv, row), nil
+		}
+	case bigquery.TimeFieldType:
+		switch cv.Type {
+		case columnar.TypeDate, columnar.TypeTimestamp, columnar.TypeTimestampTZ:
+			return time.UnixMicro(cv.Int64s[row]).UTC().Format("15:04:05.000000"), nil
 		default:
 			return columnToText(cv, row), nil
 		}

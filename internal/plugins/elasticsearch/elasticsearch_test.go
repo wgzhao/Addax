@@ -105,6 +105,10 @@ func TestElasticsearchWriterAndReaderRoundtrip(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"acknowledged":true}`))
 
+		case r.Method == http.MethodPost && r.URL.Path == "/test_idx/_refresh":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"_shards":{"total":1,"successful":1,"failed":0}}`))
+
 		case r.Method == http.MethodPost && r.URL.Path == "/test_idx/_search":
 			if got := r.URL.Query().Get("search_type"); got != "dfs_query_then_fetch" {
 				t.Errorf("expected lowercase search_type=dfs_query_then_fetch, got %q", got)
