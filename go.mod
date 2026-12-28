@@ -10,7 +10,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/config v1.34.3
 	github.com/aws/aws-sdk-go-v2/credentials v1.22.3
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.119.3
-	github.com/colinmarc/hdfs/v2 v2.13.0
+	github.com/colinmarc/hdfs/v2 v2.14.0
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/gocql/gocql v1.7.0
 	github.com/golang/snappy v1.0.0

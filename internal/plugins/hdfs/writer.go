@@ -48,6 +48,7 @@ type writerRawParam struct {
 	Compress                 string                  `json:"compress"`
 	Header                   []string                `json:"header"`
 	Column                   []fileformat.ColumnSpec `json:"column"`
+	SkipTrash                config.FlexBool         `json:"skipTrash"`
 }
 
 type Writer struct {
@@ -59,6 +60,7 @@ type Writer struct {
 	fileName       string
 	fileType       string
 	writeMode      string
+	skipTrash      bool
 	fieldDelimiter string
 	nullFormat     string
 	dateLayout     string
@@ -66,6 +68,7 @@ type Writer struct {
 	headerLine     string
 	columns        []fileformat.ColumnSpec
 	stagingDir     string
+	committed      bool
 	schema         *columnar.Schema
 	emptyMu        sync.Mutex
 	emptySplits    map[string]bool
@@ -162,6 +165,7 @@ func (w *Writer) Init(raw json.RawMessage, jobID string) error {
 		return fmt.Errorf("hdfswriter: %w", err)
 	}
 	w.compress = normComp
+	w.skipTrash = p.SkipTrash.Bool()
 	if len(p.Header) > 0 {
 		w.headerLine = strings.Join(p.Header, w.fieldDelimiter) + "\n"
 	}
@@ -206,40 +210,48 @@ func (w *Writer) outputFileName(splitID string) string {
 func (w *Writer) Prepare(_ context.Context, schema *columnar.Schema) error {
 	w.schema = schema
 	w.namer = fileformat.NewSplitFileNamer()
+	w.committed = false
 	fs, err := w.ensureFS()
 	if err != nil {
 		return fmt.Errorf("hdfswriter: %w", err)
 	}
-	if err := fs.MkdirAll(w.dirPath, 0o755); err != nil {
-		return fmt.Errorf("hdfswriter: mkdir %s: %w", w.dirPath, err)
-	}
 
-	cleaned := 0
-	if w.writeMode != "append" {
-		infos, err := fs.ReadDir(w.dirPath)
-		if err != nil {
-			return fmt.Errorf("hdfswriter: list %s: %w", w.dirPath, err)
+	if info, err := fs.Stat(w.dirPath); err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("hdfswriter: path %s exists and is not a directory", w.dirPath)
 		}
-		for _, info := range infos {
-			if fileformat.MatchesOutputPrefix(info.Name(), w.fileName) {
-				if w.writeMode == "nonconflict" {
-					return fmt.Errorf("hdfswriter: file %q already exists under %s in nonConflict mode", info.Name(), w.dirPath)
+		if w.writeMode == "nonconflict" {
+			infos, err := fs.ReadDir(w.dirPath)
+			if err != nil {
+				return fmt.Errorf("hdfswriter: list %s: %w", w.dirPath, err)
+			}
+			var existing []string
+			for _, entry := range infos {
+				if strings.HasPrefix(entry.Name(), ".") {
+					continue
 				}
-				if err := fs.Remove(joinHDFSPath(w.connCfg.IsLocal, w.dirPath, info.Name())); err != nil {
-					return fmt.Errorf("hdfswriter: remove existing %s: %w", info.Name(), err)
-				}
-				w.log().Debug("hdfswriter", "deleted existing file %s", info.Name())
-				cleaned++
+				existing = append(existing, entry.Name())
+			}
+			if len(existing) > 0 {
+				return fmt.Errorf("hdfswriter: directory %s is not empty in nonConflict mode (existing: %s)", w.dirPath, strings.Join(existing, ","))
 			}
 		}
+	} else if os.IsNotExist(err) {
+		if err := fs.MkdirAll(w.dirPath, 0o755); err != nil {
+			return fmt.Errorf("hdfswriter: mkdir %s: %w", w.dirPath, err)
+		}
+	} else {
+		return fmt.Errorf("hdfswriter: stat %s: %w", w.dirPath, err)
 	}
-	w.log().Info("hdfswriter", "prepared dir=%s fileType=%s compress=%s writeMode=%s cleaned=%d",
-		w.dirPath, w.fileType, w.compress, w.writeMode, cleaned)
 
+	// Existing data for overwrite/truncate is cleaned in CommitJob after all
+	// splits finish writing to the hidden staging directory, matching Java HdfsWriter.
 	w.stagingDir = joinHDFSPath(w.connCfg.IsLocal, w.dirPath, ".staging-"+w.jobID)
 	if err := fs.MkdirAll(w.stagingDir, 0o755); err != nil {
 		return fmt.Errorf("hdfswriter: create staging dir: %w", err)
 	}
+	w.log().Info("hdfswriter", "prepared dir=%s fileType=%s compress=%s writeMode=%s skipTrash=%v",
+		w.dirPath, w.fileType, w.compress, w.writeMode, w.skipTrash)
 	return nil
 }
 
@@ -347,11 +359,52 @@ func (w *Writer) isEmptySplit(splitID string) bool {
 	return w.emptySplits[splitID]
 }
 
+func (w *Writer) cleanTargetDir(fs hdfsFS) (int, error) {
+	infos, err := fs.ReadDir(w.dirPath)
+	if err != nil {
+		return 0, fmt.Errorf("hdfswriter: list %s: %w", w.dirPath, err)
+	}
+	cleaned := 0
+	for _, entry := range infos {
+		// Skip hidden entries (including our own .staging-<jobID> directory).
+		if strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		entryPath := joinHDFSPath(w.connCfg.IsLocal, w.dirPath, entry.Name())
+		if !w.skipTrash {
+			moved, err := fs.MoveToTrash(entryPath)
+			if err != nil {
+				return cleaned, fmt.Errorf("hdfswriter: move %s to trash: %w", entryPath, err)
+			}
+			if moved {
+				w.log().Debug("hdfswriter", "moved existing %s to trash", entryPath)
+				cleaned++
+				continue
+			}
+		}
+		if err := fs.Remove(entryPath); err != nil {
+			return cleaned, fmt.Errorf("hdfswriter: delete existing %s: %w", entryPath, err)
+		}
+		w.log().Debug("hdfswriter", "deleted existing %s", entryPath)
+		cleaned++
+	}
+	return cleaned, nil
+}
+
 func (w *Writer) CommitJob(_ context.Context, splitIDs []string) error {
 	fs, err := w.ensureFS()
 	if err != nil {
 		return fmt.Errorf("hdfswriter: %w", err)
 	}
+
+	cleaned := 0
+	if w.writeMode == "overwrite" || w.writeMode == "truncate" {
+		cleaned, err = w.cleanTargetDir(fs)
+		if err != nil {
+			return err
+		}
+	}
+
 	published := 0
 	skipped := 0
 	for _, id := range splitIDs {
@@ -362,6 +415,11 @@ func (w *Writer) CommitJob(_ context.Context, splitIDs []string) error {
 		name := w.outputFileName(id)
 		src := joinHDFSPath(w.connCfg.IsLocal, w.stagingDir, name)
 		dst := joinHDFSPath(w.connCfg.IsLocal, w.dirPath, name)
+		if _, statErr := fs.Stat(dst); statErr == nil {
+			return fmt.Errorf("hdfswriter: refusing to publish %s: destination %s already exists", src, dst)
+		} else if !os.IsNotExist(statErr) {
+			return fmt.Errorf("hdfswriter: stat destination %s: %w", dst, statErr)
+		}
 		if err := fs.Rename(src, dst); err != nil {
 			if os.IsNotExist(err) {
 				skipped++
@@ -372,13 +430,25 @@ func (w *Writer) CommitJob(_ context.Context, splitIDs []string) error {
 		w.log().Debug("hdfswriter", "published %s", dst)
 		published++
 	}
-	_ = fs.Remove(w.stagingDir)
-	w.log().Info("hdfswriter", "published %d file(s) to %s (skipped %d empty split(s))", published, w.dirPath, skipped)
+	if w.stagingDir != "" {
+		if err := fs.Remove(w.stagingDir); err != nil && !os.IsNotExist(err) {
+			w.log().Warn("hdfswriter", "failed to remove staging dir %s: %v", w.stagingDir, err)
+		}
+		w.stagingDir = ""
+	}
+	w.committed = true
+	w.log().Info("hdfswriter", "published %d file(s) to %s (cleaned %d existing, skipped %d empty split(s))", published, w.dirPath, cleaned, skipped)
 	return nil
 }
 
 func (w *Writer) Close() error {
 	if w.fs != nil {
+		if !w.committed && w.stagingDir != "" {
+			if err := w.fs.Remove(w.stagingDir); err != nil && !os.IsNotExist(err) {
+				w.log().Warn("hdfswriter", "failed to clean staging dir %s on close: %v", w.stagingDir, err)
+			}
+			w.stagingDir = ""
+		}
 		err := w.fs.Close()
 		w.fs = nil
 		return err

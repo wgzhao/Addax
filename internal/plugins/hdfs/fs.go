@@ -26,11 +26,14 @@ type hdfsFS interface {
 	Stat(p string) (os.FileInfo, error)
 	MkdirAll(dir string, perm os.FileMode) error
 	Remove(p string) error
+	MoveToTrash(p string) (bool, error)
 	Rename(oldPath, newPath string) error
 	Open(p string) (io.ReadCloser, error)
 	Create(p string) (io.WriteCloser, error)
 	Close() error
 }
+
+const defaultTrashInterval = 10080 * time.Minute // 7 days, matching Java HdfsHelper.deleteFilesFromDir
 
 type hdfsConnConfig struct {
 	DefaultFS              string
@@ -38,6 +41,8 @@ type hdfsConnConfig struct {
 	Addresses              []string
 	UseDatanodeHostname    bool
 	DataTransferProtection string
+	TrashInterval          time.Duration
+	HomeDirPrefix          string
 	Kerberos               kerberosConfig
 	IsLocal                bool
 }
@@ -123,6 +128,17 @@ func parseHDFSConfig(defaultFS, user, hdfsSitePath string, hadoopConfig map[stri
 	useDNHost := strings.EqualFold(props["dfs.client.use.datanode.hostname"], "true")
 	dtp := strings.TrimSpace(props["dfs.data.transfer.protection"])
 	spn := resolveServicePrincipal("", props)
+	homeDirPrefix := strings.TrimSpace(props["dfs.user.home.dir.prefix"])
+	trashInterval := defaultTrashInterval
+	if raw := strings.TrimSpace(props["fs.trash.interval"]); raw != "" {
+		minutes, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			return hdfsConnConfig{}, fmt.Errorf("invalid fs.trash.interval %q: %w", raw, err)
+		}
+		if minutes > 0 {
+			trashInterval = time.Duration(minutes * float64(time.Minute))
+		}
+	}
 
 	if strings.Contains(dfs, "://") {
 		parsed, err := url.Parse(dfs)
@@ -144,6 +160,8 @@ func parseHDFSConfig(defaultFS, user, hdfsSitePath string, hadoopConfig map[stri
 					Addresses:              haAddrs,
 					UseDatanodeHostname:    useDNHost,
 					DataTransferProtection: dtp,
+					TrashInterval:          trashInterval,
+					HomeDirPrefix:          homeDirPrefix,
 					Kerberos:               kerberosConfig{ServicePrincipal: spn},
 				}, nil
 			}
@@ -155,6 +173,8 @@ func parseHDFSConfig(defaultFS, user, hdfsSitePath string, hadoopConfig map[stri
 			Addresses:              []string{host},
 			UseDatanodeHostname:    useDNHost,
 			DataTransferProtection: dtp,
+			TrashInterval:          trashInterval,
+			HomeDirPrefix:          homeDirPrefix,
 			Kerberos:               kerberosConfig{ServicePrincipal: spn},
 		}, nil
 	}
@@ -177,6 +197,8 @@ func parseHDFSConfig(defaultFS, user, hdfsSitePath string, hadoopConfig map[stri
 		Addresses:              addrs,
 		UseDatanodeHostname:    useDNHost,
 		DataTransferProtection: dtp,
+		TrashInterval:          trashInterval,
+		HomeDirPrefix:          homeDirPrefix,
 		Kerberos:               kerberosConfig{ServicePrincipal: spn},
 	}, nil
 }
@@ -185,11 +207,17 @@ func openHDFS(cfg hdfsConnConfig) (hdfsFS, error) {
 	if cfg.IsLocal {
 		return &localHDFS{}, nil
 	}
+	trashInterval := cfg.TrashInterval
+	if trashInterval <= 0 {
+		trashInterval = defaultTrashInterval
+	}
 	opts := hdfs.ClientOptions{
 		Addresses:              cfg.Addresses,
 		User:                   cfg.User,
 		UseDatanodeHostname:    cfg.UseDatanodeHostname,
 		DataTransferProtection: cfg.DataTransferProtection,
+		TrashInterval:          trashInterval,
+		HomeDirPrefix:          cfg.HomeDirPrefix,
 	}
 	if cfg.Kerberos.Enabled {
 		krbCl, err := cfg.Kerberos.buildClient()
@@ -211,11 +239,16 @@ func openHDFS(cfg hdfsConnConfig) (hdfsFS, error) {
 		}
 		return nil, fmt.Errorf("connect hdfs %v: %w", cfg.Addresses, err)
 	}
-	return &remoteHDFS{client: client}, nil
+	return &remoteHDFS{
+		client:        client,
+		trashInterval: trashInterval,
+	}, nil
 }
 
 type remoteHDFS struct {
-	client *hdfs.Client
+	client        *hdfs.Client
+	trashInterval time.Duration
+	trashPolicy   *hdfs.TrashPolicy
 }
 
 func (r *remoteHDFS) ReadDir(dir string) ([]os.FileInfo, error) { return r.client.ReadDir(dir) }
@@ -224,6 +257,24 @@ func (r *remoteHDFS) MkdirAll(dir string, perm os.FileMode) error {
 	return r.client.MkdirAll(dir, perm)
 }
 func (r *remoteHDFS) Remove(p string) error { return r.client.RemoveAll(p) }
+
+// MoveToTrash delegates to hdfs-go's TrashPolicy (initialized once per client
+// with UseServerDefaults so a non-zero namenode fs.trash.interval wins over
+// the local default).
+func (r *remoteHDFS) MoveToTrash(p string) (bool, error) {
+	if r.trashPolicy == nil {
+		policy, err := r.client.NewTrashPolicy(hdfs.TrashOptions{
+			Interval:          r.trashInterval,
+			UseServerDefaults: true,
+		})
+		if err != nil {
+			return false, err
+		}
+		r.trashPolicy = policy
+	}
+	return r.trashPolicy.MoveToTrash(p)
+}
+
 func (r *remoteHDFS) Rename(oldPath, newPath string) error {
 	return r.client.Rename(oldPath, newPath)
 }
@@ -253,6 +304,7 @@ func (l *localHDFS) ReadDir(dir string) ([]os.FileInfo, error) {
 func (l *localHDFS) Stat(p string) (os.FileInfo, error)          { return os.Stat(p) }
 func (l *localHDFS) MkdirAll(dir string, perm os.FileMode) error { return os.MkdirAll(dir, perm) }
 func (l *localHDFS) Remove(p string) error                       { return os.RemoveAll(p) }
+func (l *localHDFS) MoveToTrash(_ string) (bool, error)          { return false, nil }
 func (l *localHDFS) Rename(oldPath, newPath string) error        { return os.Rename(oldPath, newPath) }
 func (l *localHDFS) Open(p string) (io.ReadCloser, error)        { return os.Open(p) }
 func (l *localHDFS) Create(p string) (io.WriteCloser, error)     { return os.Create(p) }
