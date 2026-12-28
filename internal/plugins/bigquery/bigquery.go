@@ -697,6 +697,13 @@ func convertColumnForBQ(cv *columnar.ColumnVector, row int, f *bigquery.FieldSch
 		default:
 			return columnToText(cv, row), nil
 		}
+	case bigquery.TimeFieldType:
+		switch cv.Type {
+		case columnar.TypeDate, columnar.TypeTimestamp, columnar.TypeTimestampTZ:
+			return time.UnixMicro(cv.Int64s[row]).UTC().Format("15:04:05.000000"), nil
+		default:
+			return columnToText(cv, row), nil
+		}
 	case bigquery.DateTimeFieldType:
 		switch cv.Type {
 		case columnar.TypeDate, columnar.TypeTimestamp, columnar.TypeTimestampTZ:
