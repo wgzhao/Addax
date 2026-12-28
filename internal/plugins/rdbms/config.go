@@ -79,6 +79,7 @@ type ReaderParam struct {
 	PreSQL           []string       `json:"preSql"`
 	Session          []string       `json:"session"`
 	FetchSize        int            `json:"fetchSize"`
+	SplitCount       int            `json:"splitCount"`
 	SplitsPerChannel int            `json:"splitsPerChannel"`
 	Connection       ConnectionList `json:"connection"`
 }
