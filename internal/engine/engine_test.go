@@ -263,8 +263,15 @@ func TestEngineRunCheckDryRunAndProgress(t *testing.T) {
 	}
 	if !strings.Contains(logBuf.String(), "progress") ||
 		!strings.Contains(logBuf.String(), ":: Addax version ::") ||
-		!strings.Contains(logBuf.String(), "Job start  at") {
-		t.Fatalf("expected banner/progress/summary log output, got: %q", logBuf.String())
+		!strings.Contains(logBuf.String(), "Job start  at") ||
+		!strings.Contains(logBuf.String(), "waitWriter=") ||
+		!strings.Contains(logBuf.String(), "waitReader=") ||
+		!strings.Contains(logBuf.String(), "Wait writer") ||
+		!strings.Contains(logBuf.String(), "Wait reader") {
+		t.Fatalf("expected banner/progress/summary/wait-time log output, got: %q", logBuf.String())
+	}
+	if stats.WaitReaderTime <= 0 {
+		t.Fatalf("expected positive WaitReaderTime with slow reader, got %v", stats.WaitReaderTime)
 	}
 }
 

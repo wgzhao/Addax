@@ -24,10 +24,10 @@ type readerSplitPayload struct {
 // It uses DESCRIBE for schema discovery so empty result sets over ClickHouse's
 // HTTP protocol still yield full column metadata.
 type Reader struct {
-	dialect       *Dialect
-	driverName    string
-	param         rdbms.ReaderParam
-	db            *sql.DB
+	dialect            *Dialect
+	driverName         string
+	param              rdbms.ReaderParam
+	db                 *sql.DB
 	schema             *columnar.Schema
 	selects            []string
 	decimalScales      []int32 // >= 0 for Decimal* columns, -1 otherwise
@@ -566,8 +566,17 @@ func appendClickHouseValue(cv *columnar.ColumnVector, val any, decimalScale int3
 
 	default:
 		if decimalScale >= 0 {
-			if dec, ok := val.(interface{ StringFixed(int32) string }); ok {
-				cv.AppendString(dec.StringFixed(decimalScale))
+			switch v := val.(type) {
+			case interface{ StringFixed(int32) string }:
+				cv.AppendString(v.StringFixed(decimalScale))
+				return
+			case string:
+				// clickhouse-go/v2's database/sql driver invokes decimal.Decimal.Value(),
+				// which returns a string with trailing zeros stripped (e.g. "0" for 0.00).
+				cv.AppendString(formatFixedDecimal(v, decimalScale))
+				return
+			case []byte:
+				cv.AppendString(formatFixedDecimal(string(v), decimalScale))
 				return
 			}
 		}
@@ -582,6 +591,22 @@ func appendClickHouseValue(cv *columnar.ColumnVector, val any, decimalScale int3
 			cv.AppendString(fmt.Sprint(v))
 		}
 	}
+}
+
+func formatFixedDecimal(s string, scale int32) string {
+	s = strings.TrimSpace(s)
+	if scale <= 0 || s == "" {
+		return s
+	}
+	dot := strings.IndexByte(s, '.')
+	if dot < 0 {
+		return s + "." + strings.Repeat("0", int(scale))
+	}
+	fracLen := len(s) - dot - 1
+	if fracLen < int(scale) {
+		return s + strings.Repeat("0", int(scale)-fracLen)
+	}
+	return s
 }
 
 // parseClickHouseDecimalScale extracts the fixed scale from ClickHouse Decimal

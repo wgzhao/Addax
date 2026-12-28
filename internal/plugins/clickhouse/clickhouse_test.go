@@ -297,9 +297,17 @@ func TestParseClickHouseDecimalScaleAndReadFormatting(t *testing.T) {
 		}
 	}
 
-	cv := columnar.NewColumnVector(columnar.TypeString, 2)
+	cv := columnar.NewColumnVector(columnar.TypeString, 6)
 	appendClickHouseValue(&cv, stubFixedDecimal{s: "0"}, 2)
-	if got := string(cv.BytesAt(0)); got != "0:2" {
-		t.Fatalf("expected StringFixed(2) to be called, got %q", got)
+	appendClickHouseValue(&cv, "0", 2)
+	appendClickHouseValue(&cv, "-5", 2)
+	appendClickHouseValue(&cv, "1.2", 2)
+	appendClickHouseValue(&cv, []byte("0.0"), 2)
+	appendClickHouseValue(&cv, "123.45", 2)
+	wants := []string{"0:2", "0.00", "-5.00", "1.20", "0.00", "123.45"}
+	for i, want := range wants {
+		if got := string(cv.BytesAt(i)); got != want {
+			t.Fatalf("row %d: got %q, want %q", i, got, want)
+		}
 	}
 }
