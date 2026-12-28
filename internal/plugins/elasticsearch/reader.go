@@ -121,7 +121,8 @@ func (r *Reader) Init(raw json.RawMessage) error {
 	if batchSize <= 0 {
 		batchSize = 1000
 	}
-	searchType := strings.TrimSpace(p.SearchType)
+	// ES REST API requires lowercase search_type; lowercase to stay compatible with Java enum names like DFS_QUERY_THEN_FETCH.
+	searchType := strings.ToLower(strings.TrimSpace(p.SearchType))
 	if searchType == "" {
 		searchType = "dfs_query_then_fetch"
 	}

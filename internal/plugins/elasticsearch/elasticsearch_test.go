@@ -106,6 +106,9 @@ func TestElasticsearchWriterAndReaderRoundtrip(t *testing.T) {
 			_, _ = w.Write([]byte(`{"acknowledged":true}`))
 
 		case r.Method == http.MethodPost && r.URL.Path == "/test_idx/_search":
+			if got := r.URL.Query().Get("search_type"); got != "dfs_query_then_fetch" {
+				t.Errorf("expected lowercase search_type=dfs_query_then_fetch, got %q", got)
+			}
 			resp := map[string]any{
 				"_scroll_id": "scroll-1",
 				"hits": map[string]any{
@@ -218,6 +221,7 @@ func TestElasticsearchWriterAndReaderRoundtrip(t *testing.T) {
 		"apiKey": "myid:mysecret",
 		"index": "test_idx",
 		"compression": false,
+		"searchType": "DFS_QUERY_THEN_FETCH",
 		"scroll": "1m",
 		"batchSize": 1,
 		"search": [{"query": {"match_all": {}}}],
