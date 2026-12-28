@@ -55,7 +55,7 @@ cat >"$E2E_CASE_WORK/rdbms_record0.json" <<'JSON'
   },
   "job": {
     "setting": {
-      "speed": { "channel": 1 },
+      "parallelism": 1,
       "errorLimit": { "record": 0 }
     },
     "content": [
@@ -116,7 +116,7 @@ cat >"$E2E_CASE_WORK/rdbms_retry_control.json" <<'JSON'
   },
   "job": {
     "setting": {
-      "speed": { "channel": 1 },
+      "parallelism": 1,
       "errorLimit": { "record": 0 }
     },
     "content": [
@@ -161,7 +161,7 @@ cat >"$E2E_CASE_WORK/record_1_breach.json" <<'JSON'
 {
   "job": {
     "setting": {
-      "speed": { "channel": 1 },
+      "parallelism": 1,
       "errorLimit": { "record": 1 }
     },
     "content": [
@@ -202,7 +202,7 @@ cat >"$E2E_CASE_WORK/multichannel_record1.json" <<'JSON'
 {
   "job": {
     "setting": {
-      "speed": { "channel": 2 },
+      "parallelism": 2,
       "errorLimit": { "record": 1 }
     },
     "content": [
@@ -246,7 +246,7 @@ cat >"$E2E_CASE_WORK/transformer_record0.json" <<'JSON'
 {
   "job": {
     "setting": {
-      "speed": { "channel": 1 },
+      "parallelism": 1,
       "errorLimit": { "record": 0 }
     },
     "content": [
@@ -302,7 +302,7 @@ cat >"$E2E_CASE_WORK/writer_pk_record0.json" <<'JSON'
 {
   "job": {
     "setting": {
-      "speed": { "channel": 1 },
+      "parallelism": 1,
       "errorLimit": { "record": 0 }
     },
     "content": [
@@ -348,7 +348,7 @@ cat >"$E2E_CASE_WORK/writer_pk_record1.json" <<'JSON'
 {
   "job": {
     "setting": {
-      "speed": { "channel": 1 },
+      "parallelism": 1,
       "errorLimit": { "record": 1 }
     },
     "content": [
@@ -396,7 +396,7 @@ cat >"$E2E_CASE_WORK/pct_ok.json" <<'JSON'
 {
   "job": {
     "setting": {
-      "speed": { "channel": 1 },
+      "parallelism": 1,
       "errorLimit": { "percentage": 0.5 }
     },
     "content": [
@@ -440,7 +440,7 @@ cat >"$E2E_CASE_WORK/pct_fail.json" <<'JSON'
 {
   "job": {
     "setting": {
-      "speed": { "channel": 1 },
+      "parallelism": 1,
       "errorLimit": { "percentage": 0.4 }
     },
     "content": [
@@ -496,7 +496,7 @@ cat >"$E2E_CASE_WORK/retry_subtraction.json" <<'JSON'
   },
   "job": {
     "setting": {
-      "speed": { "channel": 2 },
+      "parallelism": 2,
       "errorLimit": { "record": 1 }
     },
     "content": [
