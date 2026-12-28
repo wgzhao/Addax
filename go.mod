@@ -21,14 +21,14 @@ require (
 	github.com/klauspost/compress v1.21.0
 	github.com/microsoft/go-mssqldb v1.12.0
 	github.com/parquet-go/parquet-go v0.34.1
-	github.com/pierrec/lz4/v4 v4.1.35
+	github.com/pierrec/lz4/v4 v4.2.0
 	github.com/pkg/sftp v1.13.13
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/sijms/go-ora/v2 v2.9.0
 	github.com/twmb/franz-go v1.22.5
 	github.com/twmb/franz-go/pkg/kadm v1.20.1
 	github.com/wgzhao/hive-go v0.8.1
-	github.com/wgzhao/orc-go v0.2.1
+	github.com/wgzhao/orc-go v0.3.0
 	github.com/xuri/excelize/v2 v2.11.1
 	go.mongodb.org/mongo-driver/v2 v2.5.0
 	golang.org/x/crypto v0.62.0
@@ -73,7 +73,6 @@ require (
 	github.com/goccy/go-json v0.12.0 // indirect
 	github.com/golang-sql/civil v0.0.0-20220223132316-b832511892a9 // indirect
 	github.com/golang-sql/sqlexp v0.1.0 // indirect
-	github.com/golang/protobuf v1.5.4 // indirect
 	github.com/google/flatbuffers v25.12.19+incompatible // indirect
 	github.com/google/s2a-go v0.1.11 // indirect
 	github.com/google/uuid v1.6.0 // indirect
