@@ -370,7 +370,7 @@ func formatBQValue(v bigquery.Value) string {
 		if val == nil {
 			return ""
 		}
-		return bigquery.NumericString(val)
+		return trimDecimalTrailingZeros(bigquery.NumericString(val))
 	default:
 		b, err := json.Marshal(val)
 		if err == nil {
@@ -378,6 +378,14 @@ func formatBQValue(v bigquery.Value) string {
 		}
 		return fmt.Sprintf("%v", val)
 	}
+}
+
+func trimDecimalTrailingZeros(s string) string {
+	if !strings.ContainsRune(s, '.') {
+		return s
+	}
+	s = strings.TrimRight(s, "0")
+	return strings.TrimSuffix(s, ".")
 }
 
 type writerParam struct {
