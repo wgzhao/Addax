@@ -3,13 +3,12 @@ package redis
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
-
-	goredis "github.com/redis/go-redis/v9"
 
 	"github.com/wgzhao/addax/internal/columnar"
 	"github.com/wgzhao/addax/internal/config"
@@ -30,6 +29,7 @@ type commonConfig struct {
 	Username     string
 	Password     string
 	DB           int
+	UseTLS       bool
 	RedisCluster bool
 	Timeout      time.Duration
 }
@@ -91,11 +91,14 @@ func parseRedisTargets(rawURI json.RawMessage, host string, port int, username, 
 
 	for _, u := range uris {
 		if strings.HasPrefix(u, "redis://") || strings.HasPrefix(u, "rediss://") {
-			opt, err := goredis.ParseURL(u)
+			opt, err := parseRedisURL(u)
 			if err != nil {
 				return cfg, fmt.Errorf("parse redis uri %q: %w", u, err)
 			}
 			cfg.Addrs = append(cfg.Addrs, opt.Addr)
+			if opt.UseTLS {
+				cfg.UseTLS = true
+			}
 			if cfg.Username == "" && opt.Username != "" {
 				cfg.Username = opt.Username
 			}
@@ -110,28 +113,6 @@ func parseRedisTargets(rawURI json.RawMessage, host string, port int, username, 
 		}
 	}
 	return cfg, nil
-}
-
-func newRedisClient(cfg commonConfig) goredis.UniversalClient {
-	if cfg.RedisCluster || len(cfg.Addrs) > 1 {
-		return goredis.NewClusterClient(&goredis.ClusterOptions{
-			Addrs:        cfg.Addrs,
-			Username:     cfg.Username,
-			Password:     cfg.Password,
-			DialTimeout:  cfg.Timeout,
-			ReadTimeout:  cfg.Timeout,
-			WriteTimeout: cfg.Timeout,
-		})
-	}
-	return goredis.NewClient(&goredis.Options{
-		Addr:         cfg.Addrs[0],
-		Username:     cfg.Username,
-		Password:     cfg.Password,
-		DB:           cfg.DB,
-		DialTimeout:  cfg.Timeout,
-		ReadTimeout:  cfg.Timeout,
-		WriteTimeout: cfg.Timeout,
-	})
 }
 
 type readerParam struct {
@@ -151,7 +132,7 @@ type readerParam struct {
 
 type Reader struct {
 	cfg       commonConfig
-	client    goredis.UniversalClient
+	client    *respClient
 	includeRe *regexp.Regexp
 	excludeRe *regexp.Regexp
 	match     string
@@ -226,9 +207,8 @@ func (r *Reader) ReadSplit(
 	sink spi.BatchSink,
 ) error {
 	if r.client == nil {
-		r.client = newRedisClient(r.cfg)
+		r.client = newRespClient(r.cfg)
 	}
-	var cursor uint64
 	batch, err := pool.Acquire(ctx)
 	if err != nil {
 		return err
@@ -260,19 +240,11 @@ func (r *Reader) ReadSplit(
 		}
 	}()
 
-	for {
-		keys, nextCursor, err := r.client.Scan(ctx, cursor, r.match, int64(r.batchSize)).Result()
-		if err != nil {
-			return fmt.Errorf("redisreader: SCAN failed: %w", err)
-		}
-		filtered := make([]string, 0, len(keys))
+	err = r.client.scanAll(ctx, r.match, r.batchSize, func(keys []string) error {
 		for _, k := range keys {
-			if r.matchKey(k) {
-				filtered = append(filtered, k)
+			if !r.matchKey(k) {
+				continue
 			}
-		}
-
-		for _, k := range filtered {
 			val, ok, err := r.readKeyValue(ctx, k)
 			if err != nil {
 				return fmt.Errorf("redisreader: read key %q: %w", k, err)
@@ -289,11 +261,10 @@ func (r *Reader) ReadSplit(
 				}
 			}
 		}
-
-		cursor = nextCursor
-		if cursor == 0 {
-			break
-		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("redisreader: SCAN failed: %w", err)
 	}
 
 	if batch != nil && batch.NumRows > 0 {
@@ -307,7 +278,7 @@ func (r *Reader) ReadSplit(
 }
 
 func (r *Reader) readKeyValue(ctx context.Context, key string) (string, bool, error) {
-	keyType, err := r.client.Type(ctx, key).Result()
+	keyType, err := r.client.keyType(ctx, key)
 	if err != nil {
 		return "", false, err
 	}
@@ -315,34 +286,34 @@ func (r *Reader) readKeyValue(ctx context.Context, key string) (string, bool, er
 	case "none":
 		return "", false, nil
 	case "string":
-		v, err := r.client.Get(ctx, key).Result()
-		if err == goredis.Nil {
+		v, err := r.client.get(ctx, key)
+		if errors.Is(err, errNil) {
 			return "", false, nil
 		}
 		return v, err == nil, err
 	case "hash":
-		m, err := r.client.HGetAll(ctx, key).Result()
+		m, err := r.client.hGetAll(ctx, key)
 		if err != nil {
 			return "", false, err
 		}
 		b, err := json.Marshal(m)
 		return string(b), err == nil, err
 	case "list":
-		l, err := r.client.LRange(ctx, key, 0, -1).Result()
+		l, err := r.client.lRange(ctx, key, 0, -1)
 		if err != nil {
 			return "", false, err
 		}
 		b, err := json.Marshal(l)
 		return string(b), err == nil, err
 	case "set":
-		s, err := r.client.SMembers(ctx, key).Result()
+		s, err := r.client.sMembers(ctx, key)
 		if err != nil {
 			return "", false, err
 		}
 		b, err := json.Marshal(s)
 		return string(b), err == nil, err
 	case "zset":
-		zs, err := r.client.ZRangeWithScores(ctx, key, 0, -1).Result()
+		zs, err := r.client.zRangeWithScores(ctx, key, 0, -1)
 		if err != nil {
 			return "", false, err
 		}
@@ -355,7 +326,7 @@ func (r *Reader) readKeyValue(ctx context.Context, key string) (string, bool, er
 
 func (r *Reader) Close() error {
 	if r.client != nil {
-		return r.client.Close()
+		return r.client.close()
 	}
 	return nil
 }
@@ -378,7 +349,7 @@ type writerParam struct {
 
 type Writer struct {
 	cfg       commonConfig
-	client    goredis.UniversalClient
+	client    *respClient
 	flushDB   bool
 	batchSize int
 	writeMode string
@@ -424,12 +395,12 @@ func (w *Writer) Prepare(ctx context.Context, schema *columnar.Schema) error {
 	if schema != nil && len(schema.Fields) < 2 {
 		return fmt.Errorf("rediswriter: requires at least 2 columns (key, value), got %d", len(schema.Fields))
 	}
-	w.client = newRedisClient(w.cfg)
-	if err := w.client.Ping(ctx).Err(); err != nil {
+	w.client = newRespClient(w.cfg)
+	if err := w.client.ping(ctx); err != nil {
 		return fmt.Errorf("rediswriter: ping failed: %w", err)
 	}
 	if w.flushDB {
-		if err := w.client.FlushDB(ctx).Err(); err != nil {
+		if err := w.client.flushDB(ctx); err != nil {
 			return fmt.Errorf("rediswriter: flushDB failed: %w", err)
 		}
 	}
@@ -446,7 +417,7 @@ func (w *Writer) CommitJob(_ context.Context, _ []string) error {
 
 func (w *Writer) Close() error {
 	if w.client != nil {
-		return w.client.Close()
+		return w.client.close()
 	}
 	return nil
 }
@@ -459,18 +430,16 @@ func (s *redisSplitWriter) WriteBatch(ctx context.Context, batch *columnar.Batch
 	if len(batch.Columns) < 2 {
 		return fmt.Errorf("rediswriter: batch has %d columns, need at least 2", len(batch.Columns))
 	}
-	pipe := s.parent.client.Pipeline()
-	pending := 0
+	cmds := make([][]string, 0, s.parent.batchSize)
 
 	flush := func() error {
-		if pending == 0 {
+		if len(cmds) == 0 {
 			return nil
 		}
-		if _, err := pipe.Exec(ctx); err != nil {
+		if err := s.parent.client.execPipeline(ctx, cmds); err != nil {
 			return fmt.Errorf("rediswriter: pipeline exec: %w", err)
 		}
-		pipe = s.parent.client.Pipeline()
-		pending = 0
+		cmds = cmds[:0]
 		return nil
 	}
 
@@ -492,27 +461,30 @@ func (s *redisSplitWriter) WriteBatch(ctx context.Context, batch *columnar.Batch
 					exp = time.Duration(sec) * time.Second
 				}
 			}
-			pipe.Set(ctx, key, val, exp)
+			if exp > 0 {
+				cmds = append(cmds, []string{"SET", key, val, "PX", strconv.FormatInt(exp.Milliseconds(), 10)})
+			} else {
+				cmds = append(cmds, []string{"SET", key, val})
+			}
 		case "hset":
 			if len(batch.Columns) >= 3 {
 				fieldVal := ""
 				if !batch.Columns[2].IsNull(row) {
 					fieldVal = colToString(&batch.Columns[2], row)
 				}
-				pipe.HSet(ctx, key, val, fieldVal)
+				cmds = append(cmds, []string{"HSET", key, val, fieldVal})
 			} else {
-				pipe.HSet(ctx, key, "value", val)
+				cmds = append(cmds, []string{"HSET", key, "value", val})
 			}
 		case "lpush":
-			pipe.LPush(ctx, key, val)
+			cmds = append(cmds, []string{"LPUSH", key, val})
 		case "rpush":
-			pipe.RPush(ctx, key, val)
+			cmds = append(cmds, []string{"RPUSH", key, val})
 		case "sadd":
-			pipe.SAdd(ctx, key, val)
+			cmds = append(cmds, []string{"SADD", key, val})
 		}
 
-		pending++
-		if pending >= s.parent.batchSize {
+		if len(cmds) >= s.parent.batchSize {
 			if err := flush(); err != nil {
 				return err
 			}
