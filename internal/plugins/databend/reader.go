@@ -20,10 +20,33 @@ type splitPayload struct {
 
 // Reader reads data from Databend via its HTTP SQL API (/v1/query).
 type Reader struct {
-	param   rdbms.ReaderParam
-	client  *httpClient
-	schema  *columnar.Schema
-	selects []string
+	param              rdbms.ReaderParam
+	client             *httpClient
+	schema             *columnar.Schema
+	selects            []string
+	defaultSplitFactor int
+	logger             spi.Logger
+}
+
+func (r *Reader) SetLogger(l spi.Logger) {
+	if l != nil {
+		r.logger = l
+	}
+}
+
+func (r *Reader) log() spi.Logger {
+	if r.logger != nil {
+		return r.logger
+	}
+	return spi.NopLogger{}
+}
+
+// SetDefaultSplitFactor sets the per-channel split multiplier from conf/core.json
+// (core.container.taskGroup.channel) for single-table split planning.
+func (r *Reader) SetDefaultSplitFactor(factor int) {
+	if factor > 0 {
+		r.defaultSplitFactor = factor
+	}
 }
 
 func NewReader() *Reader {
@@ -119,9 +142,33 @@ func (r *Reader) Plan(concurrency int) ([]spi.Split, error) {
 	if concurrency < 1 {
 		concurrency = 1
 	}
-	splitsPerCh := r.param.SplitsPerChannel
-	if splitsPerCh <= 0 {
-		splitsPerCh = 4
+	// Align split count calculation with rdbms.Reader: single-table jobs use
+	// core.json taskGroup.channel (default 5) * job speed.channel unless
+	// overridden via splitsPerChannel; multi-table jobs distribute via ceil(total/tables).
+	totalTables := 0
+	for _, conn := range r.param.Connection {
+		if len(conn.QuerySQL) > 0 {
+			continue
+		}
+		totalTables += len(conn.Table)
+	}
+
+	var eachTableSplits int
+	if totalTables <= 1 {
+		factor := r.param.SplitsPerChannel
+		if factor <= 0 {
+			factor = r.defaultSplitFactor
+		}
+		if factor <= 0 {
+			factor = 5
+		}
+		eachTableSplits = concurrency * factor
+	} else {
+		splitsPerCh := r.param.SplitsPerChannel
+		if splitsPerCh <= 0 {
+			splitsPerCh = 1
+		}
+		eachTableSplits = (concurrency*splitsPerCh + totalTables - 1) / totalTables
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -149,8 +196,8 @@ func (r *Reader) Plan(concurrency int) ([]spi.Split, error) {
 		selectExpr := strings.Join(r.selects, ", ")
 		for _, table := range conn.Table {
 			quotedTable := quoteIdent(table)
-			if strings.TrimSpace(r.param.SplitPk) != "" && concurrency > 1 {
-				queries, ok := r.planRangeSplits(ctx, quotedTable, selectExpr, concurrency*splitsPerCh)
+			if strings.TrimSpace(r.param.SplitPk) != "" && eachTableSplits > 1 {
+				queries, ok := r.planRangeSplits(ctx, quotedTable, selectExpr, eachTableSplits)
 				if ok {
 					for _, q := range queries {
 						addSplit(table, q)
@@ -192,7 +239,12 @@ func (r *Reader) planRangeSplits(ctx context.Context, quotedTable, selectExpr st
 		}
 		return nil
 	})
-	if err != nil || !gotRow || minVal >= maxVal {
+	if err != nil {
+		r.log().Warn("databend", "splitPk min/max query failed (%s): %v; falling back to single split", minMaxSQL, err)
+		return nil, false
+	}
+	if !gotRow || minVal >= maxVal {
+		r.log().Warn("databend", "splitPk %q on %s yielded non-splittable bounds; falling back to single split", r.param.SplitPk, quotedTable)
 		return nil, false
 	}
 
@@ -227,6 +279,7 @@ func (r *Reader) planRangeSplits(ctx context.Context, quotedTable, selectExpr st
 		queries = append(queries, fmt.Sprintf("SELECT %s FROM %s WHERE %s", selectExpr, quotedTable, cond))
 		cur = upper
 	}
+	r.log().Info("databend", "split table=%s key=%s range=[%d,%d] -> %d split(s)", quotedTable, r.param.SplitPk, minVal, maxVal, len(queries))
 	return queries, true
 }
 
