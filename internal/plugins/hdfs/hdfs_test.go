@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	osuser "os/user"
 	"path/filepath"
 	"testing"
 	"time"
@@ -66,6 +67,33 @@ func TestHDFSConfigParsing(t *testing.T) {
 	})
 	if err != nil || len(haMapCfg.Addresses) != 2 || !haMapCfg.UseDatanodeHostname {
 		t.Fatalf("expected HA namenodes resolved from hadoopConfig, got %+v err=%v", haMapCfg, err)
+	}
+}
+
+func TestHDFSUserResolution(t *testing.T) {
+	t.Setenv("HADOOP_USER_NAME", "envuser")
+
+	// Explicit parameter takes precedence over HADOOP_USER_NAME.
+	cfg, err := parseHDFSConfig("hdfs://nn1:8020", "paramuser", "", nil)
+	if err != nil || cfg.User != "paramuser" {
+		t.Fatalf("expected paramuser, got %q err=%v", cfg.User, err)
+	}
+
+	// HADOOP_USER_NAME is used when no explicit user is provided.
+	cfg, err = parseHDFSConfig("hdfs://nn1:8020", "", "", nil)
+	if err != nil || cfg.User != "envuser" {
+		t.Fatalf("expected envuser from HADOOP_USER_NAME, got %q err=%v", cfg.User, err)
+	}
+
+	// When neither parameter nor HADOOP_USER_NAME is set, fall back to the current OS user.
+	t.Setenv("HADOOP_USER_NAME", "")
+	cur, err := osuser.Current()
+	if err != nil {
+		t.Fatalf("os/user.Current: %v", err)
+	}
+	cfg, err = parseHDFSConfig("hdfs://nn1:8020", "", "", nil)
+	if err != nil || cfg.User != cur.Username {
+		t.Fatalf("expected current OS user %q, got %q err=%v", cur.Username, cfg.User, err)
 	}
 }
 

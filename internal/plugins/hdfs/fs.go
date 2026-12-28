@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	osuser "os/user"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -100,10 +101,15 @@ func parseHDFSConfig(defaultFS, user, hdfsSitePath string, hadoopConfig map[stri
 	}
 	u := strings.TrimSpace(user)
 	if u == "" {
-		u = os.Getenv("HADOOP_USER_NAME")
+		u = strings.TrimSpace(os.Getenv("HADOOP_USER_NAME"))
 	}
 	if u == "" {
-		u = "hadoop"
+		if cur, err := osuser.Current(); err == nil {
+			u = strings.TrimSpace(cur.Username)
+		}
+	}
+	if u == "" {
+		u = strings.TrimSpace(os.Getenv("USER"))
 	}
 
 	if strings.HasPrefix(strings.ToLower(dfs), "file://") {
