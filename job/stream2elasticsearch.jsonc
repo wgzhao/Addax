@@ -1,0 +1,37 @@
+// Write synthetic documents into Elasticsearch via Bulk API.
+{
+  "job": {
+    "setting": {
+      "parallelism": 2
+    },
+    "content": {
+      "reader": {
+        "name": "streamreader",
+        "parameter": {
+          "sliceRecordCount": 100,
+          "column": [
+            { "type": "long", "value": "1" },
+            { "type": "string", "value": "hello elasticsearch" },
+            { "type": "date", "value": "2026-01-01 00:00:00" }
+          ]
+        }
+      },
+      "writer": {
+        "name": "elasticsearchwriter",
+        "parameter": {
+          "endpoint": "http://127.0.0.1:9200",
+          "username": "${ES_USER}",
+          "password": "${ES_PASSWORD}",
+          "index": "addax_demo",
+          "cleanup": false,
+          "batchSize": 500,
+          "column": [
+            { "name": "id", "type": "long" },
+            { "name": "message", "type": "text" },
+            { "name": "created_at", "type": "date", "format": "yyyy-MM-dd HH:mm:ss" }
+          ]
+        }
+      }
+    }
+  }
+}

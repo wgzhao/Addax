@@ -1,0 +1,34 @@
+// Read a local CSV/text file and print rows to stdout.
+// Note: txtfilereader splits by input file when multiple files match the path.
+{
+  "job": {
+    "setting": {
+      "parallelism": 1
+    },
+    "content": {
+      "reader": {
+        "name": "txtfilereader",
+        "parameter": {
+          // Accepts a single path string, glob pattern, or array of paths.
+          "path": ["/tmp/addax_out/stream_sample*"],
+          "encoding": "UTF-8",
+          "fieldDelimiter": ",",
+          "skipHeader": true,
+          "nullFormat": "\\N",
+          "column": [
+            { "index": 0, "type": "long" },
+            { "index": 1, "type": "string" },
+            { "index": 2, "type": "date", "format": "yyyy-MM-dd HH:mm:ss" },
+            { "index": 3, "type": "bool" }
+          ]
+        }
+      },
+      "writer": {
+        "name": "streamwriter",
+        "parameter": {
+          "print": true
+        }
+      }
+    }
+  }
+}

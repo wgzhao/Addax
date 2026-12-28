@@ -1,0 +1,50 @@
+// Multi-table splitting example demonstrating that reader.parameter.splitCount
+// applies PER TABLE (not globally across the job):
+//
+//   - 3 tables * splitCount(4) = 12 total splits in the shared work queue.
+//   - 6 workers (job.setting.parallelism = 6) dynamically pull splits until all
+//     12 splits finish.
+//   - Contrast: omitting splitCount lets the planner distribute splits across
+//     the 3 tables based on parallelism.
+//
+// Note: Use splitCount only when all listed tables support the same splitPk
+// column (or rely on autoPk: true).
+{
+  "job": {
+    "setting": {
+      // 6 concurrent worker goroutines pull from the 12-split queue.
+      "parallelism": 6
+    },
+    "content": {
+      "reader": {
+        "name": "mysqlreader",
+        "parameter": {
+          "username": "${MYSQL_USER}",
+          "password": "${MYSQL_PASSWORD}",
+          "column": ["*"],
+          "splitPk": "id",
+          // Per-table split count: 3 tables * 4 = 12 splits total.
+          "splitCount": 4,
+          "connection": {
+            "jdbcUrl": "jdbc:mysql://127.0.0.1:3306/demo",
+            "table": ["orders_2024", "orders_2025", "orders_2026"]
+          }
+        }
+      },
+      "writer": {
+        "name": "postgresqlwriter",
+        "parameter": {
+          "username": "${PG_USER}",
+          "password": "${PG_PASSWORD}",
+          "column": ["*"],
+          "writeMode": "insert",
+          "batchSize": 1000,
+          "connection": {
+            "jdbcUrl": "jdbc:postgresql://127.0.0.1:5432/analytics",
+            "table": ["orders_all"]
+          }
+        }
+      }
+    }
+  }
+}

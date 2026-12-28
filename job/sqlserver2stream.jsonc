@@ -1,0 +1,30 @@
+// Classic SQL Server read example using pure-Go TDS driver.
+{
+  "job": {
+    "setting": {
+      "parallelism": 2
+    },
+    "content": {
+      "reader": {
+        "name": "sqlserverreader",
+        "parameter": {
+          "username": "${SQLSERVER_USER}",
+          "password": "${SQLSERVER_PASSWORD}",
+          "column": ["id", "title", "created_at"],
+          "splitPk": "id",
+          "splitCount": 4,
+          "connection": {
+            "jdbcUrl": "jdbc:sqlserver://127.0.0.1:1433;databaseName=demo",
+            "table": ["dbo.articles"]
+          }
+        }
+      },
+      "writer": {
+        "name": "streamwriter",
+        "parameter": {
+          "print": true
+        }
+      }
+    }
+  }
+}

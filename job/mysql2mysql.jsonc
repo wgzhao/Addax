@@ -1,0 +1,48 @@
+// Classic MySQL-to-MySQL sync with explicit splitCount and upsert/replace mode.
+// Pass credentials via environment variables or -p flags:
+//   addax -p MYSQL_USER=root -p MYSQL_PASSWORD=secret job/mysql2mysql.jsonc
+{
+  "job": {
+    "setting": {
+      // Omit parallelism to inherit conf/core.json "parallelism".
+      "parallelism": 4,
+      "errorLimit": {
+        "record": 0
+      }
+    },
+    "content": {
+      "reader": {
+        "name": "mysqlreader",
+        "parameter": {
+          "username": "${MYSQL_USER}",
+          "password": "${MYSQL_PASSWORD}",
+          "column": ["id", "name", "email", "updated_at"],
+          "splitPk": "id",
+          // 8 range splits processed dynamically by 4 workers.
+          "splitCount": 8,
+          "fetchSize": 1000,
+          "connection": {
+            "jdbcUrl": "jdbc:mysql://127.0.0.1:3306/src_db",
+            "table": ["users"]
+          }
+        }
+      },
+      "writer": {
+        "name": "mysqlwriter",
+        "parameter": {
+          "username": "${MYSQL_USER}",
+          "password": "${MYSQL_PASSWORD}",
+          "column": ["id", "name", "email", "updated_at"],
+          // "replace" performs INSERT ... ON DUPLICATE KEY UPDATE / REPLACE for idempotent retries.
+          "writeMode": "replace",
+          "batchSize": 1024,
+          "preSql": ["TRUNCATE TABLE users"],
+          "connection": {
+            "jdbcUrl": "jdbc:mysql://127.0.0.1:3306/dst_db",
+            "table": ["users"]
+          }
+        }
+      }
+    }
+  }
+}

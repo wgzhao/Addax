@@ -1,0 +1,33 @@
+// Classic Oracle read example (pure-Go driver, no Instant Client required).
+// Tip: use splitPk + splitCount for large tables to read in parallel ranges.
+{
+  "job": {
+    "setting": {
+      "parallelism": 4
+    },
+    "content": {
+      "reader": {
+        "name": "oraclereader",
+        "parameter": {
+          "username": "${ORACLE_USER}",
+          "password": "${ORACLE_PASSWORD}",
+          "column": ["BRANCH_NO", "BRANCH_NAME"],
+          "splitPk": "BRANCH_NO",
+          "splitCount": 8,
+          "fetchSize": 1000,
+          "where": "",
+          "connection": {
+            "jdbcUrl": "jdbc:oracle:thin:@127.0.0.1:1521/ORCLPDB1",
+            "table": ["ALLBRANCH"]
+          }
+        }
+      },
+      "writer": {
+        "name": "streamwriter",
+        "parameter": {
+          "print": true
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,84 @@
+// Reference example explaining the three concurrency / splitting knobs introduced
+// by the flattened configuration schema (PR #1852 & PR #1853):
+//
+//   1. conf/core.json -> "parallelism"
+//      Global default worker count applied to every job when neither the CLI
+//      (--channel) nor job.setting.parallelism specifies one.
+//
+//   2. job.setting.parallelism
+//      Per-job worker goroutine count. Precedence:
+//        CLI --channel > job.setting.parallelism > conf/core.json parallelism > 1
+//      Controls HOW MANY splits are executed concurrently inside this job.
+//
+//   3. reader.parameter.splitCount (RDBMS / ClickHouse / Databend readers)
+//      Per-table number of splits produced by Reader.Plan().
+//      Controls HOW MANY slices each table is partitioned into — NOT how many
+//      workers run at once.
+//        - When splitCount > 0: used directly as the per-table split count
+//          (orthogonal to parallelism). Example below: 1 table with splitCount=16
+//          and parallelism=4 creates 16 splits consumed dynamically by 4 workers
+//          (better tail-latency balance when key distribution is slightly skewed).
+//        - When splitCount is omitted or <= 0:
+//            * Single table: falls back to parallelism * splitsPerChannel (default 1).
+//            * Multiple tables: falls back to distributing splits across tables.
+//
+// Note: rateLimit only throttles throughput and NEVER changes parallelism.
+// Run with: addax job/parallelism_and_splitcount.jsonc
+{
+  "job": {
+    "setting": {
+      // Overrides conf/core.json "parallelism" for this job only.
+      // Remove this line to inherit the global value from conf/core.json.
+      "parallelism": 4,
+
+      // Optional throughput throttling (0 = unlimited).
+      // Does NOT implicitly alter parallelism.
+      "rateLimit": {
+        "bytesPerSec": 0,
+        "rowsPerSec": 0
+      },
+
+      // Optional memory pool cap (overrides conf/core.json "maxMemoryMB").
+      "maxMemoryMB": 64,
+
+      // Optional progress reporting interval in ms (0 disables periodic logs).
+      "reportIntervalMs": 10000,
+
+      // Optional writer batch size override.
+      "batchSize": 2048,
+
+      // Fail-fast by default: set record or percentage only if dirty rows are tolerated.
+      "errorLimit": {
+        "record": 0,
+        "percentage": 0.0
+      }
+    },
+    "content": {
+      "reader": {
+        "name": "mysqlreader",
+        "parameter": {
+          "username": "${MYSQL_USER}",
+          "password": "${MYSQL_PASSWORD}",
+          "column": ["id", "name", "updated_at"],
+          "splitPk": "id",
+          // Produce 16 range splits for this table, independent of parallelism=4.
+          // Tip: setting splitCount to 2x-4x parallelism helps smooth skewed ranges.
+          "splitCount": 16,
+          "where": "updated_at >= '2026-01-01 00:00:00'",
+          "fetchSize": 1000,
+          "connection": {
+            "jdbcUrl": "jdbc:mysql://127.0.0.1:3306/demo",
+            "table": ["orders"]
+          }
+        }
+      },
+      "writer": {
+        "name": "streamwriter",
+        "parameter": {
+          // Set to false for throughput benchmarks to avoid stdout bottleneck.
+          "print": false
+        }
+      }
+    }
+  }
+}

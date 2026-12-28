@@ -1,0 +1,26 @@
+// Bounded batch read from a Kafka topic (reads current partition offsets and exits).
+// Note: Addax is an offline batch engine; kafkareader snapshots start/end offsets
+// during Plan() and splits by partition.
+{
+  "job": {
+    "setting": {
+      "parallelism": 2
+    },
+    "content": {
+      "reader": {
+        "name": "kafkareader",
+        "parameter": {
+          "brokerList": "127.0.0.1:9092",
+          "topic": "events",
+          "column": ["key", "value", "timestamp"]
+        }
+      },
+      "writer": {
+        "name": "streamwriter",
+        "parameter": {
+          "print": true
+        }
+      }
+    }
+  }
+}

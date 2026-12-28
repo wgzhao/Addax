@@ -1,0 +1,36 @@
+// Load synthetic rows into Apache Doris via HTTP Stream Load.
+{
+  "job": {
+    "setting": {
+      "parallelism": 2
+    },
+    "content": {
+      "reader": {
+        "name": "streamreader",
+        "parameter": {
+          "sliceRecordCount": 1000,
+          "column": [
+            { "type": "long", "value": "1001" },
+            { "type": "string", "value": "doris-sample" }
+          ]
+        }
+      },
+      "writer": {
+        "name": "doriswriter",
+        "parameter": {
+          "loadUrl": ["127.0.0.1:8030"],
+          "username": "root",
+          "password": "",
+          "database": "demo",
+          "table": ["events"],
+          "column": ["id", "name"],
+          "maxBatchRows": 50000,
+          "loadProps": {
+            "format": "csv",
+            "column_separator": "\\t"
+          }
+        }
+      }
+    }
+  }
+}
