@@ -31,6 +31,20 @@ type Reader struct {
 	schema        *columnar.Schema
 	selects       []string
 	decimalScales []int32 // >= 0 for Decimal* columns, -1 otherwise
+	logger        spi.Logger
+}
+
+func (r *Reader) SetLogger(l spi.Logger) {
+	if l != nil {
+		r.logger = l
+	}
+}
+
+func (r *Reader) log() spi.Logger {
+	if r.logger != nil {
+		return r.logger
+	}
+	return spi.NopLogger{}
 }
 
 func NewReader() *Reader {
@@ -204,15 +218,21 @@ func (r *Reader) planRangeSplits(ctx context.Context, quotedTable, selectExpr st
 		minMaxSQL += " WHERE " + where
 	}
 
-	var minVal, maxVal sql.NullInt64
-	if err := r.db.QueryRowContext(ctx, minMaxSQL).Scan(&minVal, &maxVal); err != nil {
+	// clickhouse-go/v2 returns *int64 for Nullable(Int64) columns such as
+	// toInt64OrNull(...), which database/sql's sql.NullInt64 cannot scan.
+	var rawMin, rawMax any
+	if err := r.db.QueryRowContext(ctx, minMaxSQL).Scan(&rawMin, &rawMax); err != nil {
+		r.log().Warn("clickhouse", "splitPk min/max query failed (%s): %v; falling back to single split", minMaxSQL, err)
 		return nil, false
 	}
-	if !minVal.Valid || !maxVal.Valid || minVal.Int64 >= maxVal.Int64 {
+	minVal, okMin := anyToInt64(rawMin)
+	maxVal, okMax := anyToInt64(rawMax)
+	if !okMin || !okMax || minVal >= maxVal {
+		r.log().Warn("clickhouse", "splitPk %q on %s yielded non-splittable bounds (min=%v max=%v); falling back to single split", r.param.SplitPk, quotedTable, derefValue(rawMin), derefValue(rawMax))
 		return nil, false
 	}
 
-	span := maxVal.Int64 - minVal.Int64 + 1
+	span := maxVal - minVal + 1
 	numSplits := int64(targetSplits)
 	if span < numSplits {
 		numSplits = span
@@ -225,7 +245,7 @@ func (r *Reader) planRangeSplits(ctx context.Context, quotedTable, selectExpr st
 	rem := span % numSplits
 
 	queries := make([]string, 0, numSplits)
-	cur := minVal.Int64
+	cur := minVal
 	for i := range numSplits {
 		size := step
 		if i < rem {
@@ -234,7 +254,7 @@ func (r *Reader) planRangeSplits(ctx context.Context, quotedTable, selectExpr st
 		upper := cur + size
 		var cond string
 		if i == numSplits-1 {
-			cond = fmt.Sprintf("(%s >= %d AND %s <= %d)", pk, cur, pk, maxVal.Int64)
+			cond = fmt.Sprintf("(%s >= %d AND %s <= %d)", pk, cur, pk, maxVal)
 		} else {
 			cond = fmt.Sprintf("(%s >= %d AND %s < %d)", pk, cur, pk, upper)
 		}
@@ -244,7 +264,43 @@ func (r *Reader) planRangeSplits(ctx context.Context, quotedTable, selectExpr st
 		queries = append(queries, fmt.Sprintf("SELECT %s FROM %s WHERE %s", selectExpr, quotedTable, cond))
 		cur = upper
 	}
+	r.log().Info("clickhouse", "split table=%s key=%s range=[%d,%d] -> %d split(s)", quotedTable, r.param.SplitPk, minVal, maxVal, len(queries))
 	return queries, true
+}
+
+func anyToInt64(val any) (int64, bool) {
+	val = derefValue(val)
+	if val == nil {
+		return 0, false
+	}
+	switch v := val.(type) {
+	case int64:
+		return v, true
+	case int32:
+		return int64(v), true
+	case int16:
+		return int64(v), true
+	case int8:
+		return int64(v), true
+	case int:
+		return int64(v), true
+	case uint64:
+		return int64(v), true
+	case uint32:
+		return int64(v), true
+	case uint16:
+		return int64(v), true
+	case uint8:
+		return int64(v), true
+	case []byte:
+		n, err := strconv.ParseInt(strings.TrimSpace(string(v)), 10, 64)
+		return n, err == nil
+	case string:
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		return n, err == nil
+	default:
+		return 0, false
+	}
 }
 
 func (r *Reader) ReadSplit(
