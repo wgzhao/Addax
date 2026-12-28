@@ -121,11 +121,31 @@ type hiveReaderParam struct {
 
 // Reader wraps rdbms.Reader with Hive-specific parameter validation and fetchSize propagation.
 type Reader struct {
-	inner *rdbms.Reader
+	inner              *rdbms.Reader
+	defaultSplitFactor int
+	logger             spi.Logger
 }
 
 func NewReader() *Reader {
 	return &Reader{}
+}
+
+func (r *Reader) SetLogger(l spi.Logger) {
+	if l != nil {
+		r.logger = l
+		if r.inner != nil {
+			r.inner.SetLogger(l)
+		}
+	}
+}
+
+func (r *Reader) SetDefaultSplitFactor(factor int) {
+	if factor > 0 {
+		r.defaultSplitFactor = factor
+		if r.inner != nil {
+			r.inner.SetDefaultSplitFactor(factor)
+		}
+	}
 }
 
 func (r *Reader) Init(raw json.RawMessage) error {
@@ -153,6 +173,12 @@ func (r *Reader) Init(raw json.RawMessage) error {
 
 	d := &Dialect{FetchSize: p.FetchSize}
 	r.inner = rdbms.NewReader(d)
+	if r.logger != nil {
+		r.inner.SetLogger(r.logger)
+	}
+	if r.defaultSplitFactor > 0 {
+		r.inner.SetDefaultSplitFactor(r.defaultSplitFactor)
+	}
 	return r.inner.Init(normalized)
 }
 
