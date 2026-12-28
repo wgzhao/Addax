@@ -42,9 +42,7 @@ func TestReportJobStatisticsSuccess(t *testing.T) {
 			},
 		},
 		Core: &config.CoreConfig{
-			Core: config.CoreSection{
-				Server: config.ServerConfig{Address: srv.URL, Timeout: 5},
-			},
+			Server: config.ServerConfig{Address: srv.URL, Timeout: 5},
 		},
 	}
 
@@ -119,9 +117,7 @@ func TestReportJobStatisticsNonFatalOnServerError(t *testing.T) {
 
 	cfg := &config.JobConfig{
 		Core: &config.CoreConfig{
-			Core: config.CoreSection{
-				Server: config.ServerConfig{Address: srv.URL, Timeout: 2},
-			},
+			Server: config.ServerConfig{Address: srv.URL, Timeout: 2},
 		},
 	}
 	var logBuf bytes.Buffer

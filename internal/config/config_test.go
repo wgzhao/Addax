@@ -175,36 +175,27 @@ job:
 	}
 }
 
-func TestCoreConfigPrecedenceAndDeprecatedFields(t *testing.T) {
+func TestCoreConfigPrecedenceAndFlatSchema(t *testing.T) {
 	dir := t.TempDir()
 
-	// Mirrors Java Addax conf/core.json including deprecated entry.jvm and polling fields.
 	coreJSON := `{
-  "entry": {
-    "jvm": "-Xms32M -Xmx1G",
-    "environment": {}
+  "parallelism": 5,
+  "maxMemoryMB": 128,
+  "reportIntervalMs": 3000,
+  "server": {
+    "address": "http://127.0.0.1:8080",
+    "timeout": 15
   },
-  "common": {
-    "column": {
-      "datetimeFormat": "yyyy-MM-dd HH:mm:ss",
-      "timeZone": "Asia/Shanghai",
-      "encoding": "utf-8"
-    }
+  "rateLimit": {
+    "bytesPerSec": 1048576,
+    "rowsPerSec": 5000
   },
-  "core": {
-    "server": { "address": "http://127.0.0.1:8080", "timeout": 15 },
-    "transport": {
-      "channel": {
-        "speed": { "byte": 1048576, "record": 5000 },
-        "flowControlInterval": 20,
-        "capacity": 512,
-        "byteCapacity": 134217728
-      }
-    },
-    "container": {
-      "job": { "reportInterval": 3000, "sleepInterval": 3000 },
-      "taskGroup": { "channel": 5 }
-    }
+  "column": {
+    "datetimeFormat": "yyyy-MM-dd HH:mm:ss",
+    "dateFormat": "yyyy-MM-dd",
+    "timeFormat": "HH:mm:ss",
+    "timeZone": "Asia/Shanghai",
+    "encoding": "utf-8"
   }
 }`
 	corePath := filepath.Join(dir, "core.json")
@@ -228,27 +219,27 @@ func TestCoreConfigPrecedenceAndDeprecatedFields(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Job + core.json (no CLI overrides).
+	// 1. Job + flat core.json (no CLI overrides): speed.record must NOT derive/override channel.
 	cfg, err := LoadFileWithOptions(jobPath, LoadOptions{CoreConfigPath: corePath})
 	if err != nil {
 		t.Fatalf("LoadFileWithOptions: %v", err)
 	}
-	if cfg.Job.Setting.Speed.Channel != 1 {
-		t.Fatalf("channel = %d, want 1 (core.json taskGroup.channel must not override unset job channel)", cfg.Job.Setting.Speed.Channel)
+	if cfg.Job.Setting.Speed.Channel != 5 {
+		t.Fatalf("channel = %d, want 5 from core.json parallelism", cfg.Job.Setting.Speed.Channel)
 	}
 	if cfg.Job.Setting.Speed.Byte != 1048576 {
-		t.Fatalf("speed.byte = %d, want 1048576 from core.json", cfg.Job.Setting.Speed.Byte)
+		t.Fatalf("speed.byte = %d, want 1048576 from core.json rateLimit.bytesPerSec", cfg.Job.Setting.Speed.Byte)
 	}
 	if cfg.Job.Setting.Speed.Record != 2000 {
 		t.Fatalf("speed.record = %d, want 2000 from job.json", cfg.Job.Setting.Speed.Record)
 	}
 	if cfg.MaxMemoryMB != 128 {
-		t.Fatalf("MaxMemoryMB = %d, want 128 from core.json byteCapacity", cfg.MaxMemoryMB)
+		t.Fatalf("MaxMemoryMB = %d, want 128 from core.json maxMemoryMB", cfg.MaxMemoryMB)
 	}
 	if cfg.ReportInterval != 3000 {
-		t.Fatalf("ReportInterval = %d, want 3000 from core.json", cfg.ReportInterval)
+		t.Fatalf("ReportInterval = %d, want 3000 from core.json reportIntervalMs", cfg.ReportInterval)
 	}
-	if cfg.Core.Common.Column.TimeZone != "Asia/Shanghai" || cfg.Core.Core.Server.Timeout != 15 {
+	if cfg.Core.Column.TimeZone != "Asia/Shanghai" || cfg.Core.Server.Address != "http://127.0.0.1:8080" || cfg.Core.Server.Timeout != 15 {
 		t.Fatalf("core metadata mismatch: %+v", cfg.Core)
 	}
 
@@ -277,7 +268,7 @@ func TestCoreConfigPrecedenceAndDeprecatedFields(t *testing.T) {
 func TestSettingFallbackLocationsAndFormatting(t *testing.T) {
 	dir := t.TempDir()
 	corePath := filepath.Join(dir, "core.json")
-	if err := os.WriteFile(corePath, []byte(`{"core":{"container":{"taskGroup":{"channel":5}}}}`), 0o644); err != nil {
+	if err := os.WriteFile(corePath, []byte(`{"parallelism":5}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 

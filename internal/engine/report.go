@@ -75,12 +75,12 @@ func reportJobStatistics(ctx context.Context, cfg *config.JobConfig, opts Option
 	if cfg == nil || cfg.Core == nil {
 		return
 	}
-	reportURL := strings.TrimSpace(cfg.Core.Core.Server.Address)
+	reportURL := strings.TrimSpace(cfg.Core.Server.Address)
 	if reportURL == "" {
 		return
 	}
 
-	timeoutSec := cfg.Core.Core.Server.Timeout
+	timeoutSec := cfg.Core.Server.Timeout
 	if timeoutSec <= 0 {
 		timeoutSec = 5
 	}

@@ -273,12 +273,12 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 	logger.Debug("env", "os=%s/%s cpus=%d gomaxprocs=%d go=%s",
 		runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), runtime.GOMAXPROCS(0), runtime.Version())
 	if cfg.CoreConfigPath != "" {
-		tgCh := 0
+		parallelism := 0
 		if cfg.Core != nil {
-			tgCh = cfg.Core.Core.Container.TaskGroup.Channel
+			parallelism = cfg.Core.Parallelism
 		}
-		logger.Debug("config", "loaded core config %s (taskGroup.channel=%d reportInterval=%dms)",
-			cfg.CoreConfigPath, tgCh, cfg.ReportInterval)
+		logger.Debug("config", "loaded core config %s (parallelism=%d reportInterval=%dms)",
+			cfg.CoreConfigPath, parallelism, cfg.ReportInterval)
 	}
 	logger.Info("engine", "starting job=%s reader=%s writer=%s channel=%d batchSize=%d maxMemory=%dMB",
 		opts.JobID, content.Reader.Name, content.Writer.Name, concurrency, opts.BatchSize, opts.MaxMemoryMB)

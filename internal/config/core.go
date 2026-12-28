@@ -7,91 +7,57 @@ import (
 	"path/filepath"
 )
 
-// CoreConfig represents the supported subset of Java Addax's conf/core.json.
-// Deprecated fields (entry.jvm, entry.environment, flowControlInterval,
-// capacity, sleepInterval) are silently ignored.
+// CoreConfig represents Addax Go's flat conf/core.json configuration.
+// It intentionally drops Java Addax's deeply nested core.container / core.transport
+// layout while keeping the server section for addax-admin statistics reporting.
 type CoreConfig struct {
-	Common CommonSection `json:"common"`
-	Core   CoreSection   `json:"core"`
-}
-
-type CommonSection struct {
-	Column CommonColumnConfig `json:"column"`
-}
-
-type CommonColumnConfig struct {
-	DateTimeFormat string   `json:"datetimeFormat"`
-	TimeFormat     string   `json:"timeFormat"`
-	DateFormat     string   `json:"dateFormat"`
-	ExtraFormats   []string `json:"extraFormats"`
-	TimeZone       string   `json:"timeZone"`
-	Encoding       string   `json:"encoding"`
-}
-
-type CoreSection struct {
-	Server    ServerConfig    `json:"server"`
-	Transport TransportConfig `json:"transport"`
-	Container ContainerConfig `json:"container"`
+	Parallelism      int             `json:"parallelism"`
+	MaxMemoryMB      int             `json:"maxMemoryMB"`
+	ReportIntervalMs int             `json:"reportIntervalMs"`
+	Server           ServerConfig    `json:"server"`
+	RateLimit        RateLimitConfig `json:"rateLimit"`
+	Column           ColumnConfig    `json:"column"`
 }
 
 type ServerConfig struct {
 	Address string `json:"address"`
-	Timeout int    `json:"timeout"`
+	Timeout int    `json:"timeout"` // seconds
 }
 
-type TransportConfig struct {
-	Channel TransportChannelConfig `json:"channel"`
+type RateLimitConfig struct {
+	BytesPerSec int64 `json:"bytesPerSec"` // <= 0 means unlimited
+	RowsPerSec  int64 `json:"rowsPerSec"`  // <= 0 means unlimited
 }
 
-type TransportChannelConfig struct {
-	Speed        SpeedSpec `json:"speed"`
-	ByteCapacity int64     `json:"byteCapacity"`
-}
-
-type ContainerConfig struct {
-	Job       ContainerJobConfig       `json:"job"`
-	TaskGroup ContainerTaskGroupConfig `json:"taskGroup"`
-}
-
-type ContainerJobConfig struct {
-	ReportInterval int `json:"reportInterval"` // milliseconds
-}
-
-type ContainerTaskGroupConfig struct {
-	Channel int `json:"channel"`
+type ColumnConfig struct {
+	DateTimeFormat string   `json:"datetimeFormat"`
+	DateFormat     string   `json:"dateFormat"`
+	TimeFormat     string   `json:"timeFormat"`
+	ExtraFormats   []string `json:"extraFormats,omitempty"`
+	TimeZone       string   `json:"timeZone"`
+	Encoding       string   `json:"encoding"`
 }
 
 // DefaultCoreConfig returns built-in zero-config defaults.
 func DefaultCoreConfig() *CoreConfig {
 	return &CoreConfig{
-		Common: CommonSection{
-			Column: CommonColumnConfig{
-				DateTimeFormat: "yyyy-MM-dd HH:mm:ss",
-				TimeFormat:     "HH:mm:ss",
-				DateFormat:     "yyyy-MM-dd",
-				ExtraFormats:   []string{"yyyyMMdd"},
-				TimeZone:       "UTC",
-				Encoding:       "utf-8",
-			},
+		Parallelism:      5,
+		MaxMemoryMB:      64,
+		ReportIntervalMs: 10000, // 10s
+		Server: ServerConfig{
+			Timeout: 5,
 		},
-		Core: CoreSection{
-			Server: ServerConfig{
-				Timeout: 5,
-			},
-			Transport: TransportConfig{
-				Channel: TransportChannelConfig{
-					Speed:        SpeedSpec{Byte: -1, Record: -1},
-					ByteCapacity: 64 * 1024 * 1024, // 64 MiB
-				},
-			},
-			Container: ContainerConfig{
-				Job: ContainerJobConfig{
-					ReportInterval: 10000, // 10s
-				},
-				TaskGroup: ContainerTaskGroupConfig{
-					Channel: 5,
-				},
-			},
+		RateLimit: RateLimitConfig{
+			BytesPerSec: 0,
+			RowsPerSec:  0,
+		},
+		Column: ColumnConfig{
+			DateTimeFormat: "yyyy-MM-dd HH:mm:ss",
+			DateFormat:     "yyyy-MM-dd",
+			TimeFormat:     "HH:mm:ss",
+			ExtraFormats:   []string{"yyyyMMdd"},
+			TimeZone:       "UTC",
+			Encoding:       "utf-8",
 		},
 	}
 }

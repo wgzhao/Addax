@@ -206,94 +206,51 @@ func normalizeSettingLocations(cfg *JobConfig) {
 }
 
 func mergePrecedence(cfg *JobConfig, coreCfg *CoreConfig, opts LoadOptions) {
-	// Capture job/CLI-level global speed limits before core.json fallback so we
-	// can derive channel count from global-limit / per-channel-limit (matching
-	// Java JobContainer.adjustChannelNumber) when channel is not explicitly set.
-	jobByteLimit := cfg.Job.Setting.Speed.Byte
-	if opts.SpeedByteOverride > 0 {
-		jobByteLimit = opts.SpeedByteOverride
-	}
-	jobRecordLimit := cfg.Job.Setting.Speed.Record
-	if opts.SpeedRecordOverride > 0 {
-		jobRecordLimit = opts.SpeedRecordOverride
-	}
-
 	// Channel precedence:
-	//   CLI -channel > job.setting.speed.channel > byte/record speed derivation
-	//   > core.container.taskGroup.channel (global default) > 1.
+	//   CLI -channel > job.setting.speed.channel > core.json parallelism > 1.
+	// speed.byte / speed.record and rateLimit only throttle throughput and never
+	// implicitly change concurrency.
 	if opts.ChannelOverride > 0 {
 		cfg.Job.Setting.Speed.Channel = opts.ChannelOverride
 	} else if cfg.Job.Setting.Speed.Channel <= 0 {
-		derived := deriveChannelFromSpeed(jobByteLimit, jobRecordLimit, coreCfg)
-		switch {
-		case derived > 0:
-			cfg.Job.Setting.Speed.Channel = derived
-		case coreCfg != nil && coreCfg.Core.Container.TaskGroup.Channel > 0:
-			cfg.Job.Setting.Speed.Channel = coreCfg.Core.Container.TaskGroup.Channel
-		default:
+		if coreCfg != nil && coreCfg.Parallelism > 0 {
+			cfg.Job.Setting.Speed.Channel = coreCfg.Parallelism
+		} else {
 			cfg.Job.Setting.Speed.Channel = 1
 		}
 	}
 
-	// Speed byte limit: CLI > Job > core.json > unlimited (-1 / 0).
+	// Speed byte limit: CLI > Job > core.json rateLimit.bytesPerSec > unlimited.
 	if opts.SpeedByteOverride > 0 {
 		cfg.Job.Setting.Speed.Byte = opts.SpeedByteOverride
-	} else if cfg.Job.Setting.Speed.Byte == 0 && coreCfg != nil && coreCfg.Core.Transport.Channel.Speed.Byte > 0 {
-		cfg.Job.Setting.Speed.Byte = coreCfg.Core.Transport.Channel.Speed.Byte
+	} else if cfg.Job.Setting.Speed.Byte == 0 && coreCfg != nil && coreCfg.RateLimit.BytesPerSec > 0 {
+		cfg.Job.Setting.Speed.Byte = coreCfg.RateLimit.BytesPerSec
 	}
 
-	// Speed record limit: CLI > Job > core.json > unlimited (-1 / 0).
+	// Speed record limit: CLI > Job > core.json rateLimit.rowsPerSec > unlimited.
 	if opts.SpeedRecordOverride > 0 {
 		cfg.Job.Setting.Speed.Record = opts.SpeedRecordOverride
-	} else if cfg.Job.Setting.Speed.Record == 0 && coreCfg != nil && coreCfg.Core.Transport.Channel.Speed.Record > 0 {
-		cfg.Job.Setting.Speed.Record = coreCfg.Core.Transport.Channel.Speed.Record
+	} else if cfg.Job.Setting.Speed.Record == 0 && coreCfg != nil && coreCfg.RateLimit.RowsPerSec > 0 {
+		cfg.Job.Setting.Speed.Record = coreCfg.RateLimit.RowsPerSec
 	}
 
-	// MaxMemoryMB: CLI > core.json byteCapacity > default (64 MB).
+	// MaxMemoryMB: CLI > core.json maxMemoryMB > default (64 MB).
 	if opts.MaxMemoryMBOverride > 0 {
 		cfg.MaxMemoryMB = opts.MaxMemoryMBOverride
-	} else if coreCfg != nil && coreCfg.Core.Transport.Channel.ByteCapacity > 0 {
-		mb := int(coreCfg.Core.Transport.Channel.ByteCapacity / (1024 * 1024))
-		if mb < 1 {
-			mb = 1
-		}
-		cfg.MaxMemoryMB = mb
+	} else if coreCfg != nil && coreCfg.MaxMemoryMB > 0 {
+		cfg.MaxMemoryMB = coreCfg.MaxMemoryMB
 	} else {
 		cfg.MaxMemoryMB = 64
 	}
 
-	// ReportInterval (ms): CLI > Job > core.json > default (10000 ms).
+	// ReportInterval (ms): CLI > Job > core.json reportIntervalMs > default (10000 ms).
 	if opts.ReportIntervalOverride != nil {
 		cfg.ReportInterval = *opts.ReportIntervalOverride
 	} else if cfg.Job.Setting.ReportInterval != nil {
 		cfg.ReportInterval = *cfg.Job.Setting.ReportInterval
 	} else if coreCfg != nil {
-		cfg.ReportInterval = coreCfg.Core.Container.Job.ReportInterval
+		cfg.ReportInterval = coreCfg.ReportIntervalMs
 	} else {
 		cfg.ReportInterval = 10000
 	}
-}
-
-// deriveChannelFromSpeed computes channel concurrency from global byte/record
-// speed limits divided by core.json's per-channel limits, mirroring Java
-// JobContainer.adjustChannelNumber. Returns 0 if neither limit applies.
-func deriveChannelFromSpeed(jobByte, jobRecord int64, coreCfg *CoreConfig) int {
-	if coreCfg == nil {
-		return 0
-	}
-	chByte := coreCfg.Core.Transport.Channel.Speed.Byte
-	chRecord := coreCfg.Core.Transport.Channel.Speed.Record
-
-	derived := 0
-	if jobByte > 0 && chByte > 0 {
-		n := max(int(jobByte/chByte), 1)
-		derived = n
-	}
-	if jobRecord > 0 && chRecord > 0 {
-		n := max(int(jobRecord/chRecord), 1)
-		if derived == 0 || n < derived {
-			derived = n
-		}
-	}
-	return derived
 }
