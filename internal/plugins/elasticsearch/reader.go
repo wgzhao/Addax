@@ -61,6 +61,20 @@ type Reader struct {
 	searches   []json.RawMessage
 	columns    []readerColumn
 	schema     *columnar.Schema
+	logger     spi.Logger
+}
+
+func (r *Reader) SetLogger(l spi.Logger) {
+	if l != nil {
+		r.logger = l
+	}
+}
+
+func (r *Reader) log() spi.Logger {
+	if r.logger != nil {
+		return r.logger
+	}
+	return spi.NopLogger{}
 }
 
 type readerSplitPayload struct {
@@ -260,7 +274,11 @@ func (r *Reader) readSingleSearch(
 	if err != nil {
 		return err
 	}
-	return r.emitHits(ctx, splitID, resp.Hits.Hits, pool, sink)
+	if err := r.emitHits(ctx, splitID, resp.Hits.Hits, pool, sink); err != nil {
+		return err
+	}
+	r.log().Info("elasticsearch", "read finished: %d records", len(resp.Hits.Hits))
+	return nil
 }
 
 func (r *Reader) readWithScroll(
@@ -272,6 +290,7 @@ func (r *Reader) readWithScroll(
 ) error {
 	if _, ok := bodyMap["size"]; !ok {
 		bodyMap["size"] = r.batchSize
+		r.log().Info("elasticsearch", "using scroll page size batchSize=%d", r.batchSize)
 	}
 	reqBytes, err := json.Marshal(bodyMap)
 	if err != nil {
@@ -299,10 +318,12 @@ func (r *Reader) readWithScroll(
 		}
 	}()
 
+	total := 0
 	for len(resp.Hits.Hits) > 0 {
 		if err := r.emitHits(ctx, splitID, resp.Hits.Hits, pool, sink); err != nil {
 			return err
 		}
+		total += len(resp.Hits.Hits)
 		if scrollID == "" {
 			break
 		}
@@ -325,6 +346,7 @@ func (r *Reader) readWithScroll(
 			scrollID = resp.ScrollID
 		}
 	}
+	r.log().Info("elasticsearch", "read finished: %d records", total)
 	return nil
 }
 
@@ -343,12 +365,15 @@ func (r *Reader) readWithPIT(
 
 	if _, ok := bodyMap["size"]; !ok {
 		bodyMap["size"] = r.batchSize
+		r.log().Info("elasticsearch", "using pit page size batchSize=%d", r.batchSize)
 	}
 	if _, ok := bodyMap["sort"]; !ok {
 		bodyMap["sort"] = []any{map[string]string{"_shard_doc": "asc"}}
 	}
 
 	var searchAfter []any
+	total := 0
+	pages := 0
 	for {
 		bodyMap["pit"] = map[string]any{
 			"id":         pitID,
@@ -381,12 +406,15 @@ func (r *Reader) readWithPIT(
 		if err := r.emitHits(ctx, splitID, resp.Hits.Hits, pool, sink); err != nil {
 			return err
 		}
+		total += len(resp.Hits.Hits)
+		pages++
 		last := resp.Hits.Hits[len(resp.Hits.Hits)-1]
 		if len(last.Sort) == 0 {
 			break
 		}
 		searchAfter = last.Sort
 	}
+	r.log().Info("elasticsearch", "read finished: %d records (%d pit pages)", total, pages)
 	return nil
 }
 
