@@ -602,16 +602,35 @@ type bqSplitWriter struct {
 	pending int
 }
 
+type dirtyRecordError struct {
+	count int64
+	err   error
+}
+
+func (e *dirtyRecordError) Error() string {
+	return fmt.Sprintf("%d dirty row(s): %v", e.count, e.err)
+}
+
+func (e *dirtyRecordError) Unwrap() error { return e.err }
+
+func (e *dirtyRecordError) FailedRows() int64 { return e.count }
+
 func (s *bqSplitWriter) WriteBatch(ctx context.Context, batch *columnar.Batch) error {
 	if len(batch.Columns) != len(s.parent.resolvedCols) {
 		return fmt.Errorf("bigquerywriter: batch has %d columns, expected %d",
 			len(batch.Columns), len(s.parent.resolvedCols))
 	}
 
+	var (
+		dirtyCount int64
+		lastErr    error
+	)
 	for row := range batch.NumRows {
 		line, err := serializeNDJSONRow(batch, row, s.parent.resolvedCols)
 		if err != nil {
-			return fmt.Errorf("bigquerywriter: serialize row %d: %w", row, err)
+			dirtyCount++
+			lastErr = fmt.Errorf("bigquerywriter: serialize row %d: %w", row, err)
+			continue
 		}
 		s.buf.Write(line)
 		s.buf.WriteByte('\n')
@@ -622,6 +641,9 @@ func (s *bqSplitWriter) WriteBatch(ctx context.Context, batch *columnar.Batch) e
 				return err
 			}
 		}
+	}
+	if dirtyCount > 0 {
+		return &dirtyRecordError{count: dirtyCount, err: lastErr}
 	}
 	return nil
 }
@@ -685,6 +707,27 @@ func serializeNDJSONRow(batch *columnar.Batch, row int, fields []*bigquery.Field
 
 func convertColumnForBQ(cv *columnar.ColumnVector, row int, f *bigquery.FieldSchema) (any, error) {
 	switch f.Type {
+	case bigquery.IntegerFieldType:
+		switch cv.Type {
+		case columnar.TypeLong:
+			return cv.Int64s[row], nil
+		default:
+			return strconv.ParseInt(strings.TrimSpace(columnToText(cv, row)), 10, 64)
+		}
+	case bigquery.FloatFieldType:
+		switch cv.Type {
+		case columnar.TypeDouble:
+			return cv.Float64s[row], nil
+		default:
+			return strconv.ParseFloat(strings.TrimSpace(columnToText(cv, row)), 64)
+		}
+	case bigquery.BooleanFieldType:
+		switch cv.Type {
+		case columnar.TypeBool:
+			return cv.Bools[row], nil
+		default:
+			return strconv.ParseBool(strings.TrimSpace(columnToText(cv, row)))
+		}
 	case bigquery.BytesFieldType:
 		if cv.Type == columnar.TypeBytes {
 			return base64.StdEncoding.EncodeToString(cv.BytesAt(row)), nil
