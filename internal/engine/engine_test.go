@@ -502,3 +502,60 @@ func TestApplyMemoryLimit(t *testing.T) {
 	}
 	restoreEnv()
 }
+
+func TestErrorTrackerDirtyWarnLogCapping(t *testing.T) {
+	var buf bytes.Buffer
+	logger := newJobLogger(&buf, LevelInfo, false)
+	limit := int64(100)
+	et := newErrorTracker(config.ErrorLimitSpec{Record: &limit}, logger)
+
+	totalCalls := int(maxDirtyWarnLogs) + 10
+	for i := range totalCalls {
+		if err := et.recordFailure(2, fmt.Errorf("bad row %d", i)); err != nil {
+			t.Fatalf("call %d: unexpected error within limit: %v", i, err)
+		}
+	}
+	wantFailed := int64(totalCalls * 2)
+	if got := et.failed.Load(); got != wantFailed {
+		t.Fatalf("failed count = %d, want %d", got, wantFailed)
+	}
+
+	rawLines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(rawLines) != int(maxDirtyWarnLogs) {
+		t.Fatalf("warn line count = %d, want %d; output:\n%s", len(rawLines), maxDirtyWarnLogs, buf.String())
+	}
+	for i, line := range rawLines {
+		if !strings.Contains(line, "WARN") || !strings.Contains(line, "tolerated dirty record(s):") {
+			t.Fatalf("line %d missing expected WARN content: %q", i, line)
+		}
+	}
+	if !strings.Contains(rawLines[len(rawLines)-1], "further dirty record warnings suppressed") {
+		t.Fatalf("last WARN line missing suppression notice: %q", rawLines[len(rawLines)-1])
+	}
+
+	// Exceeding errorLimit.record returns an error without emitting an extra tolerated WARN.
+	if err := et.recordFailure(50, errors.New("too many")); err == nil || !strings.Contains(err.Error(), "exceeds errorLimit.record") {
+		t.Fatalf("expected errorLimit.record exceeded error, got: %v", err)
+	}
+	if got := strings.Count(buf.String(), "\n"); got != int(maxDirtyWarnLogs) {
+		t.Fatalf("line count after limit exceeded = %d, want %d", got, maxDirtyWarnLogs)
+	}
+
+	// Nil logger remains safe.
+	etNil := newErrorTracker(config.ErrorLimitSpec{Record: &limit}, nil)
+	if err := etNil.recordFailure(1, errors.New("no logger")); err != nil {
+		t.Fatalf("nil logger recordFailure returned unexpected error: %v", err)
+	}
+
+	// Fail-Fast mode returns the original error without logging a tolerated WARN.
+	var ffBuf bytes.Buffer
+	ffLogger := newJobLogger(&ffBuf, LevelInfo, false)
+	etFF := newErrorTracker(config.ErrorLimitSpec{}, ffLogger)
+	sentinel := errors.New("fail-fast error")
+	if err := etFF.recordFailure(1, sentinel); !errors.Is(err, sentinel) {
+		t.Fatalf("fail-fast error = %v, want %v", err, sentinel)
+	}
+	if ffBuf.Len() != 0 {
+		t.Fatalf("expected no WARN log in fail-fast mode, got: %q", ffBuf.String())
+	}
+}
