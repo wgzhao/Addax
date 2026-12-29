@@ -174,19 +174,26 @@ func DryRun(cfg *config.JobConfig, jobID string) (*DryRunResult, error) {
 	}, nil
 }
 
+// maxDirtyWarnLogs caps per-job WARN messages for tolerated dirty records so
+// high-volume dirty runs do not flood stderr or log files.
+const maxDirtyWarnLogs int64 = 20
+
 type errorTracker struct {
 	limit    config.ErrorLimitSpec
 	tolerant bool
 	failed   atomic.Int64
+	warned   atomic.Int64
+	logger   *jobLogger
 }
 
-func newErrorTracker(el config.ErrorLimitSpec) *errorTracker {
+func newErrorTracker(el config.ErrorLimitSpec, logger *jobLogger) *errorTracker {
 	// Default is strict Fail-Fast; tolerance is only active when explicitly
 	// configured with record > 0 or percentage > 0.
 	tolerant := (el.Record != nil && *el.Record > 0) || (el.Percentage != nil && *el.Percentage > 0)
 	return &errorTracker{
 		limit:    el,
 		tolerant: tolerant,
+		logger:   logger,
 	}
 }
 
@@ -205,6 +212,15 @@ func (et *errorTracker) recordFailure(batchRows int, err error) error {
 	totalFailed := et.failed.Add(n)
 	if et.limit.Record != nil && *et.limit.Record >= 0 && totalFailed > *et.limit.Record {
 		return fmt.Errorf("dirty record count %d exceeds errorLimit.record %d (last error: %w)", totalFailed, *et.limit.Record, err)
+	}
+	if et.logger != nil {
+		if count := et.warned.Add(1); count <= maxDirtyWarnLogs {
+			if count == maxDirtyWarnLogs {
+				et.logger.Warn("engine", "tolerated dirty record(s): failed=%d totalFailed=%d err=%v (further dirty record warnings suppressed)", n, totalFailed, err)
+			} else {
+				et.logger.Warn("engine", "tolerated dirty record(s): failed=%d totalFailed=%d err=%v", n, totalFailed, err)
+			}
+		}
 	}
 	return nil
 }
@@ -474,7 +490,7 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 	logger.Debug("engine", "initialized poolSlots=%d batchSize=%d maxMemory=%dMB workers=%d",
 		poolSlots, opts.BatchSize, opts.MaxMemoryMB, min(concurrency, len(pendingRecords)))
 	limiter := newSpeedLimiter(cfg.Job.Setting.RateLimit.BytesPerSec, cfg.Job.Setting.RateLimit.RowsPerSec)
-	errTracker := newErrorTracker(cfg.Job.Setting.ErrorLimit)
+	errTracker := newErrorTracker(cfg.Job.Setting.ErrorLimit, logger)
 
 	if cfg.Job.Setting.RateLimit.BytesPerSec > 0 || cfg.Job.Setting.RateLimit.RowsPerSec > 0 {
 		logger.Info("engine", "rate limit active: byte=%d/s record=%d/s",
