@@ -23,7 +23,9 @@ func init() {
 type rawParam struct {
 	Column           []rawColumn `json:"column"`
 	SliceRecordCount int64       `json:"sliceRecordCount"`
-	// SplitsPerChannel optionally oversubscribes splits for work stealing (default 4).
+	// SplitCount sets an absolute split count independent of parallelism.
+	SplitCount int `json:"splitCount"`
+	// SplitsPerChannel optionally oversubscribes splits per channel (default 1).
 	SplitsPerChannel int `json:"splitsPerChannel"`
 }
 
@@ -77,6 +79,7 @@ type Reader struct {
 	schema           *columnar.Schema
 	columns          []compiledColumn
 	sliceRecordCount int64
+	splitCount       int
 	splitsPerChannel int
 }
 
@@ -95,9 +98,10 @@ func (r *Reader) Init(raw json.RawMessage) error {
 	}
 
 	r.sliceRecordCount = p.SliceRecordCount
+	r.splitCount = p.SplitCount
 	r.splitsPerChannel = p.SplitsPerChannel
 	if r.splitsPerChannel <= 0 {
-		r.splitsPerChannel = 4
+		r.splitsPerChannel = 1
 	}
 
 	fields := make([]columnar.Field, len(p.Column))
@@ -122,20 +126,24 @@ func (r *Reader) Schema() *columnar.Schema {
 }
 
 // Plan generates deterministic splits totaling concurrency * sliceRecordCount
-// (matching Addax's total record count semantics) while oversubscribing splits
-// so workers dynamically balance work.
+// (matching Addax's total record count semantics). It defaults to concurrency * 1
+// splits unless overridden by splitCount (absolute) or splitsPerChannel (multiplier).
 func (r *Reader) Plan(concurrency int) ([]spi.Split, error) {
 	if concurrency < 1 {
 		concurrency = 1
 	}
 	totalRows := int64(concurrency) * r.sliceRecordCount
-	numSplits := concurrency * r.splitsPerChannel
-	// Avoid tiny splits for small jobs.
-	if totalRows < int64(numSplits)*1024 {
-		numSplits = concurrency
+	var numSplits int
+	if r.splitCount > 0 {
+		numSplits = r.splitCount
+	} else {
+		numSplits = concurrency * r.splitsPerChannel
 	}
 	if int64(numSplits) > totalRows {
 		numSplits = int(totalRows)
+	}
+	if numSplits < 1 {
+		numSplits = 1
 	}
 
 	base := totalRows / int64(numSplits)
