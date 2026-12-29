@@ -38,16 +38,27 @@ func NewColumnVector(dt DataType, capacity int) ColumnVector {
 	return cv
 }
 
+// maxRetainedDataBytes caps the variable-length Data buffer retained across
+// batch resets so a single giant-row batch cannot permanently pin tens of MiB
+// per pool slot.
+const maxRetainedDataBytes = 4 << 20 // 4 MiB
+
 func (cv *ColumnVector) Reset() {
 	cv.HasNulls = false
 	cv.Valid = cv.Valid[:0]
 	cv.Int64s = cv.Int64s[:0]
 	cv.Float64s = cv.Float64s[:0]
 	cv.Bools = cv.Bools[:0]
-	cv.Data = cv.Data[:0]
 	if cv.Type == TypeString || cv.Type == TypeBytes {
+		if cap(cv.Data) > maxRetainedDataBytes {
+			cv.Data = nil
+		} else {
+			cv.Data = cv.Data[:0]
+		}
 		cv.Offsets = cv.Offsets[:1]
 		cv.Offsets[0] = 0
+	} else {
+		cv.Data = cv.Data[:0]
 	}
 }
 

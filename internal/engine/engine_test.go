@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -408,4 +409,96 @@ func TestEngineResumeIdempotencyAfterMidJobFailure(t *testing.T) {
 			t.Fatalf("row id %d written %d times, want 1", id, cnt)
 		}
 	}
+}
+
+func TestEstimateBatchKBAndCalcPoolSlots(t *testing.T) {
+	narrow := &columnar.Schema{
+		Fields: []columnar.Field{
+			{Name: "id", Type: columnar.TypeLong},
+		},
+	}
+	mixed := &columnar.Schema{
+		Fields: []columnar.Field{
+			{Name: "id", Type: columnar.TypeLong},
+			{Name: "score", Type: columnar.TypeDouble},
+			{Name: "active", Type: columnar.TypeBool},
+			{Name: "dt", Type: columnar.TypeDate},
+			{Name: "ts", Type: columnar.TypeTimestamp},
+			{Name: "tstz", Type: columnar.TypeTimestampTZ},
+			{Name: "name", Type: columnar.TypeString},
+			{Name: "raw", Type: columnar.TypeBytes},
+		},
+	}
+	wide := &columnar.Schema{
+		Fields: make([]columnar.Field, 10),
+	}
+	for i := range wide.Fields {
+		wide.Fields[i] = columnar.Field{Name: fmt.Sprintf("c%d", i), Type: columnar.TypeString}
+	}
+
+	if got := estimateBatchKB(narrow, 4096); got != 64 {
+		t.Fatalf("narrow 4096 rows: got %d KB, want 64 KB floor", got)
+	}
+	// mixed = 5*8 + 1 + 2*64 = 169 B/row; 169 * 4096 = 692224 B = 676 KB.
+	if got := estimateBatchKB(mixed, 4096); got != 676 {
+		t.Fatalf("mixed 4096 rows: got %d KB, want 676 KB", got)
+	}
+	// wide = 10*64 = 640 B/row; 640 * 4096 = 2621440 B = 2560 KB.
+	if got := estimateBatchKB(wide, 4096); got != 2560 {
+		t.Fatalf("wide 4096 rows: got %d KB, want 2560 KB", got)
+	}
+	// nil schema falls back to 64 B/row -> 256 KB for 4096 rows.
+	if got := estimateBatchKB(nil, 4096); got != 256 {
+		t.Fatalf("nil schema 4096 rows: got %d KB, want 256 KB", got)
+	}
+
+	// Small MaxMemoryMB caps wide schema below concurrency*2 when no transformer is active.
+	if got := calcPoolSlots(wide, 4, 4096, 8, false); got != 3 {
+		t.Fatalf("wide 8MB concurrency=4 no-tx: got %d slots, want 3", got)
+	}
+	// Tiny MaxMemoryMB never drops below 2 slots (deadlock safety).
+	if got := calcPoolSlots(wide, 4, 4096, 1, false); got != 2 {
+		t.Fatalf("wide 1MB concurrency=4 no-tx: got %d slots, want 2", got)
+	}
+	// With transformer enabled, keep at least concurrency*2 slots.
+	if got := calcPoolSlots(wide, 4, 4096, 8, true); got != 8 {
+		t.Fatalf("wide 8MB concurrency=4 with-tx: got %d slots, want 8", got)
+	}
+	// Generous MaxMemoryMB uses concurrency*4.
+	if got := calcPoolSlots(narrow, 4, 4096, 64, false); got != 16 {
+		t.Fatalf("narrow 64MB concurrency=4: got %d slots, want 16", got)
+	}
+}
+
+func TestApplyMemoryLimit(t *testing.T) {
+	orig := debug.SetMemoryLimit(-1)
+	defer debug.SetMemoryLimit(orig)
+
+	t.Setenv("GOMEMLIMIT", "")
+	restore := applyMemoryLimit(128)
+	if got := debug.SetMemoryLimit(-1); got != 128<<20 {
+		restore()
+		t.Fatalf("SetMemoryLimit = %d, want %d", got, int64(128<<20))
+	}
+	restore()
+	if got := debug.SetMemoryLimit(-1); got != orig {
+		t.Fatalf("after restore, SetMemoryLimit = %d, want %d", got, orig)
+	}
+
+	// Floor enforcement avoids pathological GC thrashing for tiny caps.
+	restoreFloor := applyMemoryLimit(1)
+	if got := debug.SetMemoryLimit(-1); got != minGoMemoryLimitBytes {
+		restoreFloor()
+		t.Fatalf("floor SetMemoryLimit = %d, want %d", got, minGoMemoryLimitBytes)
+	}
+	restoreFloor()
+
+	// Explicit GOMEMLIMIT env var takes precedence.
+	t.Setenv("GOMEMLIMIT", "256MiB")
+	restoreEnv := applyMemoryLimit(64)
+	if got := debug.SetMemoryLimit(-1); got != orig {
+		restoreEnv()
+		t.Fatalf("expected GOMEMLIMIT env to skip SetMemoryLimit, got %d want %d", got, orig)
+	}
+	restoreEnv()
 }
