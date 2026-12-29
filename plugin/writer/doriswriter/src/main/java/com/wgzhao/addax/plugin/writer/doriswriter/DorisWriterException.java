@@ -29,18 +29,37 @@ public class DorisWriterException
 
     private final Map<String, Object> response;
     private final boolean reCreateLabel;
+    private final boolean retryable;
 
     /** Doriswriterexception. */
     public DorisWriterException(String message, Map<String, Object> response, boolean reCreateLabel)
     {
+        this(message, response, reCreateLabel, true);
+    }
+
+    private DorisWriterException(String message, Map<String, Object> response, boolean reCreateLabel, boolean retryable)
+    {
         super(message);
         this.response = response;
         this.reCreateLabel = reCreateLabel;
+        this.retryable = retryable;
+    }
+
+    /** Creates the exception for a load whose outcome would not change by sending the batch again. */
+    public static DorisWriterException notRetryable(String message, Map<String, Object> response)
+    {
+        return new DorisWriterException(message, response, false, false);
     }
 
     /** Needrecreatelabel. */
     public boolean needReCreateLabel()
     {
         return reCreateLabel;
+    }
+
+    /** Whether sending the batch again may succeed. */
+    public boolean isRetryable()
+    {
+        return retryable;
     }
 }

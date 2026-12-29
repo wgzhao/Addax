@@ -57,13 +57,16 @@ public class DorisStreamLoadObserver
     private static final Logger LOG = LoggerFactory.getLogger(DorisStreamLoadObserver.class);
 
     private final DorisKey options;
+    private static final String RESULT_SUCCESS = "Success";
     private static final String RESULT_FAILED = "Fail";
     private static final String RESULT_LABEL_EXISTED = "Label Already Exists";
+    private static final String RESULT_PUBLISH_TIMEOUT = "Publish Timeout";
     private static final String LABEL_STATE_VISIBLE = "VISIBLE";
     private static final String LABEL_STATE_COMMITTED = "COMMITTED";
     private static final String RESULT_LABEL_PREPARE = "PREPARE";
     private static final String RESULT_LABEL_ABORTED = "ABORTED";
     private static final String RESULT_LABEL_UNKNOWN = "UNKNOWN";
+    private static final long MAX_PUBLISH_WAIT_MS = 300_000;
 
     private final String basicAuthHeader;
     private final List<String> hosts;
@@ -162,6 +165,13 @@ public class DorisStreamLoadObserver
                     "Failed to flush data to Doris.\n" + JSON.toJSONString(loadResult)
             );
         }
+        else if (options.isStrictLoadResult()) {
+            checkLoadedCompletely(loadResult, data);
+            if (RESULT_PUBLISH_TIMEOUT.equals(loadResult.get(keyStatus))) {
+                waitUntilVisible(host, data.getLabel(), loadResult);
+            }
+            markHostSuccess(host);
+        }
         else if (RESULT_LABEL_EXISTED.equals(loadResult.get(keyStatus))) {
             checkStreamLoadState(host, data.getLabel());
         }
@@ -170,52 +180,145 @@ public class DorisStreamLoadObserver
         }
     }
 
+    /**
+     * Accepts a load only when it holds every row of the batch.  Publish Timeout is a committed
+     * load with final row counts, the caller waits for it to become visible.  Label Already Exists
+     * (some earlier load has the label) comes without row counts and is rejected.  Doris has
+     * already decided on such a load and sending it again cannot change the outcome, hence the
+     * exception is not retryable.
+     */
+    private void checkLoadedCompletely(Map<String, Object> result, WriterTuple data)
+            throws DorisWriterException
+    {
+        List<String> problems = new ArrayList<>();
+        if (!RESULT_SUCCESS.equals(result.get("Status")) && !RESULT_PUBLISH_TIMEOUT.equals(result.get("Status"))) {
+            problems.add("Status is " + result.get("Status"));
+        }
+        if (!data.getLabel().equals(result.get("Label"))) {
+            problems.add("Label is " + result.get("Label"));
+        }
+        long rows = data.getRows().size();
+        expectRows(result, "NumberTotalRows", rows, problems);
+        expectRows(result, "NumberLoadedRows", rows, problems);
+        expectRows(result, "NumberFilteredRows", 0, problems);
+        expectRows(result, "NumberUnselectedRows", 0, problems);
+        if (!problems.isEmpty()) {
+            throw DorisWriterException.notRetryable(String.format(
+                    "Doris did not confirm all %d rows of label[%s] as loaded: %s.%n%s",
+                    rows, data.getLabel(), String.join(", ", problems), JSON.toJSONString(result)), result);
+        }
+    }
+
+    private static void expectRows(Map<String, Object> result, String key, long expected, List<String> problems)
+    {
+        Object value = result.get(key);
+        if (!(value instanceof Number) || ((Number) value).longValue() != expected) {
+            problems.add(key + " is " + value + " instead of " + expected);
+        }
+    }
+
+    /**
+     * Waits for a committed batch to become visible.  Failing at once would make someone run a job
+     * again whose rows are already in Doris, and with random labels that loads them twice.  The
+     * wait is bounded because publishing can be stuck for as long as a backend is down.  Running
+     * into the limit is not retryable: a resend could only end in Label Already Exists.
+     */
+    private void waitUntilVisible(String host, String label, Map<String, Object> loadResult)
+            throws IOException
+    {
+        LOG.info("The load of label[{}] is committed but not visible yet, waiting for it.", label);
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(MAX_PUBLISH_WAIT_MS);
+        long remainingMs = MAX_PUBLISH_WAIT_MS;
+        String last = null;
+        for (int i = 1; remainingMs > 0; i++) {
+            sleepBeforeStateCheck(label, Math.min(TimeUnit.SECONDS.toMillis(Math.min(i, 5)), remainingMs));
+            remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+            String state;
+            try {
+                // a hanging FE must not stretch the wait to the socket timeout, which is meant for loads
+                state = getLabelState(host, label, (int) Math.min(options.getSocketTimeout(), Math.max(remainingMs, 1_000)));
+            }
+            catch (IOException | RuntimeException e) {
+                // no usable answer says nothing about the load, which is committed either way
+                LOG.warn("Failed to get the state of label[{}], checking again.", label, e);
+                last = e.getMessage();
+                continue;
+            }
+            LOG.info("Checking label[{}] state[{}]", label, state);
+            if (LABEL_STATE_VISIBLE.equals(state)) {
+                return;
+            }
+            last = "state " + state;
+            if (!LABEL_STATE_COMMITTED.equals(state) && !RESULT_LABEL_PREPARE.equals(state)) {
+                throw DorisWriterException.notRetryable(String.format(
+                        "Doris reported label[%s] as committed, but it did not become visible: %s.%n%s",
+                        label, last, JSON.toJSONString(loadResult)), loadResult);
+            }
+        }
+        throw DorisWriterException.notRetryable(String.format(
+                "All rows of label[%s] are committed, but not visible after %d seconds: %s. They normally become "
+                        + "visible later, check the label before loading them again.%n%s",
+                label, TimeUnit.MILLISECONDS.toSeconds(MAX_PUBLISH_WAIT_MS), last, JSON.toJSONString(loadResult)), loadResult);
+    }
+
+    private static void sleepBeforeStateCheck(String label, long millis)
+            throws IOException
+    {
+        try {
+            TimeUnit.MILLISECONDS.sleep(millis);
+        }
+        catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while checking the state of label " + label, ex);
+        }
+    }
+
+    private String getLabelState(String host, String label, int socketTimeout)
+            throws IOException
+    {
+        HttpGet httpGet = new HttpGet(host + "/api/" + options.getDatabase() + "/get_load_state?label=" + label);
+        httpGet.setHeader("Authorization", basicAuthHeader);
+        httpGet.setConfig(RequestConfig.copy(requestConfig).setSocketTimeout(socketTimeout).build());
+        try (CloseableHttpResponse resp = httpClient.execute(httpGet)) {
+            HttpEntity respEntity = getHttpEntity(resp);
+            if (respEntity == null) {
+                throw new IOException(String.format("Failed to flush data to Doris, Error " +
+                        "could not get the final state of label[%s].\n", label), null);
+            }
+            Map<String, Object> result = (Map<String, Object>) JSON.parse(EntityUtils.toString(respEntity, StandardCharsets.UTF_8));
+            String labelState = result == null ? null : (String) result.get("data");
+            if (null == labelState) {
+                throw new IOException(String.format("Failed to flush data to Doris, Error " +
+                        "could not get the final state of label[%s]. response[%s]\n", label, JSON.toJSONString(result)), null);
+            }
+            return labelState;
+        }
+    }
+
     private void checkStreamLoadState(String host, String label)
             throws IOException
     {
         int idx = 0;
         while (true) {
-            try {
-                TimeUnit.SECONDS.sleep(Math.min(++idx, 5));
-            }
-            catch (InterruptedException ex) {
-                Thread.currentThread().interrupt();
-                throw new IOException("Interrupted while checking the state of label " + label, ex);
-            }
-            HttpGet httpGet = new HttpGet(host + "/api/" + options.getDatabase() + "/get_load_state?label=" + label);
-            httpGet.setHeader("Authorization", basicAuthHeader);
-            httpGet.setConfig(requestConfig);
-
-            try (CloseableHttpResponse resp = httpClient.execute(httpGet)) {
-                HttpEntity respEntity = getHttpEntity(resp);
-                if (respEntity == null) {
+            sleepBeforeStateCheck(label, TimeUnit.SECONDS.toMillis(Math.min(++idx, 5)));
+            String labelState = getLabelState(host, label, options.getSocketTimeout());
+            LOG.info("Checking label[{}] state[{}]\n", label, labelState);
+            switch (labelState) {
+                case LABEL_STATE_VISIBLE:
+                case LABEL_STATE_COMMITTED:
+                    markHostSuccess(host);
+                    return;
+                case RESULT_LABEL_PREPARE:
+                    continue;
+                case RESULT_LABEL_ABORTED:
+                    markHostFailure(host);
+                    throw new DorisWriterException(String.format("Failed to flush data to Doris, Error " +
+                            "label[%s] state[%s]\n", label, labelState), null, true);
+                case RESULT_LABEL_UNKNOWN:
+                default:
+                    markHostFailure(host);
                     throw new IOException(String.format("Failed to flush data to Doris, Error " +
-                            "could not get the final state of label[%s].\n", label), null);
-                }
-                Map<String, Object> result = (Map<String, Object>) JSON.parse(EntityUtils.toString(respEntity, StandardCharsets.UTF_8));
-                String labelState = result == null ? null : (String) result.get("data");
-                if (null == labelState) {
-                    throw new IOException(String.format("Failed to flush data to Doris, Error " +
-                            "could not get the final state of label[%s]. response[%s]\n", label, JSON.toJSONString(result)), null);
-                }
-                LOG.info("Checking label[{}] state[{}]\n", label, labelState);
-                switch (labelState) {
-                    case LABEL_STATE_VISIBLE:
-                    case LABEL_STATE_COMMITTED:
-                        markHostSuccess(host);
-                        return;
-                    case RESULT_LABEL_PREPARE:
-                        continue;
-                    case RESULT_LABEL_ABORTED:
-                        markHostFailure(host);
-                        throw new DorisWriterException(String.format("Failed to flush data to Doris, Error " +
-                                "label[%s] state[%s]\n", label, labelState), null, true);
-                    case RESULT_LABEL_UNKNOWN:
-                    default:
-                        markHostFailure(host);
-                        throw new IOException(String.format("Failed to flush data to Doris, Error " +
-                                "label[%s] state[%s]\n", label, labelState), null);
-                }
+                            "label[%s] state[%s]\n", label, labelState), null);
             }
         }
     }
