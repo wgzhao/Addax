@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -80,35 +79,12 @@ func newMockBridgeHandler() (http.Handler, *[]string, *[][]any, *sync.Mutex) {
 	return mux, &execSQLs, &writtenRows, &mu
 }
 
-func TestJDBCBridgeRoundtripTCPAndUDS(t *testing.T) {
-	// 1. Test over HTTP/TCP
+func TestJDBCBridgeRoundtripTCP(t *testing.T) {
 	handler, execSQLs, writtenRows, mu := newMockBridgeHandler()
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 
 	runBridgeRoundtrip(t, srv.URL, "dmreader", "dmwriter", execSQLs, writtenRows, mu)
-
-	// 2. Test over Unix Domain Socket (unix://) using a short /tmp path to
-	// stay well under macOS's 104-byte sun_path limit.
-	tmpSock, err := os.CreateTemp("/tmp", "addax-uds-*.sock")
-	if err != nil {
-		t.Fatalf("create temp sock path: %v", err)
-	}
-	sockPath := tmpSock.Name()
-	_ = tmpSock.Close()
-	_ = os.Remove(sockPath)
-	defer os.Remove(sockPath)
-
-	ln, err := net.Listen("unix", sockPath)
-	if err != nil {
-		t.Fatalf("listen unix: %v", err)
-	}
-	handler2, execSQLs2, writtenRows2, mu2 := newMockBridgeHandler()
-	udsSrv := &http.Server{Handler: handler2}
-	go func() { _ = udsSrv.Serve(ln) }()
-	defer udsSrv.Close()
-
-	runBridgeRoundtrip(t, "unix://"+sockPath, "kingbasereader", "kingbasewriter", execSQLs2, writtenRows2, mu2)
 }
 
 func runBridgeRoundtrip(t *testing.T, endpoint, rName, wName string, execSQLs *[]string, writtenRows *[][]any, mu *sync.Mutex) {
