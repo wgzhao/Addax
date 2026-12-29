@@ -248,7 +248,7 @@ func TestCoreConfigPrecedenceAndFlatSchema(t *testing.T) {
 	repOvr := 500
 	cfg2, err := LoadFileWithOptions(jobPath, LoadOptions{
 		CoreConfigPath:         corePath,
-		ChannelOverride:        8,
+		ParallelismOverride:    8,
 		SpeedByteOverride:      2048,
 		SpeedRecordOverride:    100,
 		MaxMemoryMBOverride:    32,

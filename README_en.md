@@ -86,7 +86,7 @@ docker build -t addax:next .
 ./bin/addax --version
 ```
 
-Key runtime flags: `--channel N`, `--batch-size N`, `--max-memory MB`, `--speed-byte N`, `--speed-record N`, `--core-config PATH`, `--log-level LEVEL`, `--log-dir DIR`, `--no-log-file`.
+Key runtime flags: `--parallelism N`, `--batch-size N`, `--max-memory MB`, `--speed-byte N`, `--speed-record N`, `--core-config PATH`, `--log-level LEVEL`, `--log-dir DIR`, `--no-log-file`.
 
 ## Roadmap & Architecture
 

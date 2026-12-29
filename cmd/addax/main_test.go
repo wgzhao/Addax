@@ -75,15 +75,23 @@ func TestCLICheckDryRunAndAttachedParams(t *testing.T) {
 		t.Fatalf("unexpected --check output: %q", out.String())
 	}
 
-	// Test --dry-run.
+	// Test --dry-run with --parallelism override.
 	out.Reset()
 	errBuf.Reset()
-	code = runCLI([]string{"--dry-run", "-p", "-DROWS=10 -DTAG=ok", jobPath}, &out, &errBuf)
+	code = runCLI([]string{"--dry-run", "--parallelism", "3", "-p", "-DROWS=10 -DTAG=ok", jobPath}, &out, &errBuf)
 	if code != 0 {
 		t.Fatalf("--dry-run exited %d: %s", code, errBuf.String())
 	}
-	if !strings.Contains(out.String(), "DRY-RUN OK:") || !strings.Contains(out.String(), "Splits (2):") {
+	if !strings.Contains(out.String(), "DRY-RUN OK:") || !strings.Contains(out.String(), "parallelism=3") || !strings.Contains(out.String(), "Splits (3):") {
 		t.Fatalf("unexpected --dry-run output: %q", out.String())
+	}
+
+	// Ensure removed --channel flag is rejected.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI([]string{"--channel", "2", jobPath}, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("expected exit 2 for removed --channel flag, got %d (stderr=%q)", code, errBuf.String())
 	}
 }
 
