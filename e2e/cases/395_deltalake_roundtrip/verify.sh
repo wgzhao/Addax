@@ -60,7 +60,7 @@ assert_file_matches "$part_actual" "$CASE_DIR/expect.txt"
 cat >"$E2E_CASE_WORK/ntz_write.json" <<JSON
 {
   "job": {
-    "setting": { "speed": { "channel": 1 }, "errorLimit": { "record": 0 } },
+    "setting": { "parallelism": 1, "errorLimit": { "record": 0 } },
     "content": [{
       "reader": {
         "name": "txtfilereader",
@@ -96,7 +96,7 @@ JSON
 cat >"$E2E_CASE_WORK/ntz_read.json" <<JSON
 {
   "job": {
-    "setting": { "speed": { "channel": 1 }, "errorLimit": { "record": 0 } },
+    "setting": { "parallelism": 1, "errorLimit": { "record": 0 } },
     "content": [{
       "reader": {
         "name": "deltalakereader",

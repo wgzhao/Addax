@@ -43,7 +43,7 @@ CSV
 cat >"$E2E_CASE_WORK/tz_write.json" <<JSON
 {
   "job": {
-    "setting": { "speed": { "channel": 2 }, "errorLimit": { "record": 0 } },
+    "setting": { "parallelism": 2, "errorLimit": { "record": 0 } },
     "content": [{
       "reader": {
         "name": "txtfilereader",
@@ -83,7 +83,7 @@ JSON
 cat >"$E2E_CASE_WORK/tz_read.json" <<JSON
 {
   "job": {
-    "setting": { "speed": { "channel": 1 }, "errorLimit": { "record": 0 } },
+    "setting": { "parallelism": 1, "errorLimit": { "record": 0 } },
     "content": [{
       "reader": {
         "name": "bigqueryreader",
@@ -159,7 +159,7 @@ CSV
 cat >"$E2E_CASE_WORK/pre1582_write.json" <<JSON
 {
   "job": {
-    "setting": { "speed": { "channel": 1 }, "errorLimit": { "record": 0 } },
+    "setting": { "parallelism": 1, "errorLimit": { "record": 0 } },
     "content": [{
       "reader": {
         "name": "txtfilereader",
@@ -196,7 +196,7 @@ JSON
 cat >"$E2E_CASE_WORK/pre1582_read.json" <<JSON
 {
   "job": {
-    "setting": { "speed": { "channel": 1 }, "errorLimit": { "record": 0 } },
+    "setting": { "parallelism": 1, "errorLimit": { "record": 0 } },
     "content": [{
       "reader": {
         "name": "bigqueryreader",
@@ -239,7 +239,7 @@ assert_file_matches "$pre1582_actual" "$E2E_CASE_OUT/pre1582_in.csv"
 cat >"$E2E_CASE_WORK/empty_nonempty_check.json" <<JSON
 {
   "job": {
-    "setting": { "speed": { "channel": 1 }, "errorLimit": { "record": 0 } },
+    "setting": { "parallelism": 1, "errorLimit": { "record": 0 } },
     "content": [{
       "reader": {
         "name": "txtfilereader",
@@ -283,7 +283,7 @@ CSV
 cat >"$E2E_CASE_WORK/dirty_write.json" <<JSON
 {
   "job": {
-    "setting": { "speed": { "channel": 1 }, "errorLimit": { "record": 1 } },
+    "setting": { "parallelism": 1, "errorLimit": { "record": 1 } },
     "content": [{
       "reader": {
         "name": "txtfilereader",
