@@ -45,8 +45,7 @@ func (r *Reader) planSplitsForTable(
 	case columnar.TypeDate, columnar.TypeTimestamp, columnar.TypeTimestampTZ:
 		queries, ok, err = r.planTimeRangeSplits(ctx, db, quotedTable, selectExpr, pk, pkType, targetSplits)
 	case columnar.TypeString:
-		// Lightweight MIN/MAX range splitting is not supported for string keys.
-		return nil, false, nil
+		queries, ok, err = r.planStringRangeSplits(ctx, db, quotedTable, selectExpr, pk, targetSplits)
 	default:
 		// Try lightweight integer range splitting; fall back to single split if inapplicable.
 		queries, ok, err = r.planIntRangeSplits(ctx, db, quotedTable, selectExpr, pk, targetSplits)

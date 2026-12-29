@@ -74,7 +74,7 @@ func TestSplitPkStringDateSkewAndMultiDB(t *testing.T) {
 		minSplits int
 	}{
 		{
-			name: "string splitPk falls back to single split",
+			name: "string splitPk",
 			param: map[string]any{
 				"column":           []string{"id", "code", "dt", "val"},
 				"splitPk":          "code",
@@ -82,7 +82,7 @@ func TestSplitPkStringDateSkewAndMultiDB(t *testing.T) {
 				"connection":       []map[string]any{{"jdbcUrl": []string{"jdbc:sqlite:" + db1Path}, "table": []string{"items"}}},
 			},
 			wantRows:  8,
-			minSplits: 1,
+			minSplits: 4,
 		},
 		{
 			name: "date splitPk",
