@@ -32,7 +32,7 @@ done
 
 for ch in $CHANNELS; do
     out="$PERF_DIR/results/channel-${ch}-${CASE}"
-    args=(--quick --channel "$ch" --case "$CASE" --out "$out")
+    args=(--quick --parallelism "$ch" --case "$CASE" --out "$out")
     [ -n "$HOME_ARG" ] && args+=(--home "$HOME_ARG")
     [ -n "$ROWS" ] && args+=(--rows "$ROWS")
     [ -n "$HEAP" ] && args+=(--heap "$HEAP")

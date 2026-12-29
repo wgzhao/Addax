@@ -39,8 +39,8 @@ type Reader interface {
 	Close() error
 }
 
-// SplitFactorAware is an optional hook a Reader can implement to receive the
-// per-channel split multiplier from conf/core.json (core.container.taskGroup.channel).
+// SplitFactorAware is an optional hook a Reader can implement to receive a
+// per-worker split multiplier for split planning.
 type SplitFactorAware interface {
 	SetDefaultSplitFactor(factor int)
 }

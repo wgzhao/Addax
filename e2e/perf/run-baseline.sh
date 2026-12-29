@@ -9,7 +9,7 @@
 #
 #   ./e2e/perf/run-baseline.sh --list
 #   ./e2e/perf/run-baseline.sh --quick --case stream_sink
-#   ./e2e/perf/run-baseline.sh --case 'mysql_hdfs_*' --channel 4 --runs 3
+#   ./e2e/perf/run-baseline.sh --case 'mysql_hdfs_*' --parallelism 4 --runs 3
 #   ./e2e/perf/run-baseline.sh --seed --case mysql_hdfs_text
 #
 # See e2e/perf/README.md for the scenarios and the interpretation.
@@ -50,7 +50,7 @@ Options:
   --runs <n>          measured repetitions (default: 3)
   --warmup <n>        discarded warmup repetitions (default: 1)
   --profile <0|1>     run one extra JFR-profiled repetition (default: 1)
-  --channel <n>       job.setting.speed.channel (default: 4)
+  --parallelism <n>   job.setting.parallelism (default: 4)
   --rows <n>          expected total rows for the synthetic reader (default: 2,000,000)
   --heap <size>       -Xms/-Xmx value (default: 4g)
   --home <dir>        Addax distribution (default: $ADDAX_HOME, newest target/addax-*, /opt/app/addax)
@@ -72,7 +72,7 @@ while [ $# -gt 0 ]; do
         --runs) RUNS="$2"; shift 2 ;;
         --warmup) WARMUP="$2"; shift 2 ;;
         --profile) PROFILE="$2"; shift 2 ;;
-        --channel) CHANNEL="$2"; shift 2 ;;
+        --parallelism) CHANNEL="$2"; shift 2 ;;
         --rows) ROWS="$2"; shift 2 ;;
         --heap) HEAP="$2"; shift 2 ;;
         --home) HOME_ARG="$2"; shift 2 ;;
@@ -116,8 +116,8 @@ fi
 
 [ "$RUNS" -ge 1 ] || die "--runs must be >= 1"
 [ "$WARMUP" -ge 0 ] || die "--warmup must be >= 0"
-[ "$CHANNEL" -ge 1 ] || die "--channel must be >= 1"
-[ "$ROWS" -ge "$CHANNEL" ] || die "--rows must be >= --channel"
+[ "$CHANNEL" -ge 1 ] || die "--parallelism must be >= 1"
+[ "$ROWS" -ge "$CHANNEL" ] || die "--rows must be >= --parallelism"
 
 if [ -n "$HOME_ARG" ]; then
     ADDAX_HOME="$HOME_ARG"

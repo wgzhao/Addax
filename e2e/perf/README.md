@@ -91,8 +91,8 @@ local read can look 30% slower for reasons unrelated to the code.
 --case 'mysql_hdfs_*'   # substring/glob; default all non-local jobs
 --runs 3 --warmup 1     # measured / discarded repetitions
 --profile 0             # skip the JFR run
---channel 4             # job.setting.speed.channel
---rows 2000000          # synthetic total; sliceRecordCount = rows / channel
+--parallelism 4         # job.setting.parallelism
+--rows 2000000          # synthetic total; sliceRecordCount = rows / parallelism
 --heap 4g               # -Xms/-Xmx
 --home <dir>            # distribution (default: newest target/addax-*)
 --seed                  # run the MariaDB DDL/seed first

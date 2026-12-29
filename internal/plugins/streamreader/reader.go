@@ -25,7 +25,7 @@ type rawParam struct {
 	SliceRecordCount int64       `json:"sliceRecordCount"`
 	// SplitCount sets an absolute split count independent of parallelism.
 	SplitCount int `json:"splitCount"`
-	// SplitsPerChannel optionally oversubscribes splits per channel (default 1).
+	// SplitsPerChannel optionally oversubscribes splits per worker (default 1).
 	SplitsPerChannel int `json:"splitsPerChannel"`
 }
 
