@@ -32,6 +32,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.math.BigInteger;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
@@ -52,9 +53,13 @@ public class SingleTableSplitUtil
 {
     private static final Logger LOG = LoggerFactory.getLogger(SingleTableSplitUtil.class);
 
-    // Sorted by ASCII code ('0'-'9', 'A'-'Z', '_', 'a'-'z') as required by Arrays.binarySearch
+    // Sorted by ASCII code as required by Arrays.binarySearch
+    private static final char[] HEX_LOWER_CHARS = "0123456789abcdef".toCharArray();
+    private static final char[] HEX_UPPER_CHARS = "0123456789ABCDEF".toCharArray();
     private static final char[] ALLOWED_CHARS =
             "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz".toCharArray();
+    private static final int MAX_STRING_SPLIT_WINDOW = 64;
+    private static final int MAX_STRING_SPLIT_EXTENSION = 8;
 
     private SingleTableSplitUtil()
     {
@@ -410,105 +415,321 @@ public class SingleTableSplitUtil
     }
 
     /**
-     * Calculate split points for string type primary keys
+     * Calculate strictly increasing split points in {@code (min, max)} for string type primary keys.
+     * Equal-length numeric suffixes are split via {@link BigInteger} while preserving leading zeros;
+     * general strings are split across multiple character positions in a base matching their alphabet.
+     * Returns an empty list when no valid interior split point exists so the caller falls back to a single split.
      *
      * @param min Minimum value of the primary key
      * @param max Maximum value of the primary key
-     * @param numSplits Number of split points to generate
-     * @return List of split points
+     * @param numSplits Maximum number of interior split points to generate
+     * @return Strictly increasing list of split points within {@code (min, max)}
      */
-    private static List<Object> calculateStringSplitPoints(String min, String max, int numSplits)
+    static List<Object> calculateStringSplitPoints(String min, String max, int numSplits)
     {
-        // Generate split points using Stream API
-        if (numSplits <= 0 || min.compareTo(max) >= 0) {
-            return new ArrayList<>();
+        if (numSplits <= 0 || min == null || max == null || min.compareTo(max) >= 0) {
+            return Collections.emptyList();
         }
 
-        return java.util.stream.IntStream.rangeClosed(1, numSplits)
-                .mapToObj(i -> calculateStringBetween(min, max, (double) i / (numSplits + 1)))
-                .collect(java.util.stream.Collectors.toList());
+        int commonPrefixLength = commonPrefixLength(min, max);
+        String prefix = min.substring(0, commonPrefixLength);
+        String minSuffix = min.substring(commonPrefixLength);
+        String maxSuffix = max.substring(commonPrefixLength);
+
+        List<String> candidates;
+        if (!minSuffix.isEmpty() && minSuffix.length() == maxSuffix.length()
+                && isAsciiDigits(minSuffix) && isAsciiDigits(maxSuffix)) {
+            candidates = splitEqualLengthNumericStrings(prefix, minSuffix, maxSuffix, numSplits);
+        }
+        else {
+            candidates = splitGeneralStrings(prefix, minSuffix, maxSuffix, numSplits);
+        }
+
+        return sanitizeStringSplitPoints(min, max, candidates);
     }
 
-    /**
-     * Calculate a string that is approximately at the given fraction between min and max
-     *
-     * @param min Minimum string value
-     * @param max Maximum string value
-     * @param fraction Fraction between 0 and 1
-     * @return A string value at the approximate position
-     */
-    private static String calculateStringBetween(String min, String max, double fraction)
+    private static int commonPrefixLength(String a, String b)
     {
-        // Convert to character arrays for easier manipulation
-        char[] minChars = min.toCharArray();
-        char[] maxChars = max.toCharArray();
-
-        // Get common prefix length using Stream
-        int minLength = Math.min(minChars.length, maxChars.length);
-        int commonPrefixLength = 0;
-
-        while (commonPrefixLength < minLength && minChars[commonPrefixLength] == maxChars[commonPrefixLength]) {
-            commonPrefixLength++;
+        int limit = Math.min(a.length(), b.length());
+        int i = 0;
+        while (i < limit && a.charAt(i) == b.charAt(i)) {
+            i++;
         }
+        return i;
+    }
 
-        // If they share the entire prefix, return a value based on length
-        if (commonPrefixLength == minLength) {
-            if (minChars.length == maxChars.length) {
-                return min; // They're equal, can't create a midpoint
+    private static boolean isAsciiDigits(String s)
+    {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
             }
-
-            // min is a prefix of max: pad min with a printable filler up to a length strictly
-            // between the two, so the result stays inside (min, max). A filler below max's next
-            // character keeps the value below max; any filler keeps it above min (longer).
-            int targetLength = (int) (minChars.length + fraction * (maxChars.length - minChars.length));
-            char padChar = maxChars[minChars.length] > '0' ? '0' : (char) Math.max(' ', maxChars[minChars.length] - 1);
-            return min + String.valueOf(padChar).repeat(targetLength - minChars.length);
         }
-
-        // Create a result array based on minChars
-        char[] result = Arrays.copyOf(minChars, minChars.length);
-        // Calculate a candidate character in the area where min and max differ
-        char candidate = (char) (minChars[commonPrefixLength]
-                + (int) ((maxChars[commonPrefixLength] - minChars[commonPrefixLength]) * fraction));
-
-        // Clamp the candidate to the allowed range
-        candidate = clampToAllowedChar(candidate);
-        result[commonPrefixLength] = candidate;
-
-        // Truncate the remaining part
-        return new String(result, 0, commonPrefixLength + 1);
+        return true;
     }
 
-    // Clamp the character to the nearest valid character from ALLOWED_CHARS
-    private static char clampToAllowedChar(char c)
+    private static List<String> splitEqualLengthNumericStrings(String prefix, String minDigits, String maxDigits, int numSplits)
     {
-        if (c <= ALLOWED_CHARS[0]) {
-            return ALLOWED_CHARS[0];
-        }
-        if (c >= ALLOWED_CHARS[ALLOWED_CHARS.length - 1]) {
-            return ALLOWED_CHARS[ALLOWED_CHARS.length - 1];
+        BigInteger minVal = new BigInteger(minDigits);
+        BigInteger maxVal = new BigInteger(maxDigits);
+        BigInteger range = maxVal.subtract(minVal);
+        if (range.compareTo(BigInteger.ONE) <= 0) {
+            return Collections.emptyList();
         }
 
-        int idx = Arrays.binarySearch(ALLOWED_CHARS, c);
-        if (idx >= 0) {
-            return ALLOWED_CHARS[idx];
+        int actualSplits = range.subtract(BigInteger.ONE).min(BigInteger.valueOf(numSplits)).intValue();
+        int width = minDigits.length();
+        BigInteger divisor = BigInteger.valueOf(actualSplits + 1L);
+        List<String> result = new ArrayList<>(actualSplits);
+        for (int i = 1; i <= actualSplits; i++) {
+            BigInteger point = minVal.add(range.multiply(BigInteger.valueOf(i)).divide(divisor));
+            String digits = point.toString();
+            if (digits.length() < width) {
+                digits = "0".repeat(width - digits.length()) + digits;
+            }
+            result.add(prefix + digits);
         }
-        int insertionPoint = -idx - 1;
-        char low = ALLOWED_CHARS[insertionPoint - 1];
-        char high = ALLOWED_CHARS[insertionPoint];
-        return (c - low) <= (high - c) ? low : high;
+        return result;
+    }
+
+    private static List<String> splitGeneralStrings(String prefix, String minSuffix, String maxSuffix, int numSplits)
+    {
+        Alphabet alphabet = selectAlphabet(minSuffix, maxSuffix);
+        int baseWindow = Math.min(Math.max(minSuffix.length(), maxSuffix.length()), MAX_STRING_SPLIT_WINDOW);
+        baseWindow = Math.max(baseWindow, 1);
+        int maxWindow = baseWindow + MAX_STRING_SPLIT_EXTENSION;
+
+        BigInteger minNum = BigInteger.ZERO;
+        BigInteger maxNum = BigInteger.ZERO;
+        BigInteger range = BigInteger.ZERO;
+        int window = baseWindow;
+
+        for (int w = baseWindow; w <= maxWindow; w++) {
+            minNum = encodeToBigInteger(minSuffix, w, alphabet);
+            maxNum = encodeToBigInteger(maxSuffix, w, alphabet);
+            range = maxNum.subtract(minNum);
+            window = w;
+            if (range.compareTo(BigInteger.valueOf(numSplits + 1L)) >= 0) {
+                break;
+            }
+        }
+
+        if (range.compareTo(BigInteger.ONE) <= 0) {
+            if (minSuffix.isEmpty() && maxSuffix.length() > 1) {
+                return splitStrictPrefix(prefix, maxSuffix, numSplits);
+            }
+            return Collections.emptyList();
+        }
+
+        int actualSplits = range.subtract(BigInteger.ONE).min(BigInteger.valueOf(numSplits)).intValue();
+        BigInteger divisor = BigInteger.valueOf(actualSplits + 1L);
+        List<String> result = new ArrayList<>(actualSplits);
+        for (int i = 1; i <= actualSplits; i++) {
+            BigInteger point = minNum.add(range.multiply(BigInteger.valueOf(i)).divide(divisor));
+            result.add(prefix + decodeFromBigInteger(point, window, alphabet));
+        }
+        return result;
+    }
+
+    private static List<String> splitStrictPrefix(String prefix, String maxSuffix, int numSplits)
+    {
+        int maxIntermediate = maxSuffix.length() - 1;
+        if (maxIntermediate <= 0) {
+            return Collections.emptyList();
+        }
+        int actualSplits = Math.min(maxIntermediate, numSplits);
+        List<String> result = new ArrayList<>(actualSplits);
+        for (int i = 1; i <= actualSplits; i++) {
+            int len = (int) ((long) i * maxSuffix.length() / (actualSplits + 1L));
+            if (len > 0 && len < maxSuffix.length()) {
+                result.add(prefix + maxSuffix.substring(0, len));
+            }
+        }
+        return result;
+    }
+
+    private static List<Object> sanitizeStringSplitPoints(String min, String max, List<String> candidates)
+    {
+        if (candidates.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<Object> valid = new ArrayList<>(candidates.size());
+        String prev = null;
+        for (String point : candidates) {
+            if (point == null || hasUnsafeChar(point)) {
+                continue;
+            }
+            if (point.compareTo(min) > 0 && point.compareTo(max) < 0
+                    && (prev == null || point.compareTo(prev) > 0)) {
+                valid.add(point);
+                prev = point;
+            }
+        }
+        return valid;
+    }
+
+    private static boolean hasUnsafeChar(String s)
+    {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x20 || c == 0x7F || Character.isSurrogate(c)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Alphabet selectAlphabet(String a, String b)
+    {
+        if (allInSortedArray(a, HEX_LOWER_CHARS) && allInSortedArray(b, HEX_LOWER_CHARS)) {
+            return Alphabet.ofArray(HEX_LOWER_CHARS);
+        }
+        if (allInSortedArray(a, HEX_UPPER_CHARS) && allInSortedArray(b, HEX_UPPER_CHARS)) {
+            return Alphabet.ofArray(HEX_UPPER_CHARS);
+        }
+        if (allInSortedArray(a, ALLOWED_CHARS) && allInSortedArray(b, ALLOWED_CHARS)) {
+            return Alphabet.ofArray(ALLOWED_CHARS);
+        }
+        if (allPrintableAscii(a) && allPrintableAscii(b)) {
+            return Alphabet.ofRange(' ', '~');
+        }
+        char low = Character.MAX_VALUE;
+        char high = Character.MIN_VALUE;
+        for (int i = 0; i < a.length(); i++) {
+            char c = a.charAt(i);
+            if (c < low) {
+                low = c;
+            }
+            if (c > high) {
+                high = c;
+            }
+        }
+        for (int i = 0; i < b.length(); i++) {
+            char c = b.charAt(i);
+            if (c < low) {
+                low = c;
+            }
+            if (c > high) {
+                high = c;
+            }
+        }
+        if (low > high) { // both empty (defensive)
+            return Alphabet.ofArray(ALLOWED_CHARS);
+        }
+        if (low == high) {
+            low = low > ' ' ? (char) (low - 1) : low;
+            high = high < Character.MAX_VALUE ? (char) (high + 1) : high;
+        }
+        return Alphabet.ofRange(low, high);
+    }
+
+    private static boolean allInSortedArray(String s, char[] sortedChars)
+    {
+        for (int i = 0; i < s.length(); i++) {
+            if (Arrays.binarySearch(sortedChars, s.charAt(i)) < 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean allPrintableAscii(String s)
+    {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x20 || c > 0x7E) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static BigInteger encodeToBigInteger(String s, int width, Alphabet alphabet)
+    {
+        BigInteger base = BigInteger.valueOf(alphabet.size());
+        BigInteger value = BigInteger.ZERO;
+        for (int i = 0; i < width; i++) {
+            int digit = i < s.length() ? alphabet.indexOf(s.charAt(i)) : 0;
+            value = value.multiply(base).add(BigInteger.valueOf(digit));
+        }
+        return value;
+    }
+
+    private static String decodeFromBigInteger(BigInteger value, int width, Alphabet alphabet)
+    {
+        BigInteger base = BigInteger.valueOf(alphabet.size());
+        char[] chars = new char[width];
+        BigInteger current = value;
+        for (int i = width - 1; i >= 0; i--) {
+            BigInteger[] divRem = current.divideAndRemainder(base);
+            chars[i] = alphabet.charAt(divRem[1].intValue());
+            current = divRem[0];
+        }
+        return new String(chars);
+    }
+
+    private static final class Alphabet
+    {
+        private final char[] chars;
+        private final char rangeStart;
+        private final int size;
+
+        private Alphabet(char[] chars, char rangeStart, int size)
+        {
+            this.chars = chars;
+            this.rangeStart = rangeStart;
+            this.size = size;
+        }
+
+        static Alphabet ofArray(char[] sortedChars)
+        {
+            return new Alphabet(sortedChars, (char) 0, sortedChars.length);
+        }
+
+        static Alphabet ofRange(char start, char end)
+        {
+            return new Alphabet(null, start, end - start + 1);
+        }
+
+        int size()
+        {
+            return size;
+        }
+
+        int indexOf(char c)
+        {
+            if (chars != null) {
+                int idx = Arrays.binarySearch(chars, c);
+                if (idx >= 0) {
+                    return idx;
+                }
+                int insertionPoint = -idx - 1;
+                return Math.min(insertionPoint, chars.length - 1);
+            }
+            int offset = c - rangeStart;
+            if (offset < 0) {
+                return 0;
+            }
+            return Math.min(offset, size - 1);
+        }
+
+        char charAt(int index)
+        {
+            return chars != null ? chars[index] : (char) (rangeStart + index);
+        }
     }
 
     /**
      * Build a query that returns the pre-calculated split points
      */
-    private static String buildStringSplitPointQuery(String splitPK, DataBaseType databaseType, List<Object> splitPoints)
+    static String buildStringSplitPointQuery(String splitPK, DataBaseType databaseType, List<Object> splitPoints)
     {
         if (splitPoints.isEmpty()) {
             return "";
         }
 
-        StringJoiner unionQuery = new StringJoiner(" UNION ALL ");
+        StringJoiner unionQuery = new StringJoiner(" UNION ");
         String template = databaseType == DataBaseType.Oracle
                 ? "SELECT '%s' AS %s FROM DUAL"
                 : "SELECT '%s' AS %s";
