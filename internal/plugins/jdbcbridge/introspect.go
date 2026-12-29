@@ -153,7 +153,7 @@ func (i *Introspector) DescribeTable(ctx context.Context, rawParam json.RawMessa
 func bridgeReaderParams() []spi.ParamSpec {
 	return append(rdbms.StandardReaderParams(),
 		spi.ParamSpec{Name: "driverClass", Type: "string", Description: "Optional JDBC driver class name"},
-		spi.ParamSpec{Name: "bridgeEndpoint", Type: "string", Default: defaultBridgeEndpoint, Description: "addax-jdbc-bridge HTTP or unix:// endpoint"},
+		spi.ParamSpec{Name: "bridgeEndpoint", Type: "string", Default: defaultBridgeEndpoint, Description: "addax-jdbc-bridge HTTP endpoint"},
 		spi.ParamSpec{Name: "autoStartBridge", Type: "bool", Default: true, Description: "Automatically start addax-jdbc-bridge when unreachable"},
 		spi.ParamSpec{Name: "bridgeDriversDir", Type: "string", Description: "Directory containing vendor JDBC driver JARs"},
 	)
@@ -162,7 +162,7 @@ func bridgeReaderParams() []spi.ParamSpec {
 func bridgeWriterParams() []spi.ParamSpec {
 	return append(rdbms.StandardWriterParams(),
 		spi.ParamSpec{Name: "driverClass", Type: "string", Description: "Optional JDBC driver class name"},
-		spi.ParamSpec{Name: "bridgeEndpoint", Type: "string", Default: defaultBridgeEndpoint, Description: "addax-jdbc-bridge HTTP or unix:// endpoint"},
+		spi.ParamSpec{Name: "bridgeEndpoint", Type: "string", Default: defaultBridgeEndpoint, Description: "addax-jdbc-bridge HTTP endpoint"},
 		spi.ParamSpec{Name: "autoStartBridge", Type: "bool", Default: true, Description: "Automatically start addax-jdbc-bridge when unreachable"},
 		spi.ParamSpec{Name: "bridgeDriversDir", Type: "string", Description: "Directory containing vendor JDBC driver JARs"},
 	)

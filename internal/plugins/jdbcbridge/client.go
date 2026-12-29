@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -66,8 +65,7 @@ func init() {
 	}
 }
 
-// bridgeClient talks to the shared addax-jdbc-bridge JVM daemon over HTTP
-// (either Unix Domain Socket `unix:///path/to.sock` or local TCP `http://host:port`).
+// bridgeClient talks to the shared addax-jdbc-bridge JVM daemon over HTTP/TCP.
 type bridgeClient struct {
 	baseURL   string
 	httpCl    *http.Client
@@ -84,21 +82,6 @@ func newBridgeClient(endpoint string, timeout time.Duration, autoCfg bridgeAutoS
 	}
 	if timeout <= 0 {
 		timeout = 5 * time.Minute
-	}
-
-	if strings.HasPrefix(ep, "unix://") {
-		sockPath := strings.TrimPrefix(ep, "unix://")
-		tr := &http.Transport{
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				var d net.Dialer
-				return d.DialContext(ctx, "unix", sockPath)
-			},
-		}
-		return &bridgeClient{
-			baseURL:   "http://unix",
-			httpCl:    &http.Client{Transport: tr, Timeout: timeout},
-			autoStart: autoCfg,
-		}
 	}
 
 	return &bridgeClient{

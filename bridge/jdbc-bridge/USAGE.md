@@ -117,7 +117,7 @@ curl http://127.0.0.1:17654/health
 
 | 字段 | 必填 | 默认值 | 说明 |
 | --- | :---: | --- | --- |
-| `bridgeEndpoint` | 否 | `http://127.0.0.1:17654` | Bridge 服务地址，支持 `http://host:port` 或 `unix:///path/to.sock` |
+| `bridgeEndpoint` | 否 | `http://127.0.0.1:17654` | Bridge 服务地址（`http://host:port`） |
 | `driverClass` | 否 | 空（SPI 自动发现） | 显式指定 JDBC Driver 类名（老驱动无 `META-INF/services/java.sql.Driver` 时必填） |
 | `autoStartBridge` | 否 | `true` | 是否允许自动拉起本机 Bridge |
 | `bridgeDriversDir` | 否 | `<bridgeDir>/drivers` | 自动拉起时传递给 `--drivers-dir` 的路径 |

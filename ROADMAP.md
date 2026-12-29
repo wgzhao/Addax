@@ -42,7 +42,7 @@
 针对强依赖厂商专有 JDBC 驱动或 CGO 的长尾数据源（达梦 DM、人大金仓 Kingbase、OceanBase 专有特性、DB2、Sybase、HBase/Phoenix 等），避免为单机上百个并发任务拉起上百个 JVM：
 
 1. [x] 实现零外部依赖常驻 JVM 守护进程 [bridge/jdbc-bridge/AddaxJdbcBridge.java](bridge/jdbc-bridge/AddaxJdbcBridge.java)（动态加载 `--drivers-dir` 厂商 JDBC JAR，多任务共享单 JVM）。
-2. [x] Go 侧实现 `internal/plugins/jdbcbridge`（支持 HTTP/TCP 与 Unix Domain Socket `unix://`），注册 `jdbcbridgereader`/`jdbcbridgewriter` 及 `dm`/`kingbase`/`db2`/`sybase`/`oceanbase`/`hana`/`rdbms` 透明路由，保持主二进制 `CGO_ENABLED=0` 零污染。
+2. [x] Go 侧实现 `internal/plugins/jdbcbridge`（基于 HTTP/TCP），注册 `jdbcbridgereader`/`jdbcbridgewriter` 及 `dm`/`kingbase`/`db2`/`sybase`/`oceanbase`/`hana`/`rdbms` 透明路由，保持主二进制 `CGO_ENABLED=0` 零污染。
 3. [x] 连接池限流与按需自动拉起守护进程：Java 守护进程内置零依赖分数据源有界连接池（`--max-pool-size` / `--max-total-conns` / 空闲连接驱逐 / `--idle-exit-sec` / HTTP `429` 限流与 `/health` 指标）；Go 客户端支持跨进程防并发风暴按需自动拉起与 `429` 指数退避重试。
 4. [ ] 达梦 / 人大金仓实机 E2E 验证（待有实机环境后补齐）。
 
