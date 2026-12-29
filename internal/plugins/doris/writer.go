@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,14 +23,21 @@ import (
 )
 
 const (
-	defaultBatchSize      = 2048
-	defaultBatchByteSize  = 32 * 1024 * 1024 // 32 MiB
-	defaultConnectTimeout = 5000             // ms
-	defaultSocketTimeout  = 600000           // ms
-	defaultHostCooldownMs = 30000            // ms
-	defaultColSeparator   = "\t"
-	defaultLineDelimiter  = "\n"
+	defaultBatchSize       = 2048
+	defaultBatchByteSize   = 32 * 1024 * 1024 // 32 MiB
+	defaultConnectTimeout  = 5000             // ms
+	defaultSocketTimeout   = 600000           // ms
+	defaultHostCooldownMs  = 30000            // ms
+	defaultLabelPrefix     = "addax_doris_writer_"
+	defaultColSeparator    = "\t"
+	defaultLineDelimiter   = "\n"
+	defaultMaxPublishWait  = 5 * time.Minute
+	minPublishPollTimeout  = time.Second
+	maxPublishPollInterval = 5 * time.Second
 )
+
+// Doris allows these characters and up to 128 chars in a label; leaving room for task/split/seq suffixes.
+var labelPrefixPattern = regexp.MustCompile(`^[-_A-Za-z0-9:]{1,90}$`)
 
 type dorisConnection struct {
 	JDBCURL  rdbms.StringList `json:"jdbcUrl"`
@@ -63,44 +71,50 @@ func (c *dorisConnectionList) UnmarshalJSON(data []byte) error {
 
 // WriterParam mirrors Addax doriswriter JSON configuration.
 type WriterParam struct {
-	LoadURL        rdbms.StringList    `json:"loadUrl"`
-	Username       string              `json:"username"`
-	Password       string              `json:"password"`
-	Database       string              `json:"database"`
-	Table          rdbms.StringList    `json:"table"`
-	JDBCURL        rdbms.StringList    `json:"jdbcUrl"`
-	Column         []string            `json:"column"`
-	BatchSize      int                 `json:"batchSize"`
-	BatchByteSize  int64               `json:"batchByteSize"`
-	MaxBatchRows   int                 `json:"maxBatchRows"`
-	MaxBatchSize   int64               `json:"maxBatchSize"`
-	ConnectTimeout int                 `json:"connectTimeout"`
-	SocketTimeout  int                 `json:"socketTimeout"`
-	HostCooldownMs int                 `json:"hostCooldownMs"`
-	LoadProps      map[string]any      `json:"loadProps"`
-	PreSQL         []string            `json:"preSql"`
-	PostSQL        []string            `json:"postSql"`
-	LabelPrefix    string              `json:"labelPrefix"`
-	Connection     dorisConnectionList `json:"connection"`
+	LoadURL          rdbms.StringList    `json:"loadUrl"`
+	Username         string              `json:"username"`
+	Password         string              `json:"password"`
+	Database         string              `json:"database"`
+	Table            rdbms.StringList    `json:"table"`
+	JDBCURL          rdbms.StringList    `json:"jdbcUrl"`
+	Column           []string            `json:"column"`
+	BatchSize        int                 `json:"batchSize"`
+	BatchByteSize    int64               `json:"batchByteSize"`
+	MaxBatchRows     int                 `json:"maxBatchRows"`
+	MaxBatchSize     int64               `json:"maxBatchSize"`
+	ConnectTimeout   int                 `json:"connectTimeout"`
+	SocketTimeout    int                 `json:"socketTimeout"`
+	HostCooldownMs   int                 `json:"hostCooldownMs"`
+	LoadProps        map[string]any      `json:"loadProps"`
+	PreSQL           []string            `json:"preSql"`
+	PostSQL          []string            `json:"postSql"`
+	LabelPrefix      string              `json:"labelPrefix"`
+	SequentialLabels bool                `json:"sequentialLabels"`
+	StrictLoadResult bool                `json:"strictLoadResult"`
+	Connection       dorisConnectionList `json:"connection"`
 }
 
 // Writer writes columnar batches into Apache Doris via HTTP Stream Load.
 type Writer struct {
-	param      WriterParam
-	jobID      string
-	database   string
-	table      string
-	jdbcURL    string
-	columns    []string
-	loadURLs   []string
-	format     string // "csv" or "json"
-	colSep     string
-	lineDelim  string
-	stripArray bool
-	headers    map[string]string
-	batchRows  int
-	batchBytes int64
-	cooldown   time.Duration
+	param              WriterParam
+	jobID              string
+	database           string
+	table              string
+	jdbcURL            string
+	columns            []string
+	loadURLs           []string
+	format             string // "csv" or "json"
+	colSep             string
+	lineDelim          string
+	stripArray         bool
+	headers            map[string]string
+	batchRows          int
+	batchBytes         int64
+	labelPrefix        string
+	socketTimeout      time.Duration
+	cooldown           time.Duration
+	maxPublishWait     time.Duration
+	publishPollBaseDur time.Duration
 
 	client *http.Client
 	db     *sql.DB
@@ -113,7 +127,9 @@ type Writer struct {
 
 func NewWriter() *Writer {
 	return &Writer{
-		coolUntil: make(map[string]time.Time),
+		coolUntil:          make(map[string]time.Time),
+		maxPublishWait:     defaultMaxPublishWait,
+		publishPollBaseDur: time.Second,
 	}
 }
 
@@ -168,10 +184,15 @@ func (w *Writer) Init(raw json.RawMessage, jobID string) error {
 		w.batchBytes = defaultBatchByteSize
 	}
 
+	if err := w.validateLabels(); err != nil {
+		return err
+	}
+
 	socketTimeout := w.param.SocketTimeout
 	if socketTimeout <= 0 {
 		socketTimeout = defaultSocketTimeout
 	}
+	w.socketTimeout = time.Duration(socketTimeout) * time.Millisecond
 	cooldownMs := w.param.HostCooldownMs
 	if cooldownMs <= 0 {
 		cooldownMs = defaultHostCooldownMs
@@ -218,6 +239,27 @@ func (w *Writer) Init(raw json.RawMessage, jobID string) error {
 		w.db = db
 	}
 
+	return nil
+}
+
+func (w *Writer) validateLabels() error {
+	prefix := w.param.LabelPrefix
+	if prefix == "" {
+		prefix = defaultLabelPrefix
+	}
+	if !labelPrefixPattern.MatchString(prefix) {
+		return fmt.Errorf("doris writer: labelPrefix may only contain letters, digits, '-', '_' and ':' and be at most 90 characters long")
+	}
+	if w.param.SequentialLabels && !w.param.StrictLoadResult {
+		// The lenient check treats an already-visible label as success, so a rerun
+		// under the same prefix would succeed without writing any rows.
+		return fmt.Errorf("doris writer: sequentialLabels requires strictLoadResult")
+	}
+	if w.param.SequentialLabels && w.param.LabelPrefix == "" {
+		// Labels are unique per database; a shared default prefix collides across runs and jobs.
+		return fmt.Errorf("doris writer: sequentialLabels requires a labelPrefix that is different for every run")
+	}
+	w.labelPrefix = prefix
 	return nil
 }
 
@@ -368,24 +410,28 @@ func (w *Writer) markHostFailed(baseURL string) {
 }
 
 type streamLoadResponse struct {
-	TxnID              int64  `json:"TxnId"`
-	Label              string `json:"Label"`
-	Status             string `json:"Status"`
-	ExistingJobStatus  string `json:"ExistingJobStatus"`
-	Message            string `json:"Message"`
-	NumberTotalRows    int64  `json:"NumberTotalRows"`
-	NumberLoadedRows   int64  `json:"NumberLoadedRows"`
-	NumberFilteredRows int64  `json:"NumberFilteredRows"`
-	ErrorURL           string `json:"ErrorURL"`
+	TxnID                int64  `json:"TxnId"`
+	Label                string `json:"Label"`
+	Status               string `json:"Status"`
+	ExistingJobStatus    string `json:"ExistingJobStatus"`
+	Message              string `json:"Message"`
+	NumberTotalRows      *int64 `json:"NumberTotalRows"`
+	NumberLoadedRows     *int64 `json:"NumberLoadedRows"`
+	NumberFilteredRows   *int64 `json:"NumberFilteredRows"`
+	NumberUnselectedRows *int64 `json:"NumberUnselectedRows"`
+	ErrorURL             string `json:"ErrorURL"`
 }
 
-func (w *Writer) sendStreamLoad(ctx context.Context, splitID string, payload []byte) error {
-	prefix := w.param.LabelPrefix
-	if prefix == "" {
-		prefix = "addax_doris_"
+func (w *Writer) nextLabel(splitID string, splitSeq uint64) string {
+	if w.param.SequentialLabels {
+		return fmt.Sprintf("%s%s_%d", w.labelPrefix, splitID, splitSeq)
 	}
 	seq := w.labelSeq.Add(1)
-	label := fmt.Sprintf("%s%s_%s_%d", prefix, w.jobID, splitID, seq)
+	return fmt.Sprintf("%s%s_%s_%d", w.labelPrefix, w.jobID, splitID, seq)
+}
+
+func (w *Writer) sendStreamLoad(ctx context.Context, splitID string, splitSeq uint64, rowCount int64, payload []byte) error {
+	label := w.nextLabel(splitID, splitSeq)
 
 	baseURL := w.pickLoadURL()
 	endpoint := fmt.Sprintf("%s/api/%s/%s/_stream_load",
@@ -433,11 +479,27 @@ func (w *Writer) sendStreamLoad(ctx context.Context, splitID string, payload []b
 		return fmt.Errorf("doris stream load decode response (%s): %w", strings.TrimSpace(string(body)), err)
 	}
 
+	if w.param.StrictLoadResult && slResp.Status != "Fail" {
+		if err := checkLoadedCompletely(&slResp, label, rowCount, body); err != nil {
+			return err
+		}
+		if slResp.Status == "Publish Timeout" {
+			if err := w.waitUntilVisible(ctx, baseURL, label, body); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
 	switch slResp.Status {
 	case "Success", "Publish Timeout":
-		if slResp.NumberFilteredRows > 0 {
+		if slResp.NumberFilteredRows != nil && *slResp.NumberFilteredRows > 0 {
+			var total int64
+			if slResp.NumberTotalRows != nil {
+				total = *slResp.NumberTotalRows
+			}
 			return fmt.Errorf("doris stream load filtered %d/%d rows (label=%s, errorUrl=%s)",
-				slResp.NumberFilteredRows, slResp.NumberTotalRows, slResp.Label, slResp.ErrorURL)
+				*slResp.NumberFilteredRows, total, slResp.Label, slResp.ErrorURL)
 		}
 		return nil
 	case "Label Already Exists":
@@ -453,9 +515,141 @@ func (w *Writer) sendStreamLoad(ctx context.Context, splitID string, payload []b
 	}
 }
 
+func checkLoadedCompletely(slResp *streamLoadResponse, label string, rows int64, rawBody []byte) error {
+	var problems []string
+	if slResp.Status != "Success" && slResp.Status != "Publish Timeout" {
+		problems = append(problems, fmt.Sprintf("Status is %s", slResp.Status))
+	}
+	if slResp.Label != label {
+		problems = append(problems, fmt.Sprintf("Label is %s", slResp.Label))
+	}
+	expectRows(&problems, "NumberTotalRows", slResp.NumberTotalRows, rows)
+	expectRows(&problems, "NumberLoadedRows", slResp.NumberLoadedRows, rows)
+	expectRows(&problems, "NumberFilteredRows", slResp.NumberFilteredRows, 0)
+	expectRows(&problems, "NumberUnselectedRows", slResp.NumberUnselectedRows, 0)
+	if len(problems) > 0 {
+		return fmt.Errorf("doris did not confirm all %d rows of label[%s] as loaded: %s\n%s",
+			rows, label, strings.Join(problems, ", "), strings.TrimSpace(string(rawBody)))
+	}
+	return nil
+}
+
+func expectRows(problems *[]string, key string, actual *int64, expected int64) {
+	if actual == nil {
+		*problems = append(*problems, fmt.Sprintf("%s is <nil> instead of %d", key, expected))
+		return
+	}
+	if *actual != expected {
+		*problems = append(*problems, fmt.Sprintf("%s is %d instead of %d", key, *actual, expected))
+	}
+}
+
+func (w *Writer) waitUntilVisible(ctx context.Context, initialHost, label string, rawLoadResult []byte) error {
+	deadline := time.Now().Add(w.maxPublishWait)
+	host := initialHost
+	var last string
+	baseInterval := w.publishPollBaseDur
+	if baseInterval <= 0 {
+		baseInterval = time.Second
+	}
+
+	for attempt := 1; ; attempt++ {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		sleepDur := time.Duration(min(attempt, 5)) * baseInterval
+		if sleepDur > maxPublishPollInterval {
+			sleepDur = maxPublishPollInterval
+		}
+		if sleepDur > remaining {
+			sleepDur = remaining
+		}
+		timer := time.NewTimer(sleepDur)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("interrupted while checking the state of label %s: %w", label, ctx.Err())
+		case <-timer.C:
+		}
+
+		remaining = time.Until(deadline)
+		pollTimeout := remaining
+		if pollTimeout < minPublishPollTimeout {
+			pollTimeout = minPublishPollTimeout
+		}
+		if w.socketTimeout > 0 && w.socketTimeout < pollTimeout {
+			pollTimeout = w.socketTimeout
+		}
+
+		state, err := w.getLabelState(ctx, host, label, pollTimeout)
+		if err != nil {
+			// No usable answer says nothing about the committed load; switch host and retry.
+			w.markHostFailed(host)
+			host = w.pickLoadURL()
+			last = err.Error()
+			continue
+		}
+		if state == "VISIBLE" {
+			return nil
+		}
+		last = "state " + state
+		if state != "COMMITTED" && state != "PREPARE" {
+			return fmt.Errorf("doris reported label[%s] as committed, but it did not become visible: %s\n%s",
+				label, last, strings.TrimSpace(string(rawLoadResult)))
+		}
+	}
+
+	return fmt.Errorf("all rows of label[%s] are committed, but not visible after %d seconds: %s. They normally become visible later, check the label before loading them again.\n%s",
+		label, int(w.maxPublishWait.Seconds()), last, strings.TrimSpace(string(rawLoadResult)))
+}
+
+func (w *Writer) getLabelState(ctx context.Context, host, label string, timeout time.Duration) (string, error) {
+	pollCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	endpoint := fmt.Sprintf("%s/api/%s/get_load_state?label=%s",
+		host,
+		url.PathEscape(w.database),
+		url.QueryEscape(label),
+	)
+	req, err := http.NewRequestWithContext(pollCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", err
+	}
+	if auth := basicAuthHeader(w.param.Username, w.param.Password); auth != "" {
+		req.Header.Set("Authorization", auth)
+	}
+
+	resp, err := w.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("get_load_state HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var res struct {
+		Data string `json:"data"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return "", fmt.Errorf("decode get_load_state response (%s): %w", strings.TrimSpace(string(body)), err)
+	}
+	if res.Data == "" {
+		return "", fmt.Errorf("could not get final state of label[%s]: response[%s]", label, strings.TrimSpace(string(body)))
+	}
+	return res.Data, nil
+}
+
 type streamLoadSplitWriter struct {
 	parent      *Writer
 	splitID     string
+	splitSeq    uint64
 	buf         bytes.Buffer
 	bufferedRow int
 }
@@ -542,13 +736,15 @@ func (s *streamLoadSplitWriter) flush(ctx context.Context) error {
 	if s.parent.format == "json" && s.parent.stripArray {
 		s.buf.WriteByte(']')
 	}
+	rows := int64(s.bufferedRow)
 	payload := make([]byte, s.buf.Len())
 	copy(payload, s.buf.Bytes())
 
 	s.buf.Reset()
 	s.bufferedRow = 0
+	s.splitSeq++
 
-	return s.parent.sendStreamLoad(ctx, s.splitID, payload)
+	return s.parent.sendStreamLoad(ctx, s.splitID, s.splitSeq, rows, payload)
 }
 
 func (s *streamLoadSplitWriter) Commit(ctx context.Context) error {
