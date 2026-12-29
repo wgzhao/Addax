@@ -33,7 +33,7 @@
 | :--- | :---: | :---: | :--- |
 | `txtfile` | ✅ | ✅ | `txt`/`csv`、`gzip`/`snappy`/`zstd`、Split Staging 原子发布 |
 | `jsonfile` | ✅ | ✅ | JSON / JSON Lines 读写与压缩 |
-| `excel` | ✅ | ✅ | `.xlsx` 多 Sheet 读写 |
+| `excel` | ✅ | ✅ | `.xlsx` 读写（流式 XML/ZIP；暂不支持 `.xls` 与加密文件） |
 | `dbf` | ✅ | ✅ | DBF 文件读写 |
 | `ftp` | ✅ | ✅ | 支持 FTP 与 SFTP 协议 |
 | `http` | ✅ | ✅ | HTTP / REST 数据源读写 |

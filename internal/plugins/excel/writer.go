@@ -9,8 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xuri/excelize/v2"
-
 	"github.com/wgzhao/addax/internal/columnar"
 	"github.com/wgzhao/addax/internal/fileformat"
 	"github.com/wgzhao/addax/internal/spi"
@@ -131,17 +129,10 @@ func (w *Writer) outputFileName(splitID string) string {
 }
 
 func (w *Writer) OpenSplit(_ context.Context, splitID string) (spi.SplitWriter, error) {
-	f := excelize.NewFile()
-	defaultSheet := f.GetSheetName(0)
-	if w.sheet != defaultSheet {
-		if err := f.SetSheetName(defaultSheet, w.sheet); err != nil {
-			_ = f.Close()
-			return nil, fmt.Errorf("excelwriter: rename sheet to %q: %w", w.sheet, err)
-		}
-	}
-	sw, err := f.NewStreamWriter(w.sheet)
+	name := w.outputFileName(splitID)
+	tmpPath := filepath.Join(w.stagingDir, name+".tmp")
+	xw, err := newXLSXStreamWriter(tmpPath, w.sheet)
 	if err != nil {
-		_ = f.Close()
 		return nil, fmt.Errorf("excelwriter: create stream writer: %w", err)
 	}
 
@@ -151,24 +142,18 @@ func (w *Writer) OpenSplit(_ context.Context, splitID string) (spi.SplitWriter, 
 		for i, h := range w.header {
 			hdrRow[i] = h
 		}
-		cell, err := excelize.CoordinatesToCellName(1, rowIdx)
-		if err != nil {
-			_ = f.Close()
-			return nil, err
-		}
-		if err := sw.SetRow(cell, hdrRow); err != nil {
-			_ = f.Close()
+		if err := xw.writeRow(rowIdx, hdrRow); err != nil {
+			xw.Abort()
+			_ = os.Remove(tmpPath)
 			return nil, fmt.Errorf("excelwriter: write header row: %w", err)
 		}
 		rowIdx++
 	}
 
-	name := w.outputFileName(splitID)
 	return &splitWriter{
 		parent:    w,
-		file:      f,
-		stream:    sw,
-		tmpPath:   filepath.Join(w.stagingDir, name+".tmp"),
+		xw:        xw,
+		tmpPath:   tmpPath,
 		finalPath: filepath.Join(w.stagingDir, name),
 		rowIdx:    rowIdx,
 	}, nil
@@ -198,8 +183,7 @@ func (w *Writer) Close() error {
 
 type splitWriter struct {
 	parent    *Writer
-	file      *excelize.File
-	stream    *excelize.StreamWriter
+	xw        *xlsxStreamWriter
 	tmpPath   string
 	finalPath string
 	rowIdx    int
@@ -235,11 +219,7 @@ func (s *splitWriter) WriteBatch(_ context.Context, batch *columnar.Batch) error
 				s.rowBuf[i] = time.UnixMicro(col.Int64s[row]).UTC().Format(dateLayout)
 			}
 		}
-		cell, err := excelize.CoordinatesToCellName(1, s.rowIdx)
-		if err != nil {
-			return err
-		}
-		if err := s.stream.SetRow(cell, s.rowBuf); err != nil {
+		if err := s.xw.writeRow(s.rowIdx, s.rowBuf); err != nil {
 			return fmt.Errorf("excelwriter: set row %d: %w", s.rowIdx, err)
 		}
 		s.rowIdx++
@@ -248,33 +228,15 @@ func (s *splitWriter) WriteBatch(_ context.Context, batch *columnar.Batch) error
 }
 
 func (s *splitWriter) Commit(_ context.Context) error {
-	if err := s.stream.Flush(); err != nil {
-		_ = s.file.Close()
-		return fmt.Errorf("excelwriter: flush stream: %w", err)
-	}
-	outFile, err := os.Create(s.tmpPath)
-	if err != nil {
-		_ = s.file.Close()
-		return fmt.Errorf("excelwriter: create %s: %w", s.tmpPath, err)
-	}
-	if err := s.file.Write(outFile); err != nil {
-		_ = outFile.Close()
+	if err := s.xw.Close(); err != nil {
 		_ = os.Remove(s.tmpPath)
-		_ = s.file.Close()
 		return fmt.Errorf("excelwriter: write %s: %w", s.tmpPath, err)
-	}
-	if err := outFile.Close(); err != nil {
-		_ = s.file.Close()
-		return err
-	}
-	if err := s.file.Close(); err != nil {
-		return err
 	}
 	return os.Rename(s.tmpPath, s.finalPath)
 }
 
 func (s *splitWriter) Abort(_ context.Context) error {
-	_ = s.file.Close()
+	s.xw.Abort()
 	if s.tmpPath != "" {
 		_ = os.Remove(s.tmpPath)
 	}

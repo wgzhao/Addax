@@ -12,8 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xuri/excelize/v2"
-
 	"github.com/wgzhao/addax/internal/columnar"
 	"github.com/wgzhao/addax/internal/config"
 	"github.com/wgzhao/addax/internal/spi"
@@ -162,21 +160,21 @@ func (r *Reader) ReadSplit(
 		return fmt.Errorf("excelreader: decode split payload: %w", err)
 	}
 
-	f, err := excelize.OpenFile(pl.Path)
+	wb, err := openXLSX(pl.Path)
 	if err != nil {
 		return fmt.Errorf("excelreader: open %s: %w", pl.Path, err)
 	}
-	defer f.Close()
+	defer wb.Close()
 
 	sheetName := r.sheet
 	if sheetName == "" {
-		sheetName = f.GetSheetName(0)
+		sheetName = wb.firstSheetName()
 	}
 	if sheetName == "" {
 		return fmt.Errorf("excelreader: workbook %s has no sheets", pl.Path)
 	}
 
-	rows, err := f.Rows(sheetName)
+	rows, err := wb.openRows(sheetName)
 	if err != nil {
 		return fmt.Errorf("excelreader: read sheet %q in %s: %w", sheetName, pl.Path, err)
 	}
@@ -217,13 +215,7 @@ func (r *Reader) ReadSplit(
 			}
 			return err
 		}
-		rec, err := rows.Columns()
-		if err != nil {
-			if batch != nil {
-				pool.Release(batch)
-			}
-			return fmt.Errorf("excelreader: read row %d of %s: %w", rowIdx+1, pl.Path, err)
-		}
+		rec, isBools := rows.Columns()
 		rowIdx++
 
 		if rowIdx == 1 && r.hasHeaderRow {
@@ -278,12 +270,8 @@ func (r *Reader) ReadSplit(
 				continue
 			}
 			val := rec[srcIdx]
-			if spec.dataType == columnar.TypeString && (val == "TRUE" || val == "FALSE") {
-				if cellName, cerr := excelize.CoordinatesToCellName(srcIdx+1, rowIdx); cerr == nil {
-					if ct, terr := f.GetCellType(sheetName, cellName); terr == nil && ct == excelize.CellTypeBool {
-						val = strings.ToLower(val)
-					}
-				}
+			if spec.dataType == columnar.TypeString && srcIdx < len(isBools) && isBools[srcIdx] {
+				val = strings.ToLower(val)
 			}
 			if r.trim {
 				val = strings.TrimSpace(val)
@@ -315,17 +303,17 @@ func (r *Reader) Close() error {
 }
 
 func (r *Reader) inferSchemaFromFirstFile() ([]columnar.Field, []columnSpec, error) {
-	f, err := excelize.OpenFile(r.files[0])
+	wb, err := openXLSX(r.files[0])
 	if err != nil {
 		return nil, nil, err
 	}
-	defer f.Close()
+	defer wb.Close()
 
 	sheetName := r.sheet
 	if sheetName == "" {
-		sheetName = f.GetSheetName(0)
+		sheetName = wb.firstSheetName()
 	}
-	rows, err := f.Rows(sheetName)
+	rows, err := wb.openRows(sheetName)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -333,10 +321,11 @@ func (r *Reader) inferSchemaFromFirstFile() ([]columnar.Field, []columnSpec, err
 
 	var first []string
 	if rows.Next() {
-		first, err = rows.Columns()
-		if err != nil {
-			return nil, nil, err
-		}
+		cols, _ := rows.Columns()
+		first = append([]string(nil), cols...)
+	}
+	if err := rows.Error(); err != nil {
+		return nil, nil, err
 	}
 	if len(first) == 0 {
 		return []columnar.Field{{Name: "col_0", Type: columnar.TypeString}},
