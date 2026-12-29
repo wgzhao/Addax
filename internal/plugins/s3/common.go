@@ -5,12 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 
@@ -26,24 +26,14 @@ type s3ConnConfig struct {
 	PathStyleAccessEnabled *bool
 }
 
-func newS3Client(ctx context.Context, cfg s3ConnConfig) (*s3.Client, error) {
-	region := strings.TrimSpace(cfg.Region)
-	if region == "" {
-		region = "us-east-1"
-	}
+func newS3Client(_ context.Context, cfg s3ConnConfig) (*s3.Client, error) {
+	region := firstNonEmpty(cfg.Region, os.Getenv("AWS_REGION"), os.Getenv("AWS_DEFAULT_REGION"), "us-east-1")
 
-	opts := []func(*awsconfig.LoadOptions) error{
-		awsconfig.WithRegion(region),
-	}
+	var creds aws.CredentialsProvider = aws.AnonymousCredentials{}
 	if cfg.AccessID != "" || cfg.AccessKey != "" {
-		opts = append(opts, awsconfig.WithCredentialsProvider(
-			credentials.NewStaticCredentialsProvider(cfg.AccessID, cfg.AccessKey, cfg.SessionToken),
-		))
-	}
-
-	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, opts...)
-	if err != nil {
-		return nil, fmt.Errorf("load aws config: %w", err)
+		creds = credentials.NewStaticCredentialsProvider(cfg.AccessID, cfg.AccessKey, cfg.SessionToken)
+	} else if envID, envKey := os.Getenv("AWS_ACCESS_KEY_ID"), os.Getenv("AWS_SECRET_ACCESS_KEY"); envID != "" || envKey != "" {
+		creds = credentials.NewStaticCredentialsProvider(envID, envKey, os.Getenv("AWS_SESSION_TOKEN"))
 	}
 
 	endpoint := strings.TrimSpace(cfg.Endpoint)
@@ -54,13 +44,15 @@ func newS3Client(ctx context.Context, cfg s3ConnConfig) (*s3.Client, error) {
 		usePathStyle = true
 	}
 
-	client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
-		o.UsePathStyle = usePathStyle
-		if endpoint != "" {
-			o.BaseEndpoint = aws.String(endpoint)
-		}
-	})
-	return client, nil
+	opts := s3.Options{
+		Region:       region,
+		Credentials:  creds,
+		UsePathStyle: usePathStyle,
+	}
+	if endpoint != "" {
+		opts.BaseEndpoint = aws.String(endpoint)
+	}
+	return s3.New(opts), nil
 }
 
 func firstNonEmpty(vals ...string) string {

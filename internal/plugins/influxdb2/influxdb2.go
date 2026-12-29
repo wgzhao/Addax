@@ -1,17 +1,19 @@
 package influxdb2
 
 import (
+	"bytes"
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
+	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
-
-	influxdb2 "github.com/influxdata/influxdb-client-go/v2"
-	"github.com/influxdata/influxdb-client-go/v2/api/write"
 
 	"github.com/wgzhao/addax/internal/columnar"
 	"github.com/wgzhao/addax/internal/spi"
@@ -26,6 +28,8 @@ func init() {
 	})
 }
 
+const maxErrorBodyBytes = 512
+
 type readerParam struct {
 	Endpoint string          `json:"endpoint"`
 	Token    string          `json:"token"`
@@ -38,17 +42,17 @@ type readerParam struct {
 }
 
 type Reader struct {
-	endpoint string
-	token    string
-	org      string
-	bucket   string
-	tables   []string
-	columns  []string
-	wildcard bool
-	rng      []string
-	limit    int
-	schema   *columnar.Schema
-	client   influxdb2.Client
+	endpoint   string
+	token      string
+	org        string
+	bucket     string
+	tables     []string
+	columns    []string
+	wildcard   bool
+	rng        []string
+	limit      int
+	schema     *columnar.Schema
+	httpClient *http.Client
 }
 
 func (r *Reader) Init(raw json.RawMessage) error {
@@ -101,7 +105,7 @@ func (r *Reader) Init(raw json.RawMessage) error {
 		}
 	}
 
-	r.endpoint = strings.TrimSpace(p.Endpoint)
+	r.endpoint = strings.TrimRight(strings.TrimSpace(p.Endpoint), "/")
 	r.token = p.Token
 	r.org = strings.TrimSpace(p.Org)
 	r.bucket = strings.TrimSpace(p.Bucket)
@@ -144,21 +148,58 @@ func (r *Reader) Plan(_ int) ([]spi.Split, error) {
 	return []spi.Split{{ID: "influxdb2-0", Payload: json.RawMessage(`{}`)}}, nil
 }
 
+type queryRequest struct {
+	Query   string       `json:"query"`
+	Type    string       `json:"type"`
+	Dialect queryDialect `json:"dialect"`
+}
+
+type queryDialect struct {
+	Header      bool     `json:"header"`
+	Annotations []string `json:"annotations"`
+}
+
 func (r *Reader) ReadSplit(
 	ctx context.Context,
 	sp spi.Split,
 	pool *columnar.BoundedPool,
 	sink spi.BatchSink,
 ) error {
-	if r.client == nil {
-		r.client = influxdb2.NewClient(r.endpoint, r.token)
+	if r.httpClient == nil {
+		r.httpClient = &http.Client{}
 	}
-	queryAPI := r.client.QueryAPI(r.org)
-	res, err := queryAPI.Query(ctx, r.buildFluxQuery())
+
+	reqBody, err := json.Marshal(queryRequest{
+		Query: r.buildFluxQuery(),
+		Type:  "flux",
+		Dialect: queryDialect{
+			Header:      true,
+			Annotations: []string{"datatype", "group", "default"},
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("influxdb2reader: encode query request: %w", err)
+	}
+
+	qURL := fmt.Sprintf("%s/api/v2/query?org=%s", r.endpoint, url.QueryEscape(r.org))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, qURL, bytes.NewReader(reqBody))
+	if err != nil {
+		return fmt.Errorf("influxdb2reader: build request: %w", err)
+	}
+	req.Header.Set("Authorization", "Token "+r.token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/csv")
+
+	resp, err := r.httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("influxdb2reader: query failed: %w", err)
 	}
-	defer res.Close()
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := readErrorSnippet(resp.Body)
+		return fmt.Errorf("influxdb2reader: query failed with status %d: %s", resp.StatusCode, msg)
+	}
 
 	batch, err := pool.Acquire(ctx)
 	if err != nil {
@@ -172,44 +213,98 @@ func (r *Reader) ReadSplit(
 		}
 	}()
 
-	for res.Next() {
-		rec := res.Record()
-		vals := rec.Values()
-		if r.wildcard {
-			t := rec.Time()
-			if t.IsZero() {
-				batch.Columns[0].AppendNull()
-			} else {
-				batch.Columns[0].AppendInt64(t.UTC().UnixMicro())
+	cr := csv.NewReader(resp.Body)
+	cr.FieldsPerRecord = -1
+
+	var headers []string
+	var datatypes []string
+	var headerIndex map[string]int
+
+	for {
+		rec, err := cr.Read()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("influxdb2reader: parse csv stream: %w", err)
+		}
+		// Blank lines separate annotated CSV tables in InfluxDB query responses.
+		if len(rec) == 0 || (len(rec) == 1 && rec[0] == "") {
+			headers = nil
+			datatypes = nil
+			headerIndex = nil
+			continue
+		}
+		if strings.HasPrefix(rec[0], "#") {
+			if rec[0] == "#datatype" {
+				datatypes = append([]string(nil), rec...)
 			}
-			batch.Columns[1].AppendString(rec.Measurement())
+			continue
+		}
+		if headers == nil {
+			headers = append([]string(nil), rec...)
+			headerIndex = make(map[string]int, len(headers))
+			for i := 1; i < len(headers); i++ {
+				headerIndex[headers[i]] = i
+			}
+			continue
+		}
+
+		// Column 0 is the annotation/error marker column in InfluxDB CSV.
+		if headers[1] == "error" || (len(headers) > 1 && headers[1] == "reference" && len(rec) > 1 && rec[1] != "") {
+			if idx, ok := headerIndex["error"]; ok && idx < len(rec) && rec[idx] != "" {
+				return fmt.Errorf("influxdb2reader: query error: %s", rec[idx])
+			}
+		}
+
+		if r.wildcard {
+			if idx, ok := headerIndex["_time"]; ok && idx < len(rec) && rec[idx] != "" {
+				if t, terr := time.Parse(time.RFC3339Nano, rec[idx]); terr == nil {
+					batch.Columns[0].AppendInt64(t.UTC().UnixMicro())
+				} else {
+					batch.Columns[0].AppendNull()
+				}
+			} else {
+				batch.Columns[0].AppendNull()
+			}
+			if idx, ok := headerIndex["_measurement"]; ok && idx < len(rec) {
+				batch.Columns[1].AppendString(rec[idx])
+			} else {
+				batch.Columns[1].AppendString("")
+			}
 			clean := map[string]any{}
-			for k, v := range vals {
-				if k == "result" || k == "table" || k == "_start" || k == "_stop" || k == "_time" || k == "_measurement" {
+			for i := 1; i < len(headers) && i < len(rec); i++ {
+				k := headers[i]
+				if k == "" || k == "result" || k == "table" || k == "_start" || k == "_stop" || k == "_time" || k == "_measurement" {
 					continue
 				}
-				clean[k] = v
+				dt := ""
+				if i < len(datatypes) {
+					dt = datatypes[i]
+				}
+				clean[k] = parseTypedCSVValue(rec[i], dt)
 			}
 			encoded, _ := json.Marshal(clean)
 			batch.Columns[2].AppendString(string(encoded))
 		} else {
 			for colIdx, colName := range r.columns {
-				v, ok := vals[colName]
-				if !ok || v == nil {
+				idx, ok := headerIndex[colName]
+				if !ok || idx >= len(rec) || rec[idx] == "" {
 					batch.Columns[colIdx].AppendNull()
 					continue
 				}
 				if colName == "_time" {
-					if t, ok := v.(time.Time); ok {
+					if t, terr := time.Parse(time.RFC3339Nano, rec[idx]); terr == nil {
 						batch.Columns[colIdx].AppendInt64(t.UTC().UnixMicro())
 					} else {
 						batch.Columns[colIdx].AppendNull()
 					}
 					continue
 				}
-				batch.Columns[colIdx].AppendString(formatFluxValue(v))
+				batch.Columns[colIdx].AppendString(rec[idx])
 			}
 		}
+
 		batch.NumRows++
 		if batch.NumRows >= maxRows {
 			batch.RecomputeBytes()
@@ -223,9 +318,7 @@ func (r *Reader) ReadSplit(
 			batch.SplitID = sp.ID
 		}
 	}
-	if err := res.Err(); err != nil {
-		return fmt.Errorf("influxdb2reader: result stream error: %w", err)
-	}
+
 	if batch != nil && batch.NumRows > 0 {
 		batch.RecomputeBytes()
 		if err := sink.Send(ctx, batch); err != nil {
@@ -237,29 +330,43 @@ func (r *Reader) ReadSplit(
 }
 
 func (r *Reader) Close() error {
-	if r.client != nil {
-		r.client.Close()
+	if r.httpClient != nil {
+		r.httpClient.CloseIdleConnections()
 	}
 	return nil
 }
 
-func formatFluxValue(v any) string {
-	switch val := v.(type) {
-	case string:
-		return val
-	case int64:
-		return strconv.FormatInt(val, 10)
-	case uint64:
-		return strconv.FormatUint(val, 10)
-	case float64:
-		return strconv.FormatFloat(val, 'f', -1, 64)
-	case bool:
-		return strconv.FormatBool(val)
-	case time.Time:
-		return val.UTC().Format(time.RFC3339Nano)
-	default:
-		return fmt.Sprintf("%v", val)
+func parseTypedCSVValue(raw, datatype string) any {
+	if raw == "" {
+		return nil
 	}
+	switch datatype {
+	case "long":
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			return v
+		}
+	case "unsignedLong":
+		if v, err := strconv.ParseUint(raw, 10, 64); err == nil {
+			return v
+		}
+	case "double":
+		if v, err := strconv.ParseFloat(raw, 64); err == nil {
+			return v
+		}
+	case "boolean":
+		if v, err := strconv.ParseBool(raw); err == nil {
+			return v
+		}
+	}
+	return raw
+}
+
+func readErrorSnippet(r io.Reader) string {
+	data, err := io.ReadAll(io.LimitReader(r, maxErrorBodyBytes))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
 }
 
 type writerParam struct {
@@ -276,17 +383,17 @@ type writerParam struct {
 }
 
 type Writer struct {
-	endpoint  string
-	token     string
-	org       string
-	bucket    string
-	table     string
-	columns   []string
-	constTags map[string]string
-	tagColSet map[string]bool
-	precision time.Duration
-	batchSize int
-	client    influxdb2.Client
+	endpoint   string
+	token      string
+	org        string
+	bucket     string
+	table      string
+	columns    []string
+	constTags  map[string]string
+	tagColSet  map[string]bool
+	precision  string
+	batchSize  int
+	httpClient *http.Client
 }
 
 func (w *Writer) Init(raw json.RawMessage, _ string) error {
@@ -364,7 +471,7 @@ func (w *Writer) Init(raw json.RawMessage, _ string) error {
 		batchSize = 2048
 	}
 
-	w.endpoint = strings.TrimSpace(p.Endpoint)
+	w.endpoint = strings.TrimRight(strings.TrimSpace(p.Endpoint), "/")
 	w.token = p.Token
 	w.org = strings.TrimSpace(p.Org)
 	w.bucket = strings.TrimSpace(p.Bucket)
@@ -377,18 +484,18 @@ func (w *Writer) Init(raw json.RawMessage, _ string) error {
 	return nil
 }
 
-func parsePrecision(interval string) (time.Duration, error) {
+func parsePrecision(interval string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(interval)) {
 	case "", "ms":
-		return time.Millisecond, nil
+		return "ms", nil
 	case "s":
-		return time.Second, nil
+		return "s", nil
 	case "us":
-		return time.Microsecond, nil
+		return "us", nil
 	case "ns":
-		return time.Nanosecond, nil
+		return "ns", nil
 	default:
-		return 0, fmt.Errorf("unsupported interval %q (expected s, ms, us, ns)", interval)
+		return "", fmt.Errorf("unsupported interval %q (expected s, ms, us, ns)", interval)
 	}
 }
 
@@ -397,11 +504,7 @@ func (w *Writer) Prepare(_ context.Context, schema *columnar.Schema) error {
 		return fmt.Errorf("influxdb2writer: expected %d columns (timestamp + %d configured columns), got %d",
 			len(w.columns)+1, len(w.columns), len(schema.Fields))
 	}
-	opts := influxdb2.DefaultOptions().
-		SetPrecision(w.precision).
-		SetBatchSize(uint(w.batchSize)).
-		SetUseGZip(false)
-	w.client = influxdb2.NewClientWithOptions(w.endpoint, w.token, opts)
+	w.httpClient = &http.Client{}
 	return nil
 }
 
@@ -414,15 +517,16 @@ func (w *Writer) CommitJob(_ context.Context, _ []string) error {
 }
 
 func (w *Writer) Close() error {
-	if w.client != nil {
-		w.client.Close()
+	if w.httpClient != nil {
+		w.httpClient.CloseIdleConnections()
 	}
 	return nil
 }
 
 type influxSplitWriter struct {
 	parent  *Writer
-	pending []*write.Point
+	buf     bytes.Buffer
+	pending int
 }
 
 func (s *influxSplitWriter) WriteBatch(ctx context.Context, batch *columnar.Batch) error {
@@ -432,15 +536,15 @@ func (s *influxSplitWriter) WriteBatch(ctx context.Context, batch *columnar.Batc
 	}
 
 	for row := range batch.NumRows {
-		pt, ok, err := s.parent.rowToPoint(batch, row)
+		ok, err := s.parent.appendLineProtocol(&s.buf, batch, row)
 		if err != nil {
 			return fmt.Errorf("influxdb2writer: row %d: %w", row, err)
 		}
 		if !ok {
 			continue
 		}
-		s.pending = append(s.pending, pt)
-		if len(s.pending) >= s.parent.batchSize {
+		s.pending++
+		if s.pending >= s.parent.batchSize {
 			if err := s.flush(ctx); err != nil {
 				return err
 			}
@@ -454,42 +558,63 @@ func (s *influxSplitWriter) Commit(ctx context.Context) error {
 }
 
 func (s *influxSplitWriter) Abort(_ context.Context) error {
-	s.pending = nil
+	s.buf.Reset()
+	s.pending = 0
 	return nil
 }
 
 func (s *influxSplitWriter) flush(ctx context.Context) error {
-	if len(s.pending) == 0 {
+	if s.pending == 0 {
 		return nil
 	}
-	pts := s.pending
-	s.pending = nil
+	count := s.pending
+	payload := append([]byte(nil), s.buf.Bytes()...)
+	s.buf.Reset()
+	s.pending = 0
 
-	writeAPI := s.parent.client.WriteAPIBlocking(s.parent.org, s.parent.bucket)
-	if err := writeAPI.WritePoint(ctx, pts...); err != nil {
-		return fmt.Errorf("influxdb2writer: write %d points to bucket %q: %w", len(pts), s.parent.bucket, err)
+	w := s.parent
+	wURL := fmt.Sprintf("%s/api/v2/write?org=%s&bucket=%s&precision=%s",
+		w.endpoint,
+		url.QueryEscape(w.org),
+		url.QueryEscape(w.bucket),
+		url.QueryEscape(w.precision),
+	)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, wURL, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("influxdb2writer: build write request: %w", err)
+	}
+	req.Header.Set("Authorization", "Token "+w.token)
+	req.Header.Set("Content-Type", "text/plain; charset=utf-8")
+
+	resp, err := w.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("influxdb2writer: write %d points to bucket %q: %w", count, w.bucket, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := readErrorSnippet(resp.Body)
+		return fmt.Errorf("influxdb2writer: write %d points to bucket %q failed with status %d: %s", count, w.bucket, resp.StatusCode, msg)
 	}
 	return nil
 }
 
-func (w *Writer) rowToPoint(batch *columnar.Batch, row int) (*write.Point, bool, error) {
+func (w *Writer) appendLineProtocol(buf *bytes.Buffer, batch *columnar.Batch, row int) (bool, error) {
 	ts, err := extractTimestamp(&batch.Columns[0], row)
 	if err != nil {
-		return nil, false, err
+		return false, err
 	}
 
 	tags := make(map[string]string, len(w.constTags)+len(w.tagColSet))
-	// Copy constant tags in deterministic order.
-	tagKeys := make([]string, 0, len(w.constTags))
-	for k := range w.constTags {
-		tagKeys = append(tagKeys, k)
-	}
-	sort.Strings(tagKeys)
-	for _, k := range tagKeys {
-		tags[k] = w.constTags[k]
+	for k, v := range w.constTags {
+		tags[k] = v
 	}
 
-	fields := make(map[string]any, len(w.columns))
+	type lpField struct {
+		key string
+		val string
+	}
+	fields := make([]lpField, 0, len(w.columns))
 	for i, colName := range w.columns {
 		cv := &batch.Columns[i+1]
 		if cv.IsNull(row) {
@@ -501,27 +626,107 @@ func (w *Writer) rowToPoint(batch *columnar.Batch, row int) (*write.Point, bool,
 		}
 		switch cv.Type {
 		case columnar.TypeLong:
-			fields[colName] = cv.Int64s[row]
+			fields = append(fields, lpField{key: colName, val: strconv.FormatInt(cv.Int64s[row], 10) + "i"})
 		case columnar.TypeDouble:
 			v := cv.Float64s[row]
 			if math.IsNaN(v) || math.IsInf(v, 0) {
 				continue
 			}
-			fields[colName] = v
+			fields = append(fields, lpField{key: colName, val: strconv.FormatFloat(v, 'f', -1, 64)})
 		case columnar.TypeBool:
-			fields[colName] = cv.Bools[row]
+			fields = append(fields, lpField{key: colName, val: strconv.FormatBool(cv.Bools[row])})
 		case columnar.TypeDate, columnar.TypeTimestamp, columnar.TypeTimestampTZ:
-			fields[colName] = time.UnixMicro(cv.Int64s[row]).UTC().Format(time.RFC3339Nano)
+			fields = append(fields, lpField{key: colName, val: escapeFieldString(time.UnixMicro(cv.Int64s[row]).UTC().Format(time.RFC3339Nano))})
 		default:
-			fields[colName] = string(cv.BytesAt(row))
+			fields = append(fields, lpField{key: colName, val: escapeFieldString(string(cv.BytesAt(row)))})
 		}
 	}
 
 	if len(fields) == 0 {
 		// InfluxDB points require at least one field; skip all-null rows.
-		return nil, false, nil
+		return false, nil
 	}
-	return write.NewPoint(w.table, tags, fields, ts), true, nil
+
+	buf.WriteString(escapeMeasurement(w.table))
+	if len(tags) > 0 {
+		tagKeys := make([]string, 0, len(tags))
+		for k := range tags {
+			tagKeys = append(tagKeys, k)
+		}
+		sort.Strings(tagKeys)
+		for _, k := range tagKeys {
+			buf.WriteByte(',')
+			buf.WriteString(escapeTagKeyOrValue(k))
+			buf.WriteByte('=')
+			buf.WriteString(escapeTagKeyOrValue(tags[k]))
+		}
+	}
+
+	buf.WriteByte(' ')
+	sort.Slice(fields, func(i, j int) bool { return fields[i].key < fields[j].key })
+	for i, f := range fields {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		buf.WriteString(escapeTagKeyOrValue(f.key))
+		buf.WriteByte('=')
+		buf.WriteString(f.val)
+	}
+
+	buf.WriteByte(' ')
+	switch w.precision {
+	case "s":
+		buf.WriteString(strconv.FormatInt(ts.Unix(), 10))
+	case "us":
+		buf.WriteString(strconv.FormatInt(ts.UnixMicro(), 10))
+	case "ns":
+		buf.WriteString(strconv.FormatInt(ts.UnixNano(), 10))
+	default:
+		buf.WriteString(strconv.FormatInt(ts.UnixMilli(), 10))
+	}
+	buf.WriteByte('\n')
+	return true, nil
+}
+
+func escapeMeasurement(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := range len(s) {
+		c := s[i]
+		if c == ',' || c == ' ' || c == '\\' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func escapeTagKeyOrValue(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := range len(s) {
+		c := s[i]
+		if c == ',' || c == '=' || c == ' ' || c == '\\' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func escapeFieldString(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for i := range len(s) {
+		c := s[i]
+		if c == '"' || c == '\\' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(c)
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 func extractTimestamp(cv *columnar.ColumnVector, row int) (time.Time, error) {
