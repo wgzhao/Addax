@@ -87,7 +87,7 @@ docker build -t addax:next .
 ./bin/addax --version
 ```
 
-常用运行参数：`--channel N`、`--batch-size N`、`--max-memory MB`、`--speed-byte N`、`--speed-record N`、`--core-config PATH`、`--log-level LEVEL`、`--log-dir DIR`、`--no-log-file`。
+常用运行参数：`--parallelism N`、`--batch-size N`、`--max-memory MB`、`--speed-byte N`、`--speed-record N`、`--core-config PATH`、`--log-level LEVEL`、`--log-dir DIR`、`--no-log-file`。
 
 ## 演进路线与架构文档
 

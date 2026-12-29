@@ -61,7 +61,7 @@ type PluginSpec struct {
 type LoadOptions struct {
 	Vars                   map[string]string
 	CoreConfigPath         string
-	ChannelOverride        int
+	ParallelismOverride    int
 	SpeedByteOverride      int64
 	SpeedRecordOverride    int64
 	MaxMemoryMBOverride    int
@@ -199,8 +199,8 @@ func mergePrecedence(cfg *JobConfig, coreCfg *CoreConfig, opts LoadOptions) {
 	// Precedence for all aligned fields:
 	//   CLI flags > job.setting.<field> > core.json.<field> > built-in defaults.
 	// rateLimit only throttles throughput and never implicitly changes parallelism.
-	if opts.ChannelOverride > 0 {
-		cfg.Job.Setting.Parallelism = opts.ChannelOverride
+	if opts.ParallelismOverride > 0 {
+		cfg.Job.Setting.Parallelism = opts.ParallelismOverride
 	} else if cfg.Job.Setting.Parallelism <= 0 {
 		if coreCfg != nil && coreCfg.Parallelism > 0 {
 			cfg.Job.Setting.Parallelism = coreCfg.Parallelism

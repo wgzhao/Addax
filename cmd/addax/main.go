@@ -64,7 +64,7 @@ func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
 		resume         = fs.Bool("resume", false, "resume from existing checkpoint state for --job-id")
 		batchSize      = fs.Int("batch-size", 4096, "rows per columnar batch")
 		maxMemMB       = fs.Int("max-memory", 0, "bounded batch pool memory cap in MB (overrides conf/core.json)")
-		channelOvr     = fs.Int("channel", 0, "override concurrency channel count if > 0")
+		parallelismOvr = fs.Int("parallelism", 0, "override job parallelism if > 0")
 		speedByteOvr   = fs.Int64("speed-byte", 0, "override byte/s rate limit if > 0")
 		speedRecOvr    = fs.Int64("speed-record", 0, "override record/s rate limit if > 0")
 		reportInterval = fs.Int("report-interval", 0, "progress report interval in ms (-1 disables, 0 uses config)")
@@ -138,7 +138,7 @@ func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
 	loadOpts := config.LoadOptions{
 		Vars:                vars,
 		CoreConfigPath:      *coreConfigPath,
-		ChannelOverride:     *channelOvr,
+		ParallelismOverride: *parallelismOvr,
 		SpeedByteOverride:   *speedByteOvr,
 		SpeedRecordOverride: *speedRecOvr,
 		MaxMemoryMBOverride: *maxMemMB,
@@ -323,7 +323,7 @@ func normalizeCLIArgs(args []string, fs *flag.FlagSet) ([]string, []string) {
 }
 
 func printDryRun(w io.Writer, res *engine.DryRunResult) {
-	fmt.Fprintf(w, "DRY-RUN OK: reader=%s writer=%s channel=%d splits=%d\n",
+	fmt.Fprintf(w, "DRY-RUN OK: reader=%s writer=%s parallelism=%d splits=%d\n",
 		res.ReaderName, res.WriterName, res.Channel, len(res.Splits))
 	if res.Schema != nil && len(res.Schema.Fields) > 0 {
 		fmt.Fprintf(w, "Schema (%d columns):\n", len(res.Schema.Fields))

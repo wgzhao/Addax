@@ -376,7 +376,7 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 		logger.Debug("config", "loaded core config %s (parallelism=%d reportInterval=%dms)",
 			cfg.CoreConfigPath, parallelism, cfg.ReportInterval)
 	}
-	logger.Info("engine", "starting job=%s reader=%s writer=%s channel=%d batchSize=%d maxMemory=%dMB",
+	logger.Info("engine", "starting job=%s reader=%s writer=%s parallelism=%d batchSize=%d maxMemory=%dMB",
 		opts.JobID, content.Reader.Name, content.Writer.Name, concurrency, opts.BatchSize, opts.MaxMemoryMB)
 
 	reportInterval := opts.ReportInterval
