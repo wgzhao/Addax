@@ -136,6 +136,9 @@ jobs:
           mvn -B -V -T 1 package -Pdistribution
           ls -d target/addax-*/
 
+      - name: Run unit tests
+        run: mvn -B -pl lib/addax-rdbms -am test
+
       - name: Start databases
         run: e2e/start-db.sh --dbs mysql,postgres
 
