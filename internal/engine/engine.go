@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -235,6 +236,83 @@ type runCounters struct {
 	waitReaderNanos atomic.Int64
 }
 
+// minGoMemoryLimitBytes prevents pathologically low soft limits from causing GC thrashing.
+const minGoMemoryLimitBytes int64 = 16 << 20
+
+// applyMemoryLimit wires maxMemoryMB into Go's runtime soft memory limit unless
+// the user explicitly configured GOMEMLIMIT. It returns a restore function so
+// embedded callers and tests do not leak global runtime state.
+func applyMemoryLimit(maxMemoryMB int) func() {
+	if maxMemoryMB <= 0 {
+		return func() {}
+	}
+	if v, ok := os.LookupEnv("GOMEMLIMIT"); ok && strings.TrimSpace(v) != "" {
+		return func() {}
+	}
+	limitBytes := int64(maxMemoryMB) << 20
+	if limitBytes < minGoMemoryLimitBytes {
+		limitBytes = minGoMemoryLimitBytes
+	}
+	prev := debug.SetMemoryLimit(limitBytes)
+	return func() {
+		debug.SetMemoryLimit(prev)
+	}
+}
+
+// estimateBatchKB approximates the memory footprint (in KiB) of one columnar
+// batch from its schema and batchSize, rounded up with a 64 KiB floor.
+func estimateBatchKB(schema *columnar.Schema, batchSize int) int {
+	if batchSize <= 0 {
+		batchSize = 1
+	}
+	var bytesPerRow int64
+	if schema != nil {
+		for _, f := range schema.Fields {
+			switch f.Type {
+			case columnar.TypeLong, columnar.TypeDouble, columnar.TypeDate, columnar.TypeTimestamp, columnar.TypeTimestampTZ:
+				bytesPerRow += 8
+			case columnar.TypeBool:
+				bytesPerRow += 1
+			case columnar.TypeString, columnar.TypeBytes:
+				bytesPerRow += 64
+			default:
+				bytesPerRow += 8
+			}
+		}
+	}
+	if bytesPerRow == 0 {
+		bytesPerRow = 64
+	}
+	totalBytes := bytesPerRow * int64(batchSize)
+	kb := int((totalBytes + 1023) / 1024)
+	if kb < 64 {
+		return 64
+	}
+	return kb
+}
+
+func calcPoolSlots(schema *columnar.Schema, concurrency, batchSize, maxMemoryMB int, hasTransformer bool) int {
+	poolSlots := concurrency * 4
+	if maxMemoryMB <= 0 {
+		return max(poolSlots, 2)
+	}
+	estBatchKB := estimateBatchKB(schema, batchSize)
+	maxSlots := (maxMemoryMB * 1024) / estBatchKB
+	minSlots := 2
+	if hasTransformer {
+		// txChain.Apply acquires an output batch while still holding the input batch,
+		// so keep at least the historical concurrency*2 floor to avoid starving writers.
+		minSlots = max(concurrency*2, 2)
+	}
+	if maxSlots < minSlots {
+		maxSlots = minSlots
+	}
+	if poolSlots > maxSlots {
+		poolSlots = maxSlots
+	}
+	return max(poolSlots, 2)
+}
+
 // Run executes a single offline batch job using bounded columnar batches,
 // dynamic split scheduling (work stealing), and split-level checkpointing.
 func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, error) {
@@ -257,6 +335,8 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 			opts.MaxMemoryMB = 64
 		}
 	}
+	restoreMemLimit := applyMemoryLimit(opts.MaxMemoryMB)
+	defer restoreMemLimit()
 	if opts.JobID == "" {
 		opts.JobID = fmt.Sprintf("job-%d", start.UnixNano())
 	}
@@ -388,19 +468,8 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 	}
 	logger.Debug("writer", "prepare completed in %s", time.Since(prepStart).Round(time.Millisecond))
 
-	// Size the bounded batch pool from concurrency and optional MaxMemoryMB cap.
-	poolSlots := concurrency * 4
-	if opts.MaxMemoryMB > 0 {
-		// Conservative estimate ~256 KB per 4096-row batch slot.
-		estBatchKB := max((opts.BatchSize*64)/1024, 64)
-		maxSlots := (opts.MaxMemoryMB * 1024) / estBatchKB
-		if maxSlots < concurrency*2 {
-			maxSlots = concurrency * 2
-		}
-		if poolSlots > maxSlots {
-			poolSlots = maxSlots
-		}
-	}
+	// Size the bounded batch pool from schema width, concurrency, and MaxMemoryMB cap.
+	poolSlots := calcPoolSlots(schema, concurrency, opts.BatchSize, opts.MaxMemoryMB, txChain != nil)
 	pool := columnar.NewBoundedPool(schema, poolSlots, opts.BatchSize)
 	logger.Debug("engine", "initialized poolSlots=%d batchSize=%d maxMemory=%dMB workers=%d",
 		poolSlots, opts.BatchSize, opts.MaxMemoryMB, min(concurrency, len(pendingRecords)))

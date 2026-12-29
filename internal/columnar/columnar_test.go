@@ -1,6 +1,7 @@
 package columnar
 
 import (
+	"bytes"
 	"context"
 	"testing"
 	"time"
@@ -157,4 +158,49 @@ func TestBoundedPoolBackpressureAndCancel(t *testing.T) {
 	pool.Release(b2)
 	pool.Release(b3)
 	pool.Release(nil) // must not panic
+}
+
+func TestColumnVectorResetDropsOversizedDataBuffer(t *testing.T) {
+	// Normal-sized string/bytes buffers keep their backing array on Reset.
+	strVec := NewColumnVector(TypeString, 16)
+	strVec.AppendString("hello world")
+	normalCap := cap(strVec.Data)
+	normalPtr := &strVec.Data[:1][0]
+	strVec.Reset()
+	if len(strVec.Data) != 0 || cap(strVec.Data) != normalCap || &strVec.Data[:1][0] != normalPtr {
+		t.Fatalf("expected normal-sized string buffer to be reused (cap=%d, want %d)", cap(strVec.Data), normalCap)
+	}
+
+	// Exactly at maxRetainedDataBytes is still reused.
+	atCap := NewColumnVector(TypeBytes, 1)
+	atCap.Data = make([]byte, maxRetainedDataBytes)
+	atCap.Offsets = []int32{0, int32(maxRetainedDataBytes)}
+	atCapPtr := &atCap.Data[0]
+	atCap.Reset()
+	if cap(atCap.Data) != maxRetainedDataBytes || &atCap.Data[:1][0] != atCapPtr {
+		t.Fatalf("expected buffer at cap (%d) to be reused, got cap=%d", maxRetainedDataBytes, cap(atCap.Data))
+	}
+
+	// Oversized string and bytes buffers must be dropped on Reset.
+	bigPayload := bytes.Repeat([]byte("x"), maxRetainedDataBytes+1)
+	for _, dt := range []DataType{TypeString, TypeBytes} {
+		cv := NewColumnVector(dt, 1)
+		if dt == TypeString {
+			cv.AppendString(string(bigPayload))
+		} else {
+			cv.AppendBytes(bigPayload)
+		}
+		if cap(cv.Data) <= maxRetainedDataBytes {
+			t.Fatalf("setup failed: expected cap > %d, got %d", maxRetainedDataBytes, cap(cv.Data))
+		}
+		cv.Reset()
+		if cv.Data != nil || cap(cv.Data) != 0 || len(cv.Offsets) != 1 || cv.Offsets[0] != 0 {
+			t.Fatalf("type %v: oversized Data buffer was not dropped on Reset (cap=%d, offsets=%v)", dt, cap(cv.Data), cv.Offsets)
+		}
+		// Subsequent appends must still work cleanly.
+		cv.AppendBytes([]byte("ok"))
+		if string(cv.BytesAt(0)) != "ok" {
+			t.Fatalf("type %v: append after drop failed, got %q", dt, cv.BytesAt(0))
+		}
+	}
 }
