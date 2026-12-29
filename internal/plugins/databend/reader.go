@@ -41,8 +41,8 @@ func (r *Reader) log() spi.Logger {
 	return spi.NopLogger{}
 }
 
-// SetDefaultSplitFactor sets the per-channel split multiplier from conf/core.json
-// (core.container.taskGroup.channel) for single-table split planning.
+// SetDefaultSplitFactor sets the default per-worker split multiplier for
+// single-table split planning.
 func (r *Reader) SetDefaultSplitFactor(factor int) {
 	if factor > 0 {
 		r.defaultSplitFactor = factor
