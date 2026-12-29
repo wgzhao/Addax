@@ -41,12 +41,23 @@ type orcColPlan struct {
 	scale int64
 }
 
+type orcColScratch struct {
+	ints       []int64
+	floats     []float64
+	bools      []bool
+	strBytes   []byte
+	strOffsets []int32
+	times      []time.Time
+	decimals   []orc.Decimal
+}
+
 // ORCWriter streams columnar.Batch records into a pure-Go Apache ORC file.
 type ORCWriter struct {
-	schema *columnar.Schema
-	plans  []orcColPlan
-	ow     *orc.Writer
-	rowBuf []any
+	schema  *columnar.Schema
+	plans   []orcColPlan
+	ow      *orc.Writer
+	colsBuf []orc.ColumnData
+	scratch []orcColScratch
 }
 
 func NewORCWriter(w io.Writer, schema *columnar.Schema, compression string) (*ORCWriter, error) {
@@ -66,147 +77,290 @@ func NewORCWriterWithColumns(w io.Writer, schema *columnar.Schema, compression s
 	if err != nil {
 		return nil, fmt.Errorf("orc writer init: %w", err)
 	}
+	numCols := len(schema.Fields)
 	return &ORCWriter{
-		schema: schema,
-		plans:  plans,
-		ow:     ow,
-		rowBuf: make([]any, len(schema.Fields)),
+		schema:  schema,
+		plans:   plans,
+		ow:      ow,
+		colsBuf: make([]orc.ColumnData, numCols),
+		scratch: make([]orcColScratch, numCols),
 	}, nil
 }
 
+func ensureLen[T any](s []T, n int) []T {
+	if cap(s) < n {
+		return make([]T, n)
+	}
+	return s[:n]
+}
+
 func (w *ORCWriter) WriteBatch(batch *columnar.Batch) error {
+	n := batch.NumRows
+	if n == 0 {
+		return nil
+	}
 	numCols := len(w.schema.Fields)
-	for row := range batch.NumRows {
-		for colIdx := range numCols {
-			col := &batch.Columns[colIdx]
-			if col.IsNull(row) {
-				w.rowBuf[colIdx] = nil
-				continue
-			}
-			val, err := convertColumnValueForORC(col, row, w.plans[colIdx])
-			if err != nil {
-				return fmt.Errorf("orc convert col %q: %w", w.schema.Fields[colIdx].Name, err)
-			}
-			w.rowBuf[colIdx] = val
+	for colIdx := range numCols {
+		col := &batch.Columns[colIdx]
+		if err := fillORCColumn(&w.colsBuf[colIdx], &w.scratch[colIdx], col, n, w.plans[colIdx]); err != nil {
+			return fmt.Errorf("orc convert col %q: %w", w.schema.Fields[colIdx].Name, err)
 		}
-		if err := w.ow.Write(w.rowBuf...); err != nil {
-			return fmt.Errorf("orc write row: %w", err)
-		}
+	}
+	if err := w.ow.WriteBatch(n, w.colsBuf); err != nil {
+		return fmt.Errorf("orc write batch: %w", err)
 	}
 	return nil
 }
 
-func convertColumnValueForORC(col *columnar.ColumnVector, row int, plan orcColPlan) (any, error) {
+func fillORCColumn(dst *orc.ColumnData, sc *orcColScratch, col *columnar.ColumnVector, n int, plan orcColPlan) error {
+	*dst = orc.ColumnData{}
+	if col.HasNulls {
+		dst.Valid = col.Valid[:n]
+	}
+
 	switch plan.kind {
-	case orcKindByte:
-		switch col.Type {
-		case columnar.TypeLong:
-			return int8(col.Int64s[row]), nil
-		case columnar.TypeDouble:
-			return int8(col.Float64s[row]), nil
-		case columnar.TypeBool:
-			if col.Bools[row] {
-				return int8(1), nil
-			}
-			return int8(0), nil
-		default:
-			v, err := strconv.ParseInt(strings.TrimSpace(string(col.BytesAt(row))), 10, 8)
-			if err != nil {
-				return nil, err
-			}
-			return int8(v), nil
+	case orcKindString:
+		if col.Type == columnar.TypeString || col.Type == columnar.TypeBytes {
+			// orc-go WriteBatch never retains references to StrBytes after returning.
+			dst.StrBytes = col.Data
+			dst.StrOffsets = col.Offsets[:n+1]
+			return nil
 		}
-	case orcKindInt:
-		switch col.Type {
-		case columnar.TypeLong:
-			return col.Int64s[row], nil
-		case columnar.TypeDouble:
-			return int64(col.Float64s[row]), nil
-		case columnar.TypeBool:
-			if col.Bools[row] {
-				return int64(1), nil
-			}
-			return int64(0), nil
-		default:
-			return strconv.ParseInt(strings.TrimSpace(string(col.BytesAt(row))), 10, 64)
-		}
-	case orcKindFloat:
-		switch col.Type {
-		case columnar.TypeDouble:
-			return float32(col.Float64s[row]), nil
-		case columnar.TypeLong:
-			return float32(col.Int64s[row]), nil
-		default:
-			v, err := strconv.ParseFloat(strings.TrimSpace(string(col.BytesAt(row))), 32)
-			if err != nil {
-				return nil, err
-			}
-			return float32(v), nil
-		}
-	case orcKindDouble:
-		switch col.Type {
-		case columnar.TypeDouble:
-			return col.Float64s[row], nil
-		case columnar.TypeLong:
-			return float64(col.Int64s[row]), nil
-		default:
-			return strconv.ParseFloat(strings.TrimSpace(string(col.BytesAt(row))), 64)
-		}
-	case orcKindBool:
-		switch col.Type {
-		case columnar.TypeBool:
-			return col.Bools[row], nil
-		case columnar.TypeLong:
-			return col.Int64s[row] != 0, nil
-		default:
-			return strconv.ParseBool(strings.TrimSpace(string(col.BytesAt(row))))
-		}
-	case orcKindDate, orcKindTimestamp:
-		switch col.Type {
-		case columnar.TypeDate, columnar.TypeTimestamp, columnar.TypeTimestampTZ:
-			return time.UnixMicro(col.Int64s[row]).UTC(), nil
-		case columnar.TypeLong:
-			return time.UnixMicro(col.Int64s[row]).UTC(), nil
-		default:
-			s := strings.TrimSpace(string(col.BytesAt(row)))
-			for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05.999999", "2006-01-02 15:04:05", "2006-01-02"} {
-				if t, err := time.Parse(layout, s); err == nil {
-					return t.UTC(), nil
+		sc.strBytes = sc.strBytes[:0]
+		sc.strOffsets = ensureLen(sc.strOffsets, n+1)
+		sc.strOffsets[0] = 0
+		for row := range n {
+			if !col.IsNull(row) {
+				switch col.Type {
+				case columnar.TypeLong:
+					sc.strBytes = strconv.AppendInt(sc.strBytes, col.Int64s[row], 10)
+				case columnar.TypeDouble:
+					sc.strBytes = strconv.AppendFloat(sc.strBytes, col.Float64s[row], 'g', -1, 64)
+				case columnar.TypeBool:
+					sc.strBytes = strconv.AppendBool(sc.strBytes, col.Bools[row])
+				case columnar.TypeDate:
+					sc.strBytes = time.UnixMicro(col.Int64s[row]).UTC().AppendFormat(sc.strBytes, "2006-01-02")
+				case columnar.TypeTimestamp, columnar.TypeTimestampTZ:
+					sc.strBytes = time.UnixMicro(col.Int64s[row]).UTC().AppendFormat(sc.strBytes, "2006-01-02 15:04:05.999999")
+				default:
+					sc.strBytes = append(sc.strBytes, col.BytesAt(row)...)
 				}
 			}
-			return nil, fmt.Errorf("cannot parse temporal %q", s)
+			sc.strOffsets[row+1] = int32(len(sc.strBytes))
 		}
+		dst.StrBytes = sc.strBytes
+		dst.StrOffsets = sc.strOffsets
+		return nil
+
 	case orcKindBinary:
 		if col.Type == columnar.TypeBytes || col.Type == columnar.TypeString {
-			return append([]byte(nil), col.BytesAt(row)...), nil
+			dst.StrBytes = col.Data
+			dst.StrOffsets = col.Offsets[:n+1]
+			return nil
 		}
-		return []byte(fmt.Sprint(col.Int64s[row])), nil
+		sc.strBytes = sc.strBytes[:0]
+		sc.strOffsets = ensureLen(sc.strOffsets, n+1)
+		sc.strOffsets[0] = 0
+		for row := range n {
+			if !col.IsNull(row) {
+				sc.strBytes = strconv.AppendInt(sc.strBytes, col.Int64s[row], 10)
+			}
+			sc.strOffsets[row+1] = int32(len(sc.strBytes))
+		}
+		dst.StrBytes = sc.strBytes
+		dst.StrOffsets = sc.strOffsets
+		return nil
+
+	case orcKindInt:
+		if col.Type == columnar.TypeLong {
+			dst.Ints = col.Int64s[:n]
+			return nil
+		}
+		sc.ints = ensureLen(sc.ints, n)
+		for row := range n {
+			if col.IsNull(row) {
+				sc.ints[row] = 0
+				continue
+			}
+			switch col.Type {
+			case columnar.TypeDouble:
+				sc.ints[row] = int64(col.Float64s[row])
+			case columnar.TypeBool:
+				if col.Bools[row] {
+					sc.ints[row] = 1
+				} else {
+					sc.ints[row] = 0
+				}
+			default:
+				v, err := strconv.ParseInt(strings.TrimSpace(string(col.BytesAt(row))), 10, 64)
+				if err != nil {
+					return err
+				}
+				sc.ints[row] = v
+			}
+		}
+		dst.Ints = sc.ints
+		return nil
+
+	case orcKindByte:
+		sc.ints = ensureLen(sc.ints, n)
+		for row := range n {
+			if col.IsNull(row) {
+				sc.ints[row] = 0
+				continue
+			}
+			switch col.Type {
+			case columnar.TypeLong:
+				sc.ints[row] = int64(int8(col.Int64s[row]))
+			case columnar.TypeDouble:
+				sc.ints[row] = int64(int8(col.Float64s[row]))
+			case columnar.TypeBool:
+				if col.Bools[row] {
+					sc.ints[row] = 1
+				} else {
+					sc.ints[row] = 0
+				}
+			default:
+				v, err := strconv.ParseInt(strings.TrimSpace(string(col.BytesAt(row))), 10, 8)
+				if err != nil {
+					return err
+				}
+				sc.ints[row] = v
+			}
+		}
+		dst.Ints = sc.ints
+		return nil
+
+	case orcKindDouble:
+		if col.Type == columnar.TypeDouble {
+			dst.Floats = col.Float64s[:n]
+			return nil
+		}
+		sc.floats = ensureLen(sc.floats, n)
+		for row := range n {
+			if col.IsNull(row) {
+				sc.floats[row] = 0
+				continue
+			}
+			switch col.Type {
+			case columnar.TypeLong:
+				sc.floats[row] = float64(col.Int64s[row])
+			default:
+				v, err := strconv.ParseFloat(strings.TrimSpace(string(col.BytesAt(row))), 64)
+				if err != nil {
+					return err
+				}
+				sc.floats[row] = v
+			}
+		}
+		dst.Floats = sc.floats
+		return nil
+
+	case orcKindFloat:
+		sc.floats = ensureLen(sc.floats, n)
+		for row := range n {
+			if col.IsNull(row) {
+				sc.floats[row] = 0
+				continue
+			}
+			switch col.Type {
+			case columnar.TypeDouble:
+				sc.floats[row] = float64(float32(col.Float64s[row]))
+			case columnar.TypeLong:
+				sc.floats[row] = float64(float32(col.Int64s[row]))
+			default:
+				v, err := strconv.ParseFloat(strings.TrimSpace(string(col.BytesAt(row))), 32)
+				if err != nil {
+					return err
+				}
+				sc.floats[row] = float64(float32(v))
+			}
+		}
+		dst.Floats = sc.floats
+		return nil
+
+	case orcKindBool:
+		if col.Type == columnar.TypeBool {
+			dst.Bools = col.Bools[:n]
+			return nil
+		}
+		sc.bools = ensureLen(sc.bools, n)
+		for row := range n {
+			if col.IsNull(row) {
+				sc.bools[row] = false
+				continue
+			}
+			switch col.Type {
+			case columnar.TypeLong:
+				sc.bools[row] = col.Int64s[row] != 0
+			default:
+				v, err := strconv.ParseBool(strings.TrimSpace(string(col.BytesAt(row))))
+				if err != nil {
+					return err
+				}
+				sc.bools[row] = v
+			}
+		}
+		dst.Bools = sc.bools
+		return nil
+
+	case orcKindDate, orcKindTimestamp:
+		sc.times = ensureLen(sc.times, n)
+		for row := range n {
+			if col.IsNull(row) {
+				sc.times[row] = time.Time{}
+				continue
+			}
+			switch col.Type {
+			case columnar.TypeDate, columnar.TypeTimestamp, columnar.TypeTimestampTZ, columnar.TypeLong:
+				sc.times[row] = time.UnixMicro(col.Int64s[row]).UTC()
+			default:
+				s := strings.TrimSpace(string(col.BytesAt(row)))
+				var parsed time.Time
+				ok := false
+				for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05.999999", "2006-01-02 15:04:05", "2006-01-02"} {
+					if t, err := time.Parse(layout, s); err == nil {
+						parsed = t.UTC()
+						ok = true
+						break
+					}
+				}
+				if !ok {
+					return fmt.Errorf("cannot parse temporal %q", s)
+				}
+				sc.times[row] = parsed
+			}
+		}
+		dst.Times = sc.times
+		return nil
+
 	case orcKindDecimal:
-		switch col.Type {
-		case columnar.TypeLong:
-			return parseORCDecimal(strconv.FormatInt(col.Int64s[row], 10), plan.scale)
-		case columnar.TypeDouble:
-			return parseORCDecimal(strconv.FormatFloat(col.Float64s[row], 'f', -1, 64), plan.scale)
-		default:
-			return parseORCDecimal(string(col.BytesAt(row)), plan.scale)
+		sc.decimals = ensureLen(sc.decimals, n)
+		for row := range n {
+			if col.IsNull(row) {
+				sc.decimals[row] = orc.Decimal{}
+				continue
+			}
+			var raw string
+			switch col.Type {
+			case columnar.TypeLong:
+				raw = strconv.FormatInt(col.Int64s[row], 10)
+			case columnar.TypeDouble:
+				raw = strconv.FormatFloat(col.Float64s[row], 'f', -1, 64)
+			default:
+				raw = string(col.BytesAt(row))
+			}
+			d, err := parseORCDecimal(raw, plan.scale)
+			if err != nil {
+				return err
+			}
+			sc.decimals[row] = d
 		}
+		dst.Decimals = sc.decimals
+		return nil
+
 	default:
-		switch col.Type {
-		case columnar.TypeString, columnar.TypeBytes:
-			return string(col.BytesAt(row)), nil
-		case columnar.TypeLong:
-			return strconv.FormatInt(col.Int64s[row], 10), nil
-		case columnar.TypeDouble:
-			return strconv.FormatFloat(col.Float64s[row], 'g', -1, 64), nil
-		case columnar.TypeBool:
-			return strconv.FormatBool(col.Bools[row]), nil
-		case columnar.TypeDate:
-			return time.UnixMicro(col.Int64s[row]).UTC().Format("2006-01-02"), nil
-		case columnar.TypeTimestamp, columnar.TypeTimestampTZ:
-			return time.UnixMicro(col.Int64s[row]).UTC().Format("2006-01-02 15:04:05.999999"), nil
-		default:
-			return string(col.BytesAt(row)), nil
-		}
+		return fmt.Errorf("unsupported orc column kind %d", plan.kind)
 	}
 }
 
