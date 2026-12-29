@@ -191,7 +191,12 @@ jobs:
           go-version-file: go.mod
 
       - name: Assemble Go distribution
-        run: e2e/assemble.sh --out target/addax-go-e2e
+        run: |
+          if [ "${{ matrix.service }}" = "bigquery" ]; then
+            e2e/assemble.sh --out target/addax-go-e2e --tags bigquery
+          else
+            e2e/assemble.sh --out target/addax-go-e2e
+          fi
 
       - name: Start service (${{ matrix.service }})
         run: e2e/start-service.sh "${{ matrix.service }}"

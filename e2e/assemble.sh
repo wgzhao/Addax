@@ -20,6 +20,7 @@ Usage: assemble.sh [options]
 Options:
   --out <dir>       output ADDAX_HOME directory (default: target/addax-go-e2e)
   --skip-build      reuse existing bin/addax instead of running go build
+  --tags <tags>     optional Go build tags (e.g. bigquery; default: $GO_BUILD_TAGS)
   --cases <list>    accepted for CLI compatibility (all built-in plugins are compiled in)
   --plugins <list>  accepted for CLI compatibility
   --tier <tier>     accepted for CLI compatibility
@@ -29,11 +30,13 @@ EOF
 
 OUT_DIR="${ROOT_DIR}/target/addax-go-e2e"
 SKIP_BUILD=0
+BUILD_TAGS="${GO_BUILD_TAGS:-}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --out) OUT_DIR="$2"; shift 2 ;;
         --skip-build) SKIP_BUILD=1; shift ;;
+        --tags) BUILD_TAGS="$2"; shift 2 ;;
         --cases|--plugins|--tier) shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown option: $1 (try --help)" ;;
@@ -54,7 +57,11 @@ else
     log "Building Addax Go binary into ${OUT_DIR}/bin/addax"
     (
         cd "$ROOT_DIR"
-        "$GO_BIN" build -o "${OUT_DIR}/bin/addax" ./cmd/addax
+        if [ -n "$BUILD_TAGS" ]; then
+            "$GO_BIN" build -tags "$BUILD_TAGS" -o "${OUT_DIR}/bin/addax" ./cmd/addax
+        else
+            "$GO_BIN" build -o "${OUT_DIR}/bin/addax" ./cmd/addax
+        fi
     )
 fi
 
