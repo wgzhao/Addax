@@ -128,6 +128,7 @@ func TestCronRespectsLifecycleAndDedup(t *testing.T) {
 	}
 	defer st.Close()
 
+	_ = st.UpsertSysItem(ctx, &store.SysItem{DictCode: store.DictCodeSystemConfig, ItemKey: store.SettingTimezone, ItemValue: "UTC"})
 	sched := New(st, "", nil)
 	defer sched.Close()
 
@@ -194,6 +195,7 @@ func TestFillbackSubmitAndCancel(t *testing.T) {
 	}
 	defer st.Close()
 
+	_ = st.UpsertSysItem(ctx, &store.SysItem{DictCode: store.DictCodeSystemConfig, ItemKey: store.SettingTimezone, ItemValue: "UTC"})
 	sched := New(st, "", nil)
 	defer sched.Close()
 

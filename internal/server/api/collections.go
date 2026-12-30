@@ -514,8 +514,21 @@ func (s *Server) handlePreviewCollectionJob(w http.ResponseWriter, r *http.Reque
 	mappings, _ := s.store.ListColumnMappings(r.Context(), col.ID)
 	partitions, _ := s.store.ListPartitionBindings(r.Context(), col.ID)
 
+	cal := strings.TrimSpace(col.Calendar)
+	if cal == "" {
+		cal = src.Calendar
+	}
+	normCal := scheduler.NormalizeCalendar(cal)
+	now := time.Now()
 	bizDate := strings.TrimSpace(r.URL.Query().Get("bizDate"))
-	jobCfg, defSnap, err := scheduler.RenderCollectionJob(col, src, dst, mappings, partitions, store.TriggerManual, bizDate, nil)
+	var rdc scheduler.RunDateContext
+	if bizDate == "" {
+		rdc = s.scheduler.Calendar().ContextForTable(r.Context(), normCal, now)
+		bizDate = rdc.Effective
+	} else {
+		rdc = s.scheduler.Calendar().ContextForRunWithCtx(r.Context(), bizDate)
+	}
+	jobCfg, defSnap, err := scheduler.RenderCollectionJobWithContext(col, src, dst, mappings, partitions, store.TriggerManual, rdc, s.scheduler.Calendar().NowInLocation(r.Context(), now), nil)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -523,6 +536,7 @@ func (s *Server) handlePreviewCollectionJob(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{
 		"collectionId":       col.ID,
 		"bizDate":            bizDate,
+		"dateContext":        rdc,
 		"jobConfig":          jobCfg,
 		"definitionSnapshot": defSnap,
 	})

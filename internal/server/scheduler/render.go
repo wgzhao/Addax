@@ -16,6 +16,7 @@ type CollectionRuntimeSnapshot struct {
 	FrozenAt           int64                    `json:"frozenAt"`
 	TriggerType        string                   `json:"triggerType"`
 	BizDate            string                   `json:"bizDate"`
+	DateContext        *RunDateContext          `json:"dateContext,omitempty"`
 	Vars               map[string]string        `json:"vars,omitempty"`
 	Collection         store.Collection         `json:"collection"`
 	Source             SourceSummary            `json:"source"`
@@ -36,15 +37,47 @@ type SourceSummary struct {
 }
 
 // ResolvePartitionValues evaluates ordered PartitionBindings against bizDate
-// (YYYY-MM-DD) and now, returning both an ordered slice of (name, value) pairs
-// and a lookup map.
+// (YYYY-MM-DD) and now. Prefer ResolvePartitionValuesWithContext when a
+// calendar-derived RunDateContext is available.
 func ResolvePartitionValues(bindings []store.PartitionBinding, bizDate string, now time.Time) ([]struct{ Name, Value string }, map[string]string, error) {
-	if len(bindings) == 0 {
-		return nil, nil, nil
-	}
 	bizTime, err := time.Parse("2006-01-02", strings.TrimSpace(bizDate))
 	if err != nil {
 		bizTime = now.AddDate(0, 0, -1)
+	}
+	eff := bizTime.Format("2006-01-02")
+	wd := latestWeekday(bizTime).Format("2006-01-02")
+	return ResolvePartitionValuesWithContext(bindings, RunDateContext{
+		Effective: eff,
+		Natural:   eff,
+		Work:      wd,
+		Trade:     wd,
+	})
+}
+
+// ResolvePartitionValuesWithContext evaluates ordered PartitionBindings solely
+// against the anchored RunDateContext (ADR-0024), never reading wall clock.
+func ResolvePartitionValuesWithContext(bindings []store.PartitionBinding, rdc RunDateContext) ([]struct{ Name, Value string }, map[string]string, error) {
+	if len(bindings) == 0 {
+		return nil, nil, nil
+	}
+	parseDate := func(s string) time.Time {
+		if t, err := time.Parse("2006-01-02", strings.TrimSpace(s)); err == nil {
+			return t
+		}
+		return time.Time{}
+	}
+	effTime := parseDate(rdc.Effective)
+	natTime := parseDate(rdc.Natural)
+	if natTime.IsZero() {
+		natTime = effTime
+	}
+	workTime := parseDate(rdc.Work)
+	if workTime.IsZero() {
+		workTime = latestWeekday(effTime)
+	}
+	tradeTime := parseDate(rdc.Trade)
+	if tradeTime.IsZero() {
+		tradeTime = latestWeekday(effTime)
 	}
 
 	ordered := make([]struct{ Name, Value string }, 0, len(bindings))
@@ -61,11 +94,13 @@ func ResolvePartitionValues(bindings []store.PartitionBinding, bizDate string, n
 		case store.PartitionValueConstant:
 			val = b.ConstantValue
 		case store.PartitionValueNaturalDate:
-			val = formatDatePattern(now, b.DateFormat)
-		case store.PartitionValueWorkDate, store.PartitionValueTradeDate:
-			val = formatDatePattern(latestWeekday(bizTime), b.DateFormat)
+			val = formatDatePattern(natTime, b.DateFormat)
+		case store.PartitionValueWorkDate:
+			val = formatDatePattern(workTime, b.DateFormat)
+		case store.PartitionValueTradeDate:
+			val = formatDatePattern(tradeTime, b.DateFormat)
 		case "", store.PartitionValueBizDate:
-			val = formatDatePattern(bizTime, b.DateFormat)
+			val = formatDatePattern(effTime, b.DateFormat)
 		default:
 			return nil, nil, fmt.Errorf("unsupported partition valueType %q for %q", b.ValueType, name)
 		}
@@ -114,6 +149,32 @@ func RenderCollectionJob(
 	bizDate string,
 	extraVars map[string]string,
 ) (json.RawMessage, json.RawMessage, error) {
+	now := time.Now()
+	eff := strings.TrimSpace(bizDate)
+	if eff == "" {
+		eff = now.AddDate(0, 0, -1).Format("2006-01-02")
+	}
+	wd := eff
+	if t, err := time.Parse("2006-01-02", eff); err == nil {
+		wd = latestWeekday(t).Format("2006-01-02")
+	}
+	rdc := RunDateContext{Effective: eff, Natural: eff, Work: wd, Trade: wd}
+	return RenderCollectionJobWithContext(col, src, dst, mappings, partitions, triggerType, rdc, now, extraVars)
+}
+
+// RenderCollectionJobWithContext renders an immutable Addax job JSON and frozen
+// DefinitionSnapshot using an explicit RunDateContext and generation timestamp.
+func RenderCollectionJobWithContext(
+	col *store.Collection,
+	src *store.DataSource,
+	dst *store.DataSource,
+	mappings []store.ColumnMapping,
+	partitions []store.PartitionBinding,
+	triggerType string,
+	rdc RunDateContext,
+	now time.Time,
+	extraVars map[string]string,
+) (json.RawMessage, json.RawMessage, error) {
 	if col == nil {
 		return nil, nil, fmt.Errorf("collection is required")
 	}
@@ -121,17 +182,30 @@ func RenderCollectionJob(
 		return nil, nil, fmt.Errorf("source datasource %q not found", col.SourceID)
 	}
 
-	now := time.Now()
-	if strings.TrimSpace(bizDate) == "" {
-		bizDate = now.AddDate(0, 0, -1).Format("2006-01-02")
+	if now.IsZero() {
+		now = time.Now()
 	}
+	if strings.TrimSpace(rdc.Effective) == "" {
+		eff := now.AddDate(0, 0, -1).Format("2006-01-02")
+		rdc = RunDateContext{Effective: eff, Natural: eff, Work: eff, Trade: eff}
+	}
+	if strings.TrimSpace(rdc.Natural) == "" {
+		rdc.Natural = rdc.Effective
+	}
+	if strings.TrimSpace(rdc.Work) == "" {
+		rdc.Work = rdc.Effective
+	}
+	if strings.TrimSpace(rdc.Trade) == "" {
+		rdc.Trade = rdc.Effective
+	}
+	bizDate := rdc.Effective
 
-	orderedParts, resolvedParts, err := ResolvePartitionValues(partitions, bizDate, now)
+	orderedParts, resolvedParts, err := ResolvePartitionValuesWithContext(partitions, rdc)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	vars := buildTemplateVars(bizDate, now, extraVars)
+	vars := buildTemplateVars(rdc, now, extraVars)
 	for k, v := range resolvedParts {
 		vars["part_"+k] = v
 	}
@@ -282,11 +356,13 @@ func RenderCollectionJob(
 		return nil, nil, fmt.Errorf("marshal job config: %w", err)
 	}
 
+	rdcCopy := rdc
 	snap := CollectionRuntimeSnapshot{
 		SnapshotVersion: 2,
 		FrozenAt:        now.UnixMilli(),
 		TriggerType:     triggerType,
 		BizDate:         bizDate,
+		DateContext:     &rdcCopy,
 		Vars:            vars,
 		Collection:      *col,
 		Source: SourceSummary{
@@ -327,14 +403,52 @@ func isHDFSWriter(plugin, targetFamily string) bool {
 	return strings.Contains(p, "hdfs") || strings.Contains(p, "hive")
 }
 
-func buildTemplateVars(bizDate string, now time.Time, extra map[string]string) map[string]string {
-	compact := strings.ReplaceAll(bizDate, "-", "")
-	vars := map[string]string{
-		"biz_date":         bizDate,
-		"biz_date_compact": compact,
-		"natural_date":     now.Format("2006-01-02"),
-		"logdate":          compact,
+func buildTemplateVars(rdc RunDateContext, now time.Time, extra map[string]string) map[string]string {
+	vars := make(map[string]string, 48)
+	addDateGroup := func(prefix, dateStr string) {
+		t, err := time.Parse("2006-01-02", strings.TrimSpace(dateStr))
+		if err != nil {
+			return
+		}
+		short := t.Format("20060102")
+		dash := t.Format("2006-01-02")
+		vars[prefix+"_date_short"] = short
+		vars[prefix+"_date_dash"] = dash
+		vars[prefix+"_year"] = t.Format("2006")
+		vars[prefix+"_month"] = t.Format("01")
+		vars[prefix+"_short_month"] = fmt.Sprintf("%d", int(t.Month()))
+		vars[prefix+"_day"] = t.Format("02")
+		vars[prefix+"_short_day"] = fmt.Sprintf("%d", t.Day())
+		vars[prefix+"_ym"] = t.Format("200601")
+		vars[prefix+"_short_ym"] = fmt.Sprintf("%04d%d", t.Year(), int(t.Month()))
+		vars[prefix+"_datetime_short"] = short + now.Format("150405")
+		vars[prefix+"_datetime_dash"] = dash + " " + now.Format("15:04:05")
+		vars[prefix+"_datetime_0_short"] = short + "000000"
+		vars[prefix+"_datetime_0_dash"] = dash + " 00:00:00"
 	}
+
+	addDateGroup("biz", rdc.Effective)
+	addDateGroup("nature", rdc.Natural)
+	addDateGroup("work", rdc.Work)
+	addDateGroup("trade", rdc.Trade)
+
+	// Generation-time variables (curr_*) always use the frozen rendering clock.
+	currShort := now.Format("20060102")
+	currDash := now.Format("2006-01-02")
+	vars["curr_date_short"] = currShort
+	vars["curr_date_dash"] = currDash
+	vars["curr_datetime_short"] = now.Format("20060102150405")
+	vars["curr_datetime_dash"] = now.Format("2006-01-02 15:04:05")
+	vars["curr_datetime_0_short"] = currShort + "000000"
+	vars["curr_datetime_0_dash"] = currDash + " 00:00:00"
+
+	// Legacy Addax Go variable aliases kept for backwards compatibility.
+	compact := strings.ReplaceAll(rdc.Effective, "-", "")
+	vars["biz_date"] = rdc.Effective
+	vars["biz_date_compact"] = compact
+	vars["natural_date"] = rdc.Natural
+	vars["logdate"] = compact
+
 	for k, v := range extra {
 		vars[k] = v
 	}

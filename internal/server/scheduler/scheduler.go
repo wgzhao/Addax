@@ -65,6 +65,17 @@ type Scheduler struct {
 
 	fillbackMu sync.Mutex
 
+	calendar             *CalendarService
+	dayCutMu             sync.Mutex
+	dayCutLastFailedDate string
+	dayCutRetryCount     int
+	dayCutNextRetryAt    time.Time
+
+	hookMu          sync.RWMutex
+	dayCutRefreshFn DayCutRefreshTableFunc
+	dayCutOutcomeFn DayCutOutcomeHook
+	calendarAlertFn CalendarAlertHook
+
 	inspectMu      sync.Mutex
 	pendingInspect map[string]chan workerproto.InspectResultPayload
 
@@ -108,6 +119,7 @@ func New(st store.Store, workerToken string, logger *log.Logger) *Scheduler {
 		execWorker:     make(map[string]string),
 		execSource:     make(map[string]string),
 		cronFired:      make(map[string]string),
+		calendar:       NewCalendarService(st, logger),
 		pendingInspect: make(map[string]chan workerproto.InspectResultPayload),
 		subs:           make(map[string]map[chan StreamEvent]struct{}),
 	}
@@ -469,14 +481,24 @@ func (s *Scheduler) TriggerCollection(
 	if strings.TrimSpace(triggerType) == "" {
 		triggerType = store.TriggerManual
 	}
+	cal := strings.TrimSpace(col.Calendar)
+	if cal == "" {
+		cal = src.Calendar
+	}
+	normCal := NormalizeCalendar(cal)
+	now := time.Now()
+	var rdc RunDateContext
 	if strings.TrimSpace(bizDate) == "" {
-		bizDate = time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+		rdc = s.calendar.ContextForTable(ctx, normCal, now)
+		bizDate = rdc.Effective
+	} else {
+		rdc = s.calendar.ContextForRunWithCtx(ctx, bizDate)
 	}
 
 	mappings, _ := s.store.ListColumnMappings(ctx, col.ID)
 	partitions, _ := s.store.ListPartitionBindings(ctx, col.ID)
 
-	jobCfg, defSnap, err := RenderCollectionJob(col, src, dst, mappings, partitions, triggerType, bizDate, extraVars)
+	jobCfg, defSnap, err := RenderCollectionJobWithContext(col, src, dst, mappings, partitions, triggerType, rdc, s.calendar.NowInLocation(ctx, now), extraVars)
 	if err != nil {
 		return nil, err
 	}

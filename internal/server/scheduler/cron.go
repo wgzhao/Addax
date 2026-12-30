@@ -188,12 +188,15 @@ func MatchesCalendar(calendar string, t time.Time) bool {
 	}
 }
 
-// StartCron runs the background minute-level cron evaluator and pending
-// fillback dispatcher until ctx is cancelled.
+// StartCron runs the background minute-level cron evaluator, day-cut refresh
+// checker, and pending fillback dispatcher until ctx is cancelled.
 func (s *Scheduler) StartCron(ctx context.Context) {
 	go func() {
 		// Kick any pending fillback items left over from before server restart.
 		s.ProcessPendingFillbacks(ctx)
+		// Run catch-up day-cut refresh immediately if today's SWITCH_TIME passed
+		// while the server was down.
+		s.MaybeRunScheduledDayCut(ctx, time.Now())
 
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
@@ -202,6 +205,7 @@ func (s *Scheduler) StartCron(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case now := <-ticker.C:
+				s.MaybeRunScheduledDayCut(ctx, now)
 				s.EvaluateScheduledCollections(ctx, now)
 				s.ProcessPendingFillbacks(ctx)
 			}
@@ -210,8 +214,8 @@ func (s *Scheduler) StartCron(ctx context.Context) {
 }
 
 // EvaluateScheduledCollections checks all active collection definitions against
-// now and triggers eligible ones at most once per minute. Returns the count of
-// newly triggered executions.
+// now (in the configured business timezone) and triggers eligible ones at most
+// once per minute. Returns the count of newly triggered executions.
 func (s *Scheduler) EvaluateScheduledCollections(ctx context.Context, now time.Time) int {
 	cols, err := s.store.ListCollections(ctx, store.CollectionFilter{Scope: store.ScopeActive})
 	if err != nil {
@@ -219,8 +223,9 @@ func (s *Scheduler) EvaluateScheduledCollections(ctx context.Context, now time.T
 		return 0
 	}
 
-	minuteKey := now.Format("2006-01-02T15:04")
-	bizDate := now.AddDate(0, 0, -1).Format("2006-01-02")
+	localNow := s.calendar.NowInLocation(ctx, now)
+	periodDate := s.calendar.BusinessPeriodDate(ctx, now)
+	minuteKey := localNow.Format("2006-01-02T15:04")
 	triggered := 0
 
 	sourceCache := make(map[string]*store.DataSource)
@@ -255,16 +260,28 @@ func (s *Scheduler) EvaluateScheduledCollections(ctx context.Context, now time.T
 			continue
 		}
 
+		sched, err := ParseSchedule(expr)
+		if err != nil || !sched.Matches(localNow) {
+			continue
+		}
+
 		cal := strings.TrimSpace(col.Calendar)
 		if cal == "" {
 			cal = strings.TrimSpace(src.Calendar)
 		}
-		if !MatchesCalendar(cal, now) {
-			continue
-		}
-
-		sched, err := ParseSchedule(expr)
-		if err != nil || !sched.Matches(now) {
+		normCal := NormalizeCalendar(cal)
+		verdict := s.calendar.Evaluate(ctx, normCal, periodDate)
+		if !verdict.Due {
+			if verdict.Reason == ReasonCalendarExpired {
+				maxCovered := s.calendar.MaxCoveredDate(ctx, normCal)
+				s.logger.Printf("cron: calendar %s expired (max=%s), refusing collection %s (%s)", normCal, maxCovered, col.ID, col.Name)
+				s.hookMu.RLock()
+				fn := s.calendarAlertFn
+				s.hookMu.RUnlock()
+				if fn != nil {
+					go fn(context.Background(), normCal, periodDate.Format(dashDateLayout), maxCovered)
+				}
+			}
 			continue
 		}
 
@@ -277,7 +294,8 @@ func (s *Scheduler) EvaluateScheduledCollections(ctx context.Context, now time.T
 		s.cronFired[col.ID] = minuteKey
 		s.mu.Unlock()
 
-		if _, err := s.TriggerCollection(ctx, col.ID, store.TriggerSchedule, bizDate, "", nil); err != nil {
+		rdc := s.calendar.ContextForTable(ctx, normCal, now)
+		if _, err := s.TriggerCollection(ctx, col.ID, store.TriggerSchedule, rdc.Effective, "", nil); err != nil {
 			s.logger.Printf("cron: trigger collection %s (%s): %v", col.ID, col.Name, err)
 			continue
 		}
