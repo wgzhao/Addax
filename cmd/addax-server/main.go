@@ -36,7 +36,70 @@ var (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "migrate-from-admin" {
+		os.Exit(runMigrateFromAdmin(os.Args[2:]))
+	}
 	os.Exit(runServer())
+}
+
+func runMigrateFromAdmin(args []string) int {
+	fs := flag.NewFlagSet("migrate-from-admin", flag.ContinueOnError)
+	var (
+		sourcePG          = fs.String("source-pg", "", "source addax-admin PostgreSQL DSN (fallback: DB_HOST/DB_PORT/DB_NAME/DB_USERNAME/DB_PASSWORD or PG* env)")
+		targetDSN         = fs.String("target-dsn", "./data/addax-server.db", "target addax-server DSN (SQLite path or postgres://... URL)")
+		secretKey         = fs.String("secret-key", "", "addax-admin ADDAX_SECRET_KEY for enc:v2 decryption (fallback: env ADDAX_SECRET_KEY)")
+		previousSecretKey = fs.String("previous-secret-key", "", "addax-admin ADDAX_SECRET_KEY_PREVIOUS for key rotation (fallback: env ADDAX_SECRET_KEY_PREVIOUS)")
+		alertSecretKey    = fs.String("alert-secret-key", "", "legacy ALERT_SECRET_KEY for v1 alert channels (fallback: env ALERT_SECRET_KEY)")
+		jwtSecret         = fs.String("jwt-secret", "", "legacy JWT_SECRET fallback for v1 alert channels (fallback: env JWT_SECRET)")
+		batchSize         = fs.Int("batch-size", 1000, "rows per streaming batch for large tables (logs, statistics, audit, etc.)")
+		dryRun            = fs.Bool("dry-run", false, "inspect source tables and row counts without writing to target")
+		skipBackups       = fs.Bool("skip-backups", true, "skip *_bak_* snapshot tables and flyway_schema_history")
+	)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	logger := log.New(os.Stderr, "[migrate-from-admin] ", log.LstdFlags)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	report, err := store.MigrateFromAdmin(ctx, store.AdminMigrateOptions{
+		SourcePG:          *sourcePG,
+		TargetDSN:         *targetDSN,
+		SecretKey:         *secretKey,
+		PreviousSecretKey: *previousSecretKey,
+		AlertSecretKey:    *alertSecretKey,
+		JWTSecret:         *jwtSecret,
+		BatchSize:         *batchSize,
+		DryRun:            *dryRun,
+		SkipBackups:       *skipBackups,
+		Logger:            logger,
+	})
+	if err != nil {
+		logger.Printf("ERROR: %v", err)
+		return 1
+	}
+
+	if report.DryRun {
+		fmt.Printf("DRY-RUN complete (%d ms, activeKeyFp=%s). Source tables (%d):\n",
+			report.DurationMs, report.ActiveKeyFP, len(report.SourceTables))
+		for tbl, cnt := range report.SourceTables {
+			fmt.Printf("  %-32s %d rows\n", tbl, cnt)
+		}
+		return 0
+	}
+
+	fmt.Printf("Migration complete in %d ms -> %s\n", report.DurationMs, *targetDSN)
+	fmt.Printf("  Native tables: reader_datasources=%d writer_datasources=%d collections=%d column_mappings=%d partition_bindings=%d schema_changes=%d executions=%d execution_logs=%d\n",
+		report.ReaderDataSources, report.WriterDataSources, report.Collections, report.ColumnMappings,
+		report.PartitionBindings, report.SchemaChanges, report.Executions, report.ExecutionLogs)
+	fmt.Printf("  Preserved legacy_* tables: %d\n", len(report.LegacyTables))
+	fmt.Printf("  Credentials: decrypted=%d undecrypted=%d (activeKeyFp=%s)\n",
+		report.DecryptedSecrets, report.UndecryptedSecrets, report.ActiveKeyFP)
+	for _, w := range report.Warnings {
+		fmt.Printf("  WARN: %s\n", w)
+	}
+	return 0
 }
 
 func runServer() int {
