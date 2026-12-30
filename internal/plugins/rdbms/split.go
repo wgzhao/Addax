@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,7 +30,7 @@ func (r *Reader) planSplitsForTable(
 		return nil, false, nil
 	}
 	pk := r.dialect.QuoteIdent(splitPk)
-	pkType, colNullable := r.probeSplitPkMeta(ctx, db, quotedTable, pk)
+	pkType, pkDBType, colNullable := r.probeSplitPkMeta(ctx, db, quotedTable, pk)
 
 	if strings.EqualFold(strings.TrimSpace(r.param.SplitMode), "sample") {
 		r.log().Warn(r.dialect.Name(), "splitMode=sample is deprecated and removed (avoids full-table ORDER BY scan); falling back to range splitting for table=%s", quotedTable)
@@ -45,7 +47,14 @@ func (r *Reader) planSplitsForTable(
 	case columnar.TypeDate, columnar.TypeTimestamp, columnar.TypeTimestampTZ:
 		queries, ok, err = r.planTimeRangeSplits(ctx, db, quotedTable, selectExpr, pk, pkType, targetSplits)
 	case columnar.TypeString:
-		queries, ok, err = r.planStringRangeSplits(ctx, db, quotedTable, selectExpr, pk, targetSplits)
+		// Dialects like Oracle/PostgreSQL/MySQL map NUMBER/DECIMAL/NUMERIC/UNSIGNED BIGINT
+		// to TypeString for precision preservation. Never emit quoted string range literals
+		// against a numeric SQL column (causes ORA-01722 or wrong lexicographical order).
+		if numericTypeRank(pkDBType) > 0 {
+			queries, ok, err = r.planNumericRangeSplits(ctx, db, quotedTable, selectExpr, pk, targetSplits)
+		} else {
+			queries, ok, err = r.planStringRangeSplits(ctx, db, quotedTable, selectExpr, pk, targetSplits)
+		}
 	default:
 		// Try lightweight integer range splitting; fall back to single split if inapplicable.
 		queries, ok, err = r.planIntRangeSplits(ctx, db, quotedTable, selectExpr, pk, targetSplits)
@@ -62,22 +71,23 @@ func (r *Reader) planSplitsForTable(
 	return queries, true, nil
 }
 
-func (r *Reader) probeSplitPkMeta(ctx context.Context, db *sql.DB, quotedTable, quotedPK string) (columnar.DataType, bool) {
+func (r *Reader) probeSplitPkMeta(ctx context.Context, db *sql.DB, quotedTable, quotedPK string) (columnar.DataType, string, bool) {
 	probeSQL := fmt.Sprintf("SELECT %s FROM %s WHERE 1=0", quotedPK, quotedTable)
 	rows, err := db.QueryContext(ctx, probeSQL)
 	if err != nil {
-		return columnar.TypeLong, true
+		return columnar.TypeLong, "", true
 	}
 	defer rows.Close()
 	cts, err := rows.ColumnTypes()
 	if err != nil || len(cts) == 0 {
-		return columnar.TypeLong, true
+		return columnar.TypeLong, "", true
 	}
 	nullable := true
 	if n, ok := cts[0].Nullable(); ok {
 		nullable = n
 	}
-	return r.dialect.MapSQLType(cts[0].DatabaseTypeName()), nullable
+	dbType := cts[0].DatabaseTypeName()
+	return r.mapColumnType(cts[0]), dbType, nullable
 }
 
 func (r *Reader) appendWhere(cond string) string {
@@ -109,8 +119,38 @@ func (r *Reader) planIntRangeSplits(
 	if !minVal.Valid || !maxVal.Valid || minVal.Int64 >= maxVal.Int64 {
 		return nil, false, nil
 	}
+	return r.buildIntRangeQueries(quotedTable, selectExpr, pk, minVal.Int64, maxVal.Int64, targetSplits)
+}
 
-	span := maxVal.Int64 - minVal.Int64 + 1
+func (r *Reader) planNumericRangeSplits(
+	ctx context.Context,
+	db *sql.DB,
+	quotedTable, selectExpr, pk string,
+	targetSplits int,
+) ([]string, bool, error) {
+	minMaxSQL := fmt.Sprintf("SELECT MIN(%s), MAX(%s) FROM %s", pk, pk, quotedTable)
+	if where := strings.TrimSpace(r.param.Where); where != "" {
+		minMaxSQL += " WHERE " + where
+	}
+
+	var rawMin, rawMax any
+	if err := db.QueryRowContext(ctx, minMaxSQL).Scan(&rawMin, &rawMax); err != nil {
+		return nil, false, nil
+	}
+	minVal, ok1 := parseExactInt64(rawMin)
+	maxVal, ok2 := parseExactInt64(rawMax)
+	if !ok1 || !ok2 || minVal >= maxVal {
+		return nil, false, nil
+	}
+	return r.buildIntRangeQueries(quotedTable, selectExpr, pk, minVal, maxVal, targetSplits)
+}
+
+func (r *Reader) buildIntRangeQueries(
+	quotedTable, selectExpr, pk string,
+	minVal, maxVal int64,
+	targetSplits int,
+) ([]string, bool, error) {
+	span := maxVal - minVal + 1
 	numSplits := int64(targetSplits)
 	if span < numSplits {
 		numSplits = span
@@ -123,7 +163,7 @@ func (r *Reader) planIntRangeSplits(
 	rem := span % numSplits
 
 	queries := make([]string, 0, numSplits+1)
-	cur := minVal.Int64
+	cur := minVal
 	for i := range numSplits {
 		size := step
 		if i < rem {
@@ -132,7 +172,7 @@ func (r *Reader) planIntRangeSplits(
 		upper := cur + size
 		var cond string
 		if i == numSplits-1 {
-			cond = fmt.Sprintf("%s >= %d AND %s <= %d", pk, cur, pk, maxVal.Int64)
+			cond = fmt.Sprintf("%s >= %d AND %s <= %d", pk, cur, pk, maxVal)
 		} else {
 			cond = fmt.Sprintf("%s >= %d AND %s < %d", pk, cur, pk, upper)
 		}
@@ -140,6 +180,45 @@ func (r *Reader) planIntRangeSplits(
 		cur = upper
 	}
 	return queries, true, nil
+}
+
+func parseExactInt64(val any) (int64, bool) {
+	switch v := val.(type) {
+	case int64:
+		return v, true
+	case int32:
+		return int64(v), true
+	case int16:
+		return int64(v), true
+	case int8:
+		return int64(v), true
+	case int:
+		return int64(v), true
+	case uint64:
+		if v > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(v), true
+	case uint32:
+		return int64(v), true
+	case uint16:
+		return int64(v), true
+	case uint8:
+		return int64(v), true
+	case uint:
+		if uint64(v) > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(v), true
+	case string:
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		return n, err == nil
+	case []byte:
+		n, err := strconv.ParseInt(strings.TrimSpace(string(v)), 10, 64)
+		return n, err == nil
+	default:
+		return 0, false
+	}
 }
 
 func (r *Reader) planTimeRangeSplits(

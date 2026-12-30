@@ -22,6 +22,7 @@ type Reader struct {
 	dbs                map[string]*sql.DB // per-jdbcUrl pools for multi-DB / sharded reads
 	schema             *columnar.Schema
 	selects            []string // resolved column expressions
+	decoders           []func(val any) (any, error)
 	defaultSplitFactor int
 	logger             spi.Logger
 }
@@ -137,6 +138,13 @@ func (r *Reader) Schema() *columnar.Schema {
 	return r.schema
 }
 
+func (r *Reader) mapColumnType(ct *sql.ColumnType) columnar.DataType {
+	if tm, ok := r.dialect.(ColumnTypeMapper); ok {
+		return tm.MapColumnType(ct)
+	}
+	return r.dialect.MapSQLType(ct.DatabaseTypeName())
+}
+
 func (r *Reader) discoverSchema(ctx context.Context) error {
 	var probeSQL string
 	conn := r.param.Connection[0]
@@ -177,13 +185,25 @@ func (r *Reader) discoverSchema(ctx context.Context) error {
 		return fmt.Errorf("%s reader column types: %w", r.dialect.Name(), err)
 	}
 	fields := make([]columnar.Field, len(colTypes))
+	var decoders []func(val any) (any, error)
+	valDec, hasValDec := r.dialect.(ColumnValueDecoder)
 	for i, ct := range colTypes {
+		dbType := ct.DatabaseTypeName()
 		fields[i] = columnar.Field{
 			Name: ct.Name(),
-			Type: r.dialect.MapSQLType(ct.DatabaseTypeName()),
+			Type: r.mapColumnType(ct),
+		}
+		if hasValDec {
+			if fn := valDec.ColumnDecoder(dbType); fn != nil {
+				if decoders == nil {
+					decoders = make([]func(val any) (any, error), len(colTypes))
+				}
+				decoders[i] = fn
+			}
 		}
 	}
 	r.schema = &columnar.Schema{Fields: fields}
+	r.decoders = decoders
 	return nil
 }
 
@@ -430,7 +450,16 @@ func (r *Reader) ReadSplit(
 		}
 
 		for i := range numCols {
-			appendScannedValue(&batch.Columns[i], rawVals[i])
+			val := rawVals[i]
+			if r.decoders != nil && r.decoders[i] != nil {
+				var err error
+				val, err = r.decoders[i](val)
+				if err != nil {
+					pool.Release(batch)
+					return fmt.Errorf("decode col %q in split %s: %w", r.schema.Fields[i].Name, sp.ID, err)
+				}
+			}
+			appendScannedValue(&batch.Columns[i], val)
 		}
 		batch.NumRows++
 
@@ -474,6 +503,9 @@ func (r *Reader) Close() error {
 func DefaultMapSQLType(dbType string) columnar.DataType {
 	t := strings.ToUpper(strings.TrimSpace(dbType))
 	switch {
+	case strings.Contains(t, "POINT"), strings.Contains(t, "GEOMETRY"), strings.Contains(t, "POLYGON"), strings.Contains(t, "LINESTRING"):
+		// Match spatial types before "INT" so POINT/MULTIPOINT never map to TypeLong.
+		return columnar.TypeString
 	case strings.Contains(t, "INT"), strings.Contains(t, "SERIAL"), t == "BIGINT", t == "SMALLINT", t == "TINYINT":
 		return columnar.TypeLong
 	case strings.Contains(t, "FLOAT"), strings.Contains(t, "DOUBLE"), strings.Contains(t, "REAL"), t == "FLOAT4", t == "FLOAT8":

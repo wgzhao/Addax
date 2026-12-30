@@ -271,6 +271,103 @@ func TestAutoPkDetectionAndSplitting(t *testing.T) {
 	})
 }
 
+func TestSplitPkNumericMappedAsString(t *testing.T) {
+	// Mimics Oracle/PostgreSQL/MySQL dialects that map NUMBER/NUMERIC/DECIMAL/UNSIGNED BIGINT
+	// to columnar.TypeString for precision preservation.
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "numstr.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	stmts := []string{
+		`CREATE TABLE ora_clob (id NUMBER PRIMARY KEY, name TEXT, payload TEXT)`,
+		`CREATE TABLE dec_frac (id DECIMAL PRIMARY KEY, name TEXT)`,
+	}
+	for _, s := range stmts {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 1; i <= 20; i++ {
+		if _, err := db.Exec(`INSERT INTO ora_clob VALUES (?, ?, ?)`, i, fmt.Sprintf("n%d", i), "clob"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO dec_frac VALUES (1.5, 'a'), (2.5, 'b'), (3.5, 'c')`); err != nil {
+		t.Fatal(err)
+	}
+
+	d := &oracleNumberLikeDialect{}
+	raw, _ := json.Marshal(map[string]any{
+		"column":     []string{"id", "name", "payload"},
+		"autoPk":     true,
+		"where":      "1=1",
+		"connection": []map[string]any{{"jdbcUrl": []string{"jdbc:sqlite:" + dbPath}, "table": []string{"ora_clob"}}},
+	})
+	r := rdbms.NewReader(d)
+	if err := r.Init(raw); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	defer r.Close()
+	splits, err := r.Plan(5)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if len(splits) != 5 {
+		t.Fatalf("got %d splits, want 5", len(splits))
+	}
+	for _, sp := range splits {
+		if containsStr(string(sp.Payload), `\"id\" >= '`) || containsStr(string(sp.Payload), `\"id\" < '`) {
+			t.Fatalf("numeric column must NOT use quoted string boundaries: %s", string(sp.Payload))
+		}
+	}
+	pool := columnar.NewBoundedPool(r.Schema(), 4, 16)
+	col := &rowCollector{pool: pool}
+	for _, sp := range splits {
+		if err := r.ReadSplit(context.Background(), sp, pool, col); err != nil {
+			t.Fatalf("ReadSplit %s: %v", sp.ID, err)
+		}
+	}
+	if col.rows != 20 {
+		t.Fatalf("ora_clob rows = %d, want 20", col.rows)
+	}
+
+	// Fractional DECIMAL falls back to single split rather than emitting invalid string boundaries.
+	rawDec, _ := json.Marshal(map[string]any{
+		"column":     []string{"id", "name"},
+		"splitPk":    "id",
+		"connection": []map[string]any{{"jdbcUrl": []string{"jdbc:sqlite:" + dbPath}, "table": []string{"dec_frac"}}},
+	})
+	rDec := rdbms.NewReader(d)
+	if err := rDec.Init(rawDec); err != nil {
+		t.Fatalf("Init dec_frac: %v", err)
+	}
+	defer rDec.Close()
+	decSplits, err := rDec.Plan(4)
+	if err != nil {
+		t.Fatalf("Plan dec_frac: %v", err)
+	}
+	if len(decSplits) != 1 {
+		t.Fatalf("fractional DECIMAL should fall back to 1 split, got %d: %s", len(decSplits), string(decSplits[0].Payload))
+	}
+}
+
+type oracleNumberLikeDialect struct {
+	sqlite.Dialect
+}
+
+func (d *oracleNumberLikeDialect) MapSQLType(dbType string) columnar.DataType {
+	switch dbType {
+	case "NUMBER", "DECIMAL", "NUMERIC":
+		return columnar.TypeString
+	default:
+		return d.Dialect.MapSQLType(dbType)
+	}
+}
+
 func containsStr(s, sub string) bool {
 	return len(sub) == 0 || (len(s) >= len(sub) && indexStr(s, sub) >= 0)
 }

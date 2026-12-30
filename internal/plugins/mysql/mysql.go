@@ -35,18 +35,43 @@ func (d *Dialect) QuoteIdent(ident string) string {
 	return rdbms.QuoteQualified(ident, "`")
 }
 
+func isSpatialType(dbType string) bool {
+	switch strings.ToUpper(strings.TrimSpace(dbType)) {
+	case "GEOMETRY", "POINT", "LINESTRING", "POLYGON",
+		"MULTIPOINT", "MULTILINESTRING", "MULTIPOLYGON", "GEOMETRYCOLLECTION":
+		return true
+	default:
+		return false
+	}
+}
+
 func (d *Dialect) MapSQLType(dbType string) columnar.DataType {
 	t := strings.ToUpper(strings.TrimSpace(dbType))
 	switch {
+	case isSpatialType(t):
+		// Check spatial names before DefaultMapSQLType because "POINT"/"MULTIPOINT" contain "INT".
+		return columnar.TypeString
 	case strings.Contains(t, "TIMESTAMP"):
 		// MySQL TIMESTAMP stores a UTC instant converted via session time_zone.
 		return columnar.TypeTimestampTZ
 	case strings.Contains(t, "DATETIME"):
 		// MySQL DATETIME is a timezone-naive wall-clock value.
 		return columnar.TypeTimestamp
+	case strings.Contains(t, "BIGINT") && strings.Contains(t, "UNSIGNED"):
+		// UNSIGNED BIGINT can exceed signed int64 (up to 18446744073709551615);
+		// keep exact digits as string so values never wrap to negative or NULL.
+		return columnar.TypeString
 	default:
 		return rdbms.DefaultMapSQLType(dbType)
 	}
+}
+
+// ColumnDecoder decodes MySQL spatial columns from [4-byte SRID][WKB] into WKT text.
+func (d *Dialect) ColumnDecoder(dbType string) func(val any) (any, error) {
+	if isSpatialType(dbType) {
+		return decodeGeometryValue
+	}
+	return nil
 }
 
 // BuildDSN converts a standard Addax JDBC URL (jdbc:mysql://host:port/db?...)

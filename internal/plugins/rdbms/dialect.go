@@ -72,6 +72,20 @@ type DBConfigurer interface {
 	ConfigureDB(db *sql.DB, isWriter bool)
 }
 
+// ColumnTypeMapper is an optional hook a dialect can implement when column
+// type mapping depends on precision/scale metadata (e.g. Oracle NUMBER(p,0)).
+type ColumnTypeMapper interface {
+	MapColumnType(ct *sql.ColumnType) columnar.DataType
+}
+
+// ColumnValueDecoder is an optional hook a dialect can implement to decode
+// driver-specific column representations (such as MySQL SRID+WKB geometry)
+// before appending to a columnar batch. Returning nil means no custom decoding
+// is needed, keeping ordinary columns on a zero-overhead path.
+type ColumnValueDecoder interface {
+	ColumnDecoder(dbType string) func(val any) (any, error)
+}
+
 // Dialect encapsulates database-specific SQL syntax, DSN translation, and limits.
 type Dialect interface {
 	Name() string

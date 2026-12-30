@@ -94,12 +94,44 @@ func TestMapSQLType(t *testing.T) {
 		"RAW":                            columnar.TypeBytes,
 		"BLOB":                           columnar.TypeBytes,
 		"NUMBER":                         columnar.TypeString,
+		"NUMBER(1)":                      columnar.TypeLong,
+		"NUMBER(10,0)":                   columnar.TypeLong,
+		"NUMBER(18,0)":                   columnar.TypeLong,
+		"NUMBER(19,0)":                   columnar.TypeString,
+		"NUMBER(10,2)":                   columnar.TypeString,
+		"NUMBER(10,-2)":                  columnar.TypeString,
+		"NUMBER(*,0)":                    columnar.TypeString,
 		"VARCHAR2":                       columnar.TypeString,
 		"CLOB":                           columnar.TypeString,
 	}
 	for sqlType, want := range cases {
 		if got := d.MapSQLType(sqlType); got != want {
 			t.Errorf("MapSQLType(%q) = %v, want %v", sqlType, got, want)
+		}
+	}
+}
+
+func TestMapOracleTypeWithPrecision(t *testing.T) {
+	cases := []struct {
+		name  string
+		prec  int64
+		scale int64
+		hasPS bool
+		want  columnar.DataType
+	}{
+		{"no_ps", 0, 0, false, columnar.TypeString},
+		{"unqualified_number", 0, 0, true, columnar.TypeString},
+		{"float_number", 0, -127, true, columnar.TypeString},
+		{"number_1_0", 1, 0, true, columnar.TypeLong},
+		{"number_10_0", 10, 0, true, columnar.TypeLong},
+		{"number_18_0", 18, 0, true, columnar.TypeLong},
+		{"number_19_0", 19, 0, true, columnar.TypeString},
+		{"number_10_2", 10, 2, true, columnar.TypeString},
+		{"number_10_neg2", 10, -2, true, columnar.TypeString},
+	}
+	for _, tc := range cases {
+		if got := mapOracleTypeWithPrecision("NUMBER", tc.prec, tc.scale, tc.hasPS); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }

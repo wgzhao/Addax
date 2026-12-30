@@ -1,6 +1,7 @@
 package oracle
 
 import (
+	"database/sql"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -41,6 +42,22 @@ func (d *Dialect) QuoteIdent(ident string) string {
 
 func (d *Dialect) MapSQLType(dbType string) columnar.DataType {
 	t := strings.ToUpper(strings.TrimSpace(dbType))
+	if prec, scale, ok := parseOracleNumberPrecisionScale(t); ok {
+		return mapOracleTypeWithPrecision("NUMBER", prec, scale, true)
+	}
+	return mapOracleTypeWithPrecision(t, 0, 0, false)
+}
+
+// MapColumnType uses driver-reported precision/scale so fixed-integer Oracle
+// columns such as NUMBER(10,0) map directly to columnar.TypeLong instead of
+// falling back to TypeString.
+func (d *Dialect) MapColumnType(ct *sql.ColumnType) columnar.DataType {
+	prec, scale, hasPS := ct.DecimalSize()
+	return mapOracleTypeWithPrecision(ct.DatabaseTypeName(), prec, scale, hasPS)
+}
+
+func mapOracleTypeWithPrecision(dbType string, prec, scale int64, hasPS bool) columnar.DataType {
+	t := strings.ToUpper(strings.TrimSpace(dbType))
 	switch {
 	case strings.Contains(t, "WITH TIME ZONE"), strings.Contains(t, "WITH LOCAL TIME ZONE"):
 		return columnar.TypeTimestampTZ
@@ -54,12 +71,39 @@ func (d *Dialect) MapSQLType(dbType string) columnar.DataType {
 		return columnar.TypeDouble
 	case t == "INTEGER", t == "INT", t == "SMALLINT", t == "PLS_INTEGER", t == "BINARY_INTEGER":
 		return columnar.TypeLong
+	case t == "NUMBER":
+		// Only bounded scale-0 NUMBER(p,0) with 1 <= p <= 18 is guaranteed to fit in int64.
+		// Unqualified NUMBER (prec==0), floating NUMBER (scale==-127), and NUMBER(19+,0) stay TypeString.
+		if hasPS && prec >= 1 && prec <= 18 && scale == 0 {
+			return columnar.TypeLong
+		}
+		return columnar.TypeString
 	case t == "RAW", t == "LONG RAW", t == "BLOB", t == "BFILE":
 		return columnar.TypeBytes
 	default:
-		// NUMBER, VARCHAR2, NVARCHAR2, CHAR, NCHAR, CLOB, NCLOB, LONG, ROWID, XMLTYPE
+		// VARCHAR2, NVARCHAR2, CHAR, NCHAR, CLOB, NCLOB, LONG, ROWID, XMLTYPE
 		return columnar.TypeString
 	}
+}
+
+func parseOracleNumberPrecisionScale(t string) (prec, scale int64, ok bool) {
+	if !strings.HasPrefix(t, "NUMBER(") || !strings.HasSuffix(t, ")") {
+		return 0, 0, false
+	}
+	inner := strings.TrimSpace(t[len("NUMBER(") : len(t)-1])
+	pStr, sStr, hasScale := strings.Cut(inner, ",")
+	p, err := strconv.ParseInt(strings.TrimSpace(pStr), 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	var s int64
+	if hasScale {
+		s, err = strconv.ParseInt(strings.TrimSpace(sStr), 10, 64)
+		if err != nil {
+			return 0, 0, false
+		}
+	}
+	return p, s, true
 }
 
 // BuildDSN converts Addax Oracle JDBC URLs into a go-ora/v2 connection URL:
