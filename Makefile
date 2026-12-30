@@ -22,7 +22,7 @@ BRIDGE_JAR := $(BRIDGE_DIR)/addax-jdbc-bridge.jar
 BIN_EXT   := $(if $(filter windows,$(GOOS)),.exe,)
 LDFLAGS   := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.buildDate=$(BUILD_DATE)
 
-.PHONY: all build build-web build-server build-server-full build-all build-linux build-bridge test check install dist dist-linux clean help
+.PHONY: all build build-web build-server build-all build-linux build-bridge test check install dist dist-linux clean help
 
 all: build
 
@@ -35,22 +35,19 @@ build:
 build-web:
 	cd $(WEB_DIR) && $(NPM) run build
 
-## build-server: Compile native addax-server binary using embedded web/static assets
-build-server:
+## build-server: Build frontend into web/static and compile addax-server with embedded UI
+build-server: build-web
 	@mkdir -p $(BIN_DIR)
-	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/addax-server$(BIN_EXT) ./cmd/addax-server
-
-## build-server-full: Rebuild frontend assets and compile addax-server binary
-build-server-full: build-web build-server
+	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -tags embed_web -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/addax-server$(BIN_EXT) ./cmd/addax-server
 
 ## build-all: Compile both addax and addax-server binaries into bin/
 build-all: build build-server
 
 ## build-linux: Cross-compile static Linux amd64 binaries into bin/
-build-linux:
+build-linux: build-web
 	@mkdir -p $(BIN_DIR)
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/addax-linux ./cmd/addax
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/addax-server-linux ./cmd/addax-server
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -tags embed_web -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/addax-server-linux ./cmd/addax-server
 
 ## build-bridge: Compile Java 8-compatible addax-jdbc-bridge.jar (requires JDK 9+ for --release 8)
 build-bridge:
