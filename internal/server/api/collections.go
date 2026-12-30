@@ -19,6 +19,9 @@ import (
 
 func (s *Server) handleSetDataSourceEnabled(enabled bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireAdmin(w, r) {
+			return
+		}
 		id := r.PathValue("id")
 		ds, err := s.store.GetDataSource(r.Context(), id)
 		if errors.Is(err, store.ErrNotFound) {
@@ -35,6 +38,11 @@ func (s *Server) handleSetDataSourceEnabled(enabled bool) http.HandlerFunc {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		action := "datasource.disable"
+		if enabled {
+			action = "datasource.enable"
+		}
+		s.recordAudit(r, action, "datasource", ds.ID, ds.ID, store.AuditOutcomeSuccess, map[string]any{"name": ds.Name})
 		writeJSON(w, http.StatusOK, ds)
 	}
 }
@@ -187,6 +195,9 @@ func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "sourceId and sourceTable are required")
 		return
 	}
+	if !s.requireSourceOperate(w, r, req.SourceID) {
+		return
+	}
 	if _, err := s.store.GetDataSource(r.Context(), req.SourceID); errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusBadRequest, "source datasource not found")
 		return
@@ -262,6 +273,7 @@ func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	s.recordAudit(r, "collection.create", "collection", req.ID, req.SourceID, store.AuditOutcomeSuccess, map[string]any{"name": req.Name})
 	created, err := s.store.GetCollection(r.Context(), req.ID)
 	if err != nil {
 		writeJSON(w, http.StatusCreated, req)
@@ -279,6 +291,9 @@ func (s *Server) handleUpdateCollection(w http.ResponseWriter, r *http.Request) 
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !s.requireSourceOperate(w, r, existing.SourceID) {
 		return
 	}
 
@@ -370,20 +385,36 @@ func (s *Server) handleUpdateCollection(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleRetireCollection(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	existing, err := s.store.GetCollection(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "collection not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !s.requireSourceOperate(w, r, existing.SourceID) {
+		return
+	}
 	var body struct {
 		RetiredBy string `json:"retiredBy"`
 	}
 	if r.Body != nil && r.ContentLength > 0 {
 		_ = decodeJSON(r, &body)
 	}
+	retiredBy := strings.TrimSpace(body.RetiredBy)
+	if retiredBy == "" {
+		if p := principalFromContext(r.Context()); p != nil {
+			retiredBy = p.Username
+		}
+	}
 	now := time.Now().UnixMilli()
-	if err := s.store.SetCollectionRetired(r.Context(), id, now, strings.TrimSpace(body.RetiredBy), now); errors.Is(err, store.ErrNotFound) {
-		writeError(w, http.StatusNotFound, "collection not found")
-		return
-	} else if err != nil {
+	if err := s.store.SetCollectionRetired(r.Context(), id, now, retiredBy, now); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.recordAudit(r, "collection.retire", "collection", id, existing.SourceID, store.AuditOutcomeSuccess, nil)
 	col, err := s.store.GetCollection(r.Context(), id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -394,16 +425,26 @@ func (s *Server) handleRetireCollection(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleRestoreCollection(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	// Restore clears only the retired flag; table-level pause and source-level
-	// disabled states remain untouched per domain invariants.
-	now := time.Now().UnixMilli()
-	if err := s.store.SetCollectionRetired(r.Context(), id, 0, "", now); errors.Is(err, store.ErrNotFound) {
+	existing, err := s.store.GetCollection(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "collection not found")
 		return
-	} else if err != nil {
+	}
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if !s.requireSourceOperate(w, r, existing.SourceID) {
+		return
+	}
+	// Restore clears only the retired flag; table-level pause and source-level
+	// disabled states remain untouched per domain invariants.
+	now := time.Now().UnixMilli()
+	if err := s.store.SetCollectionRetired(r.Context(), id, 0, "", now); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.recordAudit(r, "collection.restore", "collection", id, existing.SourceID, store.AuditOutcomeSuccess, nil)
 	col, err := s.store.GetCollection(r.Context(), id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -422,6 +463,9 @@ func (s *Server) handleSetCollectionPaused(paused bool) http.HandlerFunc {
 		}
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if !s.requireSourceOperate(w, r, col.SourceID) {
 			return
 		}
 		if col.RetiredAt > 0 {
@@ -486,6 +530,18 @@ func (s *Server) handlePreviewCollectionJob(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) handleRunCollection(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	col, err := s.store.GetCollection(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "collection not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !s.requireSourceOperate(w, r, col.SourceID) {
+		return
+	}
 	var body struct {
 		BizDate string            `json:"bizDate"`
 		Vars    map[string]string `json:"vars"`

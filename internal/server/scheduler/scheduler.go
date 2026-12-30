@@ -70,6 +70,28 @@ type Scheduler struct {
 
 	subMu sync.Mutex
 	subs  map[string]map[chan StreamEvent]struct{}
+
+	outcomeMu sync.RWMutex
+	onOutcome func(context.Context, *store.Execution)
+}
+
+// SetOutcomeHook registers a callback invoked asynchronously whenever an
+// execution reaches a terminal state (succeeded, failed, or cancelled).
+func (s *Scheduler) SetOutcomeHook(fn func(context.Context, *store.Execution)) {
+	s.outcomeMu.Lock()
+	s.onOutcome = fn
+	s.outcomeMu.Unlock()
+}
+
+func (s *Scheduler) notifyOutcome(ex *store.Execution) {
+	s.outcomeMu.RLock()
+	fn := s.onOutcome
+	s.outcomeMu.RUnlock()
+	if fn == nil || ex == nil {
+		return
+	}
+	cp := *ex
+	go fn(context.Background(), &cp)
 }
 
 // New creates a Scheduler backed by st. If workerToken is non-empty, connecting
@@ -371,6 +393,7 @@ func (s *Scheduler) applyExecEvent(ctx context.Context, workerID string, ev work
 			wc.info.ActiveSlots--
 		}
 		s.mu.Unlock()
+		s.notifyOutcome(ex)
 		go s.ProcessPendingFillbacks(context.Background())
 	}
 

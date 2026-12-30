@@ -281,7 +281,7 @@ func (s *sqlStore) migrate() error {
 			return fmt.Errorf("create index: %w", err)
 		}
 	}
-	return nil
+	return s.migrateM3()
 }
 
 func (s *sqlStore) hasColumn(table, col string) (bool, error) {

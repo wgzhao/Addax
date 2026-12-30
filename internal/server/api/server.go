@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -24,9 +25,14 @@ import (
 
 // Options configures the HTTP API server handler.
 type Options struct {
-	Version    string
-	WebDir     string
-	EmbeddedFS fs.FS
+	Version           string
+	WebDir            string
+	EmbeddedFS        fs.FS
+	AuthEnabled       bool
+	JWTSecret         string
+	JWTTTL            time.Duration
+	SecretKey         string
+	PreviousSecretKey string
 }
 
 // Server wires HTTP routes to the backing Store and Scheduler.
@@ -36,23 +42,46 @@ type Server struct {
 	opts      Options
 	startedAt time.Time
 	mux       *http.ServeMux
+	jwt       *JWTManager
+	secrets   *SecretBox
+	alerts    *AlertEngine
 }
 
 // NewServer builds an http.Handler serving the API, Worker WebSocket, and UI.
 func NewServer(st store.Store, sched *scheduler.Scheduler, opts Options) *Server {
+	secrets := NewSecretBox(opts.SecretKey, opts.PreviousSecretKey)
+	alerts := NewAlertEngine(st, secrets, nil)
 	s := &Server{
 		store:     st,
 		scheduler: sched,
 		opts:      opts,
 		startedAt: time.Now(),
 		mux:       http.NewServeMux(),
+		jwt:       NewJWTManager(opts.JWTSecret, opts.JWTTTL),
+		secrets:   secrets,
+		alerts:    alerts,
+	}
+	if sched != nil {
+		sched.SetOutcomeHook(alerts.RecordExecutionOutcome)
 	}
 	s.registerRoutes()
 	return s
 }
 
+// Alerts returns the control-plane alert engine.
+func (s *Server) Alerts() *AlertEngine {
+	return s.alerts
+}
+
+// StartBackground launches background server loops (such as alert delivery retries).
+func (s *Server) StartBackground(ctx context.Context) {
+	if s.alerts != nil {
+		s.alerts.StartRetryLoop(ctx)
+	}
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	s.mux.ServeHTTP(w, r)
+	s.serveWithAuth(w, r)
 }
 
 func (s *Server) registerRoutes() {
@@ -125,6 +154,47 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/executions/{id}/logs", s.handleListExecutionLogs)
 	s.mux.HandleFunc("GET /api/v1/executions/{id}/stream", s.handleStreamExecution)
 
+	// M3: Failure facts & Error Center.
+	s.mux.HandleFunc("GET /api/v1/failures", s.handleListFailures)
+	s.mux.HandleFunc("GET /api/v1/failures/aggregate", s.handleAggregateFailures)
+	s.mux.HandleFunc("GET /api/v1/failures/{id}", s.handleGetFailure)
+
+	// M3: Multi-channel alerting, rules, silences, events & deliveries.
+	s.mux.HandleFunc("GET /api/v1/alerts/channels", s.handleListAlertChannels)
+	s.mux.HandleFunc("POST /api/v1/alerts/channels", s.handleCreateAlertChannel)
+	s.mux.HandleFunc("GET /api/v1/alerts/channels/{id}", s.handleGetAlertChannel)
+	s.mux.HandleFunc("PUT /api/v1/alerts/channels/{id}", s.handleUpdateAlertChannel)
+	s.mux.HandleFunc("DELETE /api/v1/alerts/channels/{id}", s.handleDeleteAlertChannel)
+	s.mux.HandleFunc("POST /api/v1/alerts/channels/{id}/test", s.handleTestAlertChannel)
+	s.mux.HandleFunc("POST /api/v1/alerts/channels/{id}/enable", s.handleSetAlertChannelEnabled(true))
+	s.mux.HandleFunc("POST /api/v1/alerts/channels/{id}/disable", s.handleSetAlertChannelEnabled(false))
+	s.mux.HandleFunc("GET /api/v1/alerts/rules", s.handleListAlertRules)
+	s.mux.HandleFunc("POST /api/v1/alerts/rules", s.handleCreateAlertRule)
+	s.mux.HandleFunc("PUT /api/v1/alerts/rules/{id}", s.handleUpdateAlertRule)
+	s.mux.HandleFunc("DELETE /api/v1/alerts/rules/{id}", s.handleDeleteAlertRule)
+	s.mux.HandleFunc("GET /api/v1/alerts/silences", s.handleListAlertSilences)
+	s.mux.HandleFunc("POST /api/v1/alerts/silences", s.handleCreateAlertSilence)
+	s.mux.HandleFunc("DELETE /api/v1/alerts/silences/{id}", s.handleDeleteAlertSilence)
+	s.mux.HandleFunc("GET /api/v1/alerts/events", s.handleListAlertEvents)
+	s.mux.HandleFunc("POST /api/v1/alerts/events/{id}/resolve", s.handleResolveAlertEvent)
+	s.mux.HandleFunc("GET /api/v1/alerts/deliveries", s.handleListAlertDeliveries)
+	s.mux.HandleFunc("POST /api/v1/alerts/deliveries/{id}/retry", s.handleRetryAlertDelivery)
+
+	// M3: Authentication, RBAC users, source-level OPERATE grants & audit trail.
+	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
+	s.mux.HandleFunc("GET /api/v1/auth/me", s.handleAuthMe)
+	s.mux.HandleFunc("POST /api/v1/auth/change-password", s.handleChangePassword)
+	s.mux.HandleFunc("PUT /api/v1/auth/profile", s.handleUpdateProfile)
+	s.mux.HandleFunc("GET /api/v1/users", s.handleListUsers)
+	s.mux.HandleFunc("POST /api/v1/users", s.handleCreateUser)
+	s.mux.HandleFunc("GET /api/v1/users/{id}", s.handleGetUser)
+	s.mux.HandleFunc("PUT /api/v1/users/{id}", s.handleUpdateUser)
+	s.mux.HandleFunc("DELETE /api/v1/users/{id}", s.handleDeleteUser)
+	s.mux.HandleFunc("POST /api/v1/users/{id}/reset-password", s.handleResetUserPassword)
+	s.mux.HandleFunc("GET /api/v1/users/{id}/grants", s.handleListUserGrants)
+	s.mux.HandleFunc("PUT /api/v1/users/{id}/grants", s.handleReplaceUserGrants)
+	s.mux.HandleFunc("GET /api/v1/audit-events", s.handleListAuditEvents)
+
 	// Static frontend (external --web-dir overrides go:embed static assets).
 	s.mux.Handle("/", s.buildStaticHandler())
 }
@@ -177,6 +247,9 @@ func (s *Server) handleGetDataSource(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateDataSource(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
 	var body struct {
 		store.DataSource
 		Enabled *bool `json:"enabled"`
@@ -231,10 +304,14 @@ func (s *Server) handleCreateDataSource(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
+	s.recordAudit(r, "datasource.create", "datasource", req.ID, req.ID, store.AuditOutcomeSuccess, map[string]any{"name": req.Name, "plugin": req.Plugin})
 	writeJSON(w, http.StatusCreated, req)
 }
 
 func (s *Server) handleUpdateDataSource(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
 	id := r.PathValue("id")
 	existing, err := s.store.GetDataSource(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
@@ -294,6 +371,7 @@ func (s *Server) handleUpdateDataSource(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
+	s.recordAudit(r, "datasource.update", "datasource", req.ID, req.ID, store.AuditOutcomeSuccess, map[string]any{"name": req.Name})
 	writeJSON(w, http.StatusOK, req)
 }
 
@@ -306,7 +384,11 @@ func inferTargetFamily(plugin string) string {
 }
 
 func (s *Server) handleDeleteDataSource(w http.ResponseWriter, r *http.Request) {
-	err := s.store.DeleteDataSource(r.Context(), r.PathValue("id"))
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	err := s.store.DeleteDataSource(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "datasource not found")
 		return
@@ -315,6 +397,7 @@ func (s *Server) handleDeleteDataSource(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.recordAudit(r, "datasource.delete", "datasource", id, id, store.AuditOutcomeSuccess, nil)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 
@@ -600,8 +683,36 @@ func (s *Server) handleGetExecution(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, ex)
 }
 
+func (s *Server) executionSourceID(ctx context.Context, ex *store.Execution) string {
+	if ex == nil {
+		return ""
+	}
+	if ex.CollectionID != "" {
+		if col, err := s.store.GetCollection(ctx, ex.CollectionID); err == nil {
+			return col.SourceID
+		}
+	}
+	if ex.JobID != "" {
+		if job, err := s.store.GetJob(ctx, ex.JobID); err == nil {
+			return job.ReaderSourceID
+		}
+	}
+	return ""
+}
+
+func (s *Server) requireExecutionOperate(w http.ResponseWriter, r *http.Request, ex *store.Execution) bool {
+	if !s.opts.AuthEnabled {
+		return true
+	}
+	if srcID := s.executionSourceID(r.Context(), ex); srcID != "" {
+		return s.requireSourceOperate(w, r, srcID)
+	}
+	return s.requireAdmin(w, r)
+}
+
 func (s *Server) handleCancelExecution(w http.ResponseWriter, r *http.Request) {
-	ex, err := s.scheduler.CancelExecution(r.Context(), r.PathValue("id"))
+	id := r.PathValue("id")
+	existing, err := s.store.GetExecution(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "execution not found")
 		return
@@ -610,11 +721,37 @@ func (s *Server) handleCancelExecution(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if !s.requireExecutionOperate(w, r, existing) {
+		return
+	}
+	ex, err := s.scheduler.CancelExecution(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "execution not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.recordAudit(r, "execution.cancel", "execution", id, s.executionSourceID(r.Context(), ex), store.AuditOutcomeSuccess, nil)
 	writeJSON(w, http.StatusOK, ex)
 }
 
 func (s *Server) handleRerunExecution(w http.ResponseWriter, r *http.Request) {
-	ex, err := s.scheduler.RerunExecution(r.Context(), r.PathValue("id"))
+	id := r.PathValue("id")
+	existing, err := s.store.GetExecution(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "execution not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !s.requireExecutionOperate(w, r, existing) {
+		return
+	}
+	ex, err := s.scheduler.RerunExecution(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "execution not found")
 		return
@@ -623,11 +760,26 @@ func (s *Server) handleRerunExecution(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
+	s.recordAudit(r, "execution.rerun", "execution", ex.ID, s.executionSourceID(r.Context(), ex), store.AuditOutcomeSuccess, map[string]any{"parentExecutionId": id})
 	writeJSON(w, http.StatusAccepted, ex)
 }
 
 func (s *Server) handleListExecutionLogs(w http.ResponseWriter, r *http.Request) {
 	execID := r.PathValue("id")
+	if s.opts.AuthEnabled {
+		ex, err := s.store.GetExecution(r.Context(), execID)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "execution not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if !s.requireExecutionOperate(w, r, ex) {
+			return
+		}
+	}
 	afterSeq, _ := strconv.ParseInt(r.URL.Query().Get("afterSeq"), 10, 64)
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	logs, err := s.store.ListLogs(r.Context(), execID, afterSeq, limit)
@@ -647,6 +799,9 @@ func (s *Server) handleStreamExecution(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !s.requireExecutionOperate(w, r, ex) {
 		return
 	}
 
