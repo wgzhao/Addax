@@ -40,6 +40,22 @@ export default defineConfig(({ mode }) => {
     build: {
       outDir: '../static',
       emptyOutDir: true,
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return;
+            if (id.includes('/node_modules/@tanstack/')) {
+              return 'vendor-tanstack';
+            }
+            if (id.includes('/node_modules/lucide-react/')) {
+              return 'vendor-icons';
+            }
+            if (id.includes('/node_modules/@radix-ui/')) {
+              return 'vendor-radix';
+            }
+          },
+        },
+      },
     },
     server: {
       host: '0.0.0.0',

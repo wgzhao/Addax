@@ -1,21 +1,40 @@
-import type { ReactNode } from 'react';
+import { lazy, Suspense, type ReactNode } from 'react';
 import { createBrowserRouter, Navigate, useLocation } from 'react-router-dom';
 import { Loader2 } from 'lucide-react';
 import { useAuth } from '@/hooks/use-auth';
 import { AppLayout } from '@/layouts/app-layout';
-import { AccountPage } from '@/pages/account';
-import { DataSourcesPage } from '@/pages/datasources-page';
-import { ForbiddenPage, NotFoundPage } from '@/pages/error-pages';
-import { HomePage } from '@/pages/home';
-import { LoginPage } from '@/pages/login';
-import { LogsPage } from '@/pages/logs';
-import { SchemaChangesPage } from '@/pages/schema-changes';
-import { SettingsPage } from '@/pages/settings';
-import { StatusPage } from '@/pages/status';
-import { BatchAddPage } from '@/pages/table/batch-add';
-import { TableDetailPage } from '@/pages/table/detail';
-import { TableListPage } from '@/pages/table/list';
-import { TaskPage } from '@/pages/task';
+
+const AccountPage = lazy(() => import('@/pages/account').then(m => ({ default: m.AccountPage })));
+const AccountsPage = lazy(() => import('@/pages/accounts').then(m => ({ default: m.AccountsPage })));
+const AlertConfigPage = lazy(() => import('@/pages/alert-config').then(m => ({ default: m.AlertConfigPage })));
+const AuditPage = lazy(() => import('@/pages/audit').then(m => ({ default: m.AuditPage })));
+const DataSourcesPage = lazy(() => import('@/pages/datasources-page').then(m => ({ default: m.DataSourcesPage })));
+const ForbiddenPage = lazy(() => import('@/pages/error-pages').then(m => ({ default: m.ForbiddenPage })));
+const NotFoundPage = lazy(() => import('@/pages/error-pages').then(m => ({ default: m.NotFoundPage })));
+const FailuresPage = lazy(() => import('@/pages/failures').then(m => ({ default: m.FailuresPage })));
+const HomePage = lazy(() => import('@/pages/home').then(m => ({ default: m.HomePage })));
+const LoginPage = lazy(() => import('@/pages/login').then(m => ({ default: m.LoginPage })));
+const LogsPage = lazy(() => import('@/pages/logs').then(m => ({ default: m.LogsPage })));
+const SchemaChangesPage = lazy(() => import('@/pages/schema-changes').then(m => ({ default: m.SchemaChangesPage })));
+const SettingsPage = lazy(() => import('@/pages/settings').then(m => ({ default: m.SettingsPage })));
+const StatusPage = lazy(() => import('@/pages/status').then(m => ({ default: m.StatusPage })));
+const BatchAddPage = lazy(() => import('@/pages/table/batch-add').then(m => ({ default: m.BatchAddPage })));
+const TableDetailPage = lazy(() => import('@/pages/table/detail').then(m => ({ default: m.TableDetailPage })));
+const TableListPage = lazy(() => import('@/pages/table/list').then(m => ({ default: m.TableListPage })));
+const TaskPage = lazy(() => import('@/pages/task').then(m => ({ default: m.TaskPage })));
+
+function PageLoader() {
+  return (
+    <div className="flex min-h-[240px] items-center justify-center text-sm text-muted-foreground">
+      <Loader2 className="mr-2 size-4 animate-spin" />
+      正在加载页面…
+    </div>
+  );
+}
+
+function withSuspense(node: ReactNode) {
+  return <Suspense fallback={<PageLoader />}>{node}</Suspense>;
+}
 
 function RequireAuth({ children }: { children: ReactNode }) {
   const { authEnabled, authChecked, authenticated, token } = useAuth();
@@ -41,13 +60,13 @@ function LoginGuard() {
   const { authEnabled, authChecked, authenticated, token } = useAuth();
   if (!authChecked) return null;
   if (!authEnabled || (authenticated && token)) return <Navigate to="/" replace />;
-  return <LoginPage />;
+  return withSuspense(<LoginPage />);
 }
 
 function AccountGuard() {
   const { authEnabled } = useAuth();
   if (!authEnabled) return <Navigate to="/" replace />;
-  return <AccountPage />;
+  return withSuspense(<AccountPage />);
 }
 
 export const router = createBrowserRouter([
@@ -63,20 +82,24 @@ export const router = createBrowserRouter([
       </RequireAuth>
     ),
     children: [
-      { index: true, element: <HomePage /> },
+      { index: true, element: withSuspense(<HomePage />) },
       { path: 'account', element: <AccountGuard /> },
-      { path: 'source', element: <DataSourcesPage kind="reader" /> },
-      { path: 'target', element: <DataSourcesPage kind="writer" /> },
-      { path: 'table', element: <TableListPage /> },
-      { path: 'table/batch-add', element: <BatchAddPage /> },
-      { path: 'table/detail/:id', element: <TableDetailPage /> },
-      { path: 'schema-changes', element: <SchemaChangesPage /> },
-      { path: 'task', element: <TaskPage /> },
-      { path: 'logs', element: <LogsPage /> },
-      { path: 'status', element: <StatusPage /> },
-      { path: 'settings', element: <SettingsPage /> },
-      { path: 'forbidden', element: <ForbiddenPage /> },
-      { path: '*', element: <NotFoundPage /> },
+      { path: 'source', element: withSuspense(<DataSourcesPage kind="reader" />) },
+      { path: 'target', element: withSuspense(<DataSourcesPage kind="writer" />) },
+      { path: 'table', element: withSuspense(<TableListPage />) },
+      { path: 'table/batch-add', element: withSuspense(<BatchAddPage />) },
+      { path: 'table/detail/:id', element: withSuspense(<TableDetailPage />) },
+      { path: 'schema-changes', element: withSuspense(<SchemaChangesPage />) },
+      { path: 'task', element: withSuspense(<TaskPage />) },
+      { path: 'logs', element: withSuspense(<LogsPage />) },
+      { path: 'failures', element: withSuspense(<FailuresPage />) },
+      { path: 'status', element: withSuspense(<StatusPage />) },
+      { path: 'alert-config', element: withSuspense(<AlertConfigPage />) },
+      { path: 'accounts', element: withSuspense(<AccountsPage />) },
+      { path: 'audit', element: withSuspense(<AuditPage />) },
+      { path: 'settings', element: withSuspense(<SettingsPage />) },
+      { path: 'forbidden', element: withSuspense(<ForbiddenPage />) },
+      { path: '*', element: withSuspense(<NotFoundPage />) },
     ],
   },
 ]);

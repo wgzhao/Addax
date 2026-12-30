@@ -451,3 +451,134 @@ export interface CalendarDatesResponse {
   maxCoveredDate?: string;
   coverageWarning?: string;
 }
+
+// --- M3: Failure Facts, Alerting, RBAC & Audit ---
+
+export interface FailureFact {
+  id: string;
+  executionId?: string;
+  collectionId?: string;
+  sourceId?: string;
+  sourceName?: string;
+  collectionName?: string;
+  bizDate?: string;
+  stage: string;
+  category: string;
+  fingerprint: string;
+  summary: string;
+  detail?: string;
+  logRef?: string;
+  createdAt: number;
+}
+
+export interface FailureAggregate {
+  fingerprint: string;
+  stage: string;
+  category: string;
+  sampleSummary: string;
+  count: number;
+  affectedCollections: number;
+  firstSeenAt: number;
+  lastSeenAt: number;
+  latestFactId: string;
+}
+
+export type AlertChannelType = 'WECOM' | 'DINGTALK' | 'FEISHU' | 'SMTP' | 'WEBHOOK';
+
+export interface AlertChannel {
+  id: string;
+  name: string;
+  channelType: AlertChannelType;
+  config: Record<string, any>;
+  enabled: boolean;
+  testPassed: boolean;
+  lastTestedAt?: number;
+  lastTestError?: string;
+  description?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AlertRule {
+  id: string;
+  name: string;
+  eventType: string;
+  scopeType: 'GLOBAL' | 'SOURCE' | 'COLLECTION' | string;
+  scopeId?: string;
+  channelIds: string[];
+  enabled: boolean;
+  description?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AlertSilence {
+  id: string;
+  name: string;
+  eventType: string;
+  scopeType: 'GLOBAL' | 'SOURCE' | 'COLLECTION' | string;
+  scopeId?: string;
+  startsAt: number;
+  endsAt: number;
+  reason?: string;
+  createdBy?: string;
+  createdAt: number;
+}
+
+export interface AlertEvent {
+  id: string;
+  eventKey: string;
+  eventType: string;
+  severity: string;
+  status: string;
+  sourceId?: string;
+  collectionId?: string;
+  executionId?: string;
+  title: string;
+  message: string;
+  payload?: Record<string, any>;
+  occurrenceCount: number;
+  firstSeenAt: number;
+  lastSeenAt: number;
+  resolvedAt?: number;
+}
+
+export interface AlertDelivery {
+  id: string;
+  eventId: string;
+  channelId: string;
+  channelName: string;
+  channelType: string;
+  status: string;
+  attempts: number;
+  maxAttempts: number;
+  nextRetryAt?: number;
+  responseCode?: number;
+  responseBody?: string;
+  errorMessage?: string;
+  createdAt: number;
+  updatedAt: number;
+  sentAt?: number;
+}
+
+export interface SourceGrant {
+  userId: string;
+  sourceId: string;
+  permission: string;
+  grantedBy?: string;
+  createdAt: number;
+}
+
+export interface AuditEvent {
+  id: string;
+  actor: string;
+  actorRole?: string;
+  action: string;
+  resourceType?: string;
+  resourceId?: string;
+  sourceId?: string;
+  outcome: string;
+  ip?: string;
+  detail?: Record<string, any>;
+  createdAt: number;
+}
