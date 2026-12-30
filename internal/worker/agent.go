@@ -471,18 +471,16 @@ func (a *Agent) executeJob(req workerproto.DispatchExecPayload) {
 	}
 	configureChildProcess(cmd)
 
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		a.finishExec(rx, workerproto.StatusFailed, -1, fmt.Errorf("stdout pipe: %w", err))
-		return
-	}
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		a.finishExec(rx, workerproto.StatusFailed, -1, fmt.Errorf("stderr pipe: %w", err))
-		return
-	}
+	// Merge stdout and stderr through a single pipe so interleaved engine logs
+	// and plugin output preserve strict chronological order instead of racing
+	// across two independently buffered stream scanners.
+	pipeR, pipeW := io.Pipe()
+	cmd.Stdout = pipeW
+	cmd.Stderr = pipeW
 
 	if err := cmd.Start(); err != nil {
+		_ = pipeR.Close()
+		_ = pipeW.Close()
 		a.finishExec(rx, workerproto.StatusFailed, -1, fmt.Errorf("start addax process: %w", err))
 		return
 	}
@@ -515,18 +513,16 @@ func (a *Agent) executeJob(req workerproto.DispatchExecPayload) {
 	}
 
 	var streamWG sync.WaitGroup
-	streamWG.Add(2)
+	streamWG.Add(1)
 	go func() {
 		defer streamWG.Done()
-		a.streamPipe(rx, "stdout", stdoutPipe)
-	}()
-	go func() {
-		defer streamWG.Done()
-		a.streamPipe(rx, "stderr", stderrPipe)
+		a.streamPipe(rx, "combined", pipeR)
 	}()
 
-	streamWG.Wait()
 	waitErr := cmd.Wait()
+	_ = pipeW.Close()
+	streamWG.Wait()
+	_ = pipeR.Close()
 
 	rx.mu.Lock()
 	wasCancelled := rx.cancelMarked

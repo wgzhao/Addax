@@ -593,8 +593,14 @@ func (s *Server) handleStreamExecution(w http.ResponseWriter, r *http.Request) {
 	afterSeq, _ := strconv.ParseInt(r.URL.Query().Get("afterSeq"), 10, 64)
 	lastSentSeq := afterSeq
 
-	if !sendSSE("status", ex) {
-		return
+	// For non-terminal executions, emit initial status first so the UI header
+	// updates immediately. For terminal executions, replay persisted logs BEFORE
+	// sending the terminal status so clients closing on terminal status never
+	// drop historical logs.
+	if !workerproto.IsTerminalStatus(ex.Status) {
+		if !sendSSE("status", ex) {
+			return
+		}
 	}
 
 	history, err := s.store.ListLogs(r.Context(), execID, afterSeq, 5000)
@@ -610,6 +616,7 @@ func (s *Server) handleStreamExecution(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if workerproto.IsTerminalStatus(ex.Status) {
+		_ = sendSSE("status", ex)
 		return
 	}
 

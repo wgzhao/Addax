@@ -211,7 +211,7 @@ function updateExecutionHeader(ex) {
   document.getElementById('btn-rerun-exec').disabled = false;
 }
 
-function selectExecution(execId) {
+async function selectExecution(execId) {
   state.selectedExecId = execId;
   renderExecutions();
   if (state.eventSource) {
@@ -220,6 +220,19 @@ function selectExecution(execId) {
   }
   const consoleEl = document.getElementById('log-console');
   consoleEl.textContent = '';
+
+  const known = state.executions.find(x => x.id === execId);
+  if (known && ['succeeded', 'failed', 'cancelled'].includes(known.status)) {
+    updateExecutionHeader(known);
+    try {
+      const data = await apiFetch(`/api/v1/executions/${execId}/logs?limit=5000`);
+      consoleEl.textContent = (data.logs || []).map(l => l.data).join('');
+      consoleEl.scrollTop = consoleEl.scrollHeight;
+    } catch (err) {
+      consoleEl.textContent = `加载历史日志失败: ${err.message}`;
+    }
+    return;
+  }
 
   const es = new EventSource(`/api/v1/executions/${execId}/stream`);
   state.eventSource = es;
