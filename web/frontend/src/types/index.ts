@@ -582,3 +582,57 @@ export interface AuditEvent {
   detail?: Record<string, any>;
   createdAt: number;
 }
+
+export interface DashboardDayPoint {
+  date: string;
+  total: number;
+  succeeded: number;
+  failed: number;
+  rows: number;
+}
+
+export interface DashboardSummary {
+  generatedAt: number;
+  version: string;
+  uptimeSec: number;
+  authEnabled: boolean;
+  datasources: {
+    readers: number;
+    writers: number;
+    disabled: number;
+  };
+  collections: {
+    active: number;
+    paused: number;
+    retired: number;
+    byStatus: Record<string, number>;
+  };
+  workers: {
+    online: number;
+    totalSlots: number;
+    activeSlots: number;
+  };
+  alerts: {
+    open: number;
+  };
+  dayCut: {
+    switchTime: string;
+    timezone: string;
+    periodDate: string;
+    globalBizDate: string;
+    calendarWarnings?: string[];
+  };
+  executions7d: {
+    total: number;
+    succeeded: number;
+    failed: number;
+    running: number;
+    cancelled: number;
+    successRate: number;
+    totalRows: number;
+    totalBytes: number;
+    trend: DashboardDayPoint[];
+  };
+  topFailures: FailureAggregate[];
+  recentExecutions: Execution[];
+}

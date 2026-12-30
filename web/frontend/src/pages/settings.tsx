@@ -436,7 +436,7 @@ function DayCutStatusTab({ isAdmin }: { isAdmin: boolean }) {
                       )}
                     </TableCell>
                     <TableCell className="text-xs tabular-nums">
-                      {run.finishedAt ? formatDuration(run.finishedAt - run.startedAt) : '-'}
+                      {run.finishedAt ? formatDuration(run.startedAt, run.finishedAt) : '-'}
                     </TableCell>
                     <TableCell className="text-xs text-muted-foreground tabular-nums">
                       {formatTimestamp(run.startedAt)}

@@ -12,6 +12,7 @@ import type {
   Collection,
   CollectionPayload,
   ColumnMapping,
+  DashboardSummary,
   DataSource,
   DataSourcePayload,
   DayCutRun,
@@ -52,6 +53,7 @@ export const authService = {
 
 export const systemService = {
   health: () => api.get<HealthResponse>('/health'),
+  dashboardSummary: () => api.get<DashboardSummary>('/dashboard/summary'),
   workers: async () => (await api.get<{ workers?: WorkerInfo[] }>('/workers')).workers || [],
   plugins: async () => (await api.get<{ plugins?: PluginDescriptor[] }>('/plugins')).plugins || [],
 };
