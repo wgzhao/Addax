@@ -1,4 +1,4 @@
-# Addax Server Frontend (`web/frontend`)
+# Addax Admin Frontend (`web/frontend`)
 
 ## 1. 技术栈锁定
 

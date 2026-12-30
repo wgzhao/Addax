@@ -39,7 +39,7 @@
     "typescript": "^5.9.2",
     "vite": "^7.1.5"
   },
-  "description": "Addax Server management console",
+  "description": "Addax Admin web console",
   "author": "wgzhao <wgzhao@gmail.com>",
   "license": "Apache-2.0"
 }

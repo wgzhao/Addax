@@ -45,7 +45,7 @@ export function LoginPage() {
         <div className="flex items-center gap-3">
           <img src="/brand-mark.svg" alt="" className="size-10 rounded-lg" />
           <div>
-            <div className="text-lg font-semibold">Addax Server</div>
+            <div className="text-lg font-semibold">Addax Admin</div>
             <div className="text-xs text-muted-foreground">离线数据采集控制台</div>
           </div>
         </div>

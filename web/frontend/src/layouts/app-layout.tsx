@@ -80,7 +80,7 @@ export function AppLayout() {
             <Link to="/" className="flex items-center gap-2.5">
               <img src="/brand-mark.svg" alt="" className="size-7 rounded-md" />
               <div className="leading-tight">
-                <div className="text-sm font-semibold tracking-tight">Addax Server</div>
+                <div className="text-sm font-semibold tracking-tight">Addax Admin</div>
                 <div className="hidden text-[11px] text-muted-foreground sm:block">离线数据采集控制台</div>
               </div>
             </Link>
@@ -184,7 +184,7 @@ export function AppLayout() {
           <div className="fixed inset-0 bg-black/50" onClick={() => setMobileOpen(false)} />
           <aside className="fixed inset-y-0 left-0 w-64 border-r border-border bg-card p-4 shadow-xl">
             <div className="mb-4 flex items-center justify-between">
-              <span className="text-sm font-semibold">Addax Server</span>
+              <span className="text-sm font-semibold">Addax Admin</span>
               <Button variant="ghost" size="icon" onClick={() => setMobileOpen(false)}>
                 <X className="size-4" />
               </Button>
