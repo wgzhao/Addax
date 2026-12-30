@@ -230,9 +230,9 @@ func (s *Scheduler) EvaluateScheduledCollections(ctx context.Context, now time.T
 
 	sourceCache := make(map[string]*store.DataSource)
 	for _, col := range cols {
-		// Enforce lifecycle invariants: retired, table-paused, source-disabled,
-		// and target-disabled definitions never enter auto-scheduling.
-		if col.RetiredAt > 0 || col.Paused || !col.SourceEnabled {
+		// Enforce lifecycle invariants: retired, table-paused, wait-schema ('U'),
+		// source-disabled, and target-disabled definitions never enter auto-scheduling.
+		if col.RetiredAt > 0 || col.Paused || !col.SourceEnabled || col.CollectionStatus == store.CollectionStatusWaitSchema {
 			continue
 		}
 		if col.TargetID != "" && !col.TargetEnabled {

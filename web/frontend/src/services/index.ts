@@ -73,7 +73,7 @@ export const dataSourceService = {
 };
 
 export const collectionService = {
-  list: async (params: { scope?: string; sourceId?: string; targetId?: string; q?: string } = {}) =>
+  list: async (params: { scope?: string; sourceId?: string; targetId?: string; status?: string; q?: string } = {}) =>
     (await api.get<{ collections?: Collection[] }>('/collections', params)).collections || [],
   get: (id: string) => api.get<Collection>(`/collections/${encodeURIComponent(id)}`),
   create: (payload: CollectionPayload) => api.post<Collection>('/collections', payload),

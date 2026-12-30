@@ -391,7 +391,8 @@ func (s *Scheduler) applyExecEvent(ctx context.Context, workerID string, ev work
 		if runAt == 0 {
 			runAt = ex.CreatedAt
 		}
-		_ = s.store.UpdateCollectionLastRun(ctx, ex.CollectionID, ex.Status, ex.ID, ex.BizDate, runAt)
+		isManual := ex.TriggerType != store.TriggerSchedule
+		_ = s.store.UpdateCollectionRunState(ctx, ex.CollectionID, ex.Status, ex.ID, ex.BizDate, runAt, isManual)
 	}
 	if ex.FillbackBatchID != "" {
 		_ = s.store.UpdateFillbackItemByExecution(ctx, ex.ID, mapExecToFillbackStatus(ex.Status), ex.ErrorMessage, ex.StartedAt, ex.FinishedAt)
@@ -481,6 +482,9 @@ func (s *Scheduler) TriggerCollection(
 	if strings.TrimSpace(triggerType) == "" {
 		triggerType = store.TriggerManual
 	}
+	if triggerType == store.TriggerSchedule && col.CollectionStatus == store.CollectionStatusWaitSchema {
+		return nil, fmt.Errorf("collection %s is waiting for schema refresh (U)", col.ID)
+	}
 	cal := strings.TrimSpace(col.Calendar)
 	if cal == "" {
 		cal = src.Calendar
@@ -526,7 +530,8 @@ func (s *Scheduler) TriggerCollection(
 		return nil, err
 	}
 
-	_ = s.store.UpdateCollectionLastRun(ctx, col.ID, ex.Status, ex.ID, bizDate, ex.CreatedAt)
+	isManual := triggerType != store.TriggerSchedule
+	_ = s.store.UpdateCollectionRunState(ctx, col.ID, ex.Status, ex.ID, bizDate, ex.CreatedAt, isManual)
 	return ex, nil
 }
 
@@ -684,7 +689,8 @@ func (s *Scheduler) CancelExecution(ctx context.Context, execID string) (*store.
 			_ = s.store.UpdateFillbackItemByExecution(ctx, ex.ID, store.FillbackStatusCancelled, ex.ErrorMessage, ex.StartedAt, ex.FinishedAt)
 		}
 		if ex.CollectionID != "" {
-			_ = s.store.UpdateCollectionLastRun(ctx, ex.CollectionID, ex.Status, ex.ID, ex.BizDate, ex.FinishedAt)
+			isManual := ex.TriggerType != store.TriggerSchedule
+			_ = s.store.UpdateCollectionRunState(ctx, ex.CollectionID, ex.Status, ex.ID, ex.BizDate, ex.FinishedAt, isManual)
 		}
 		s.publish(ex.ID, StreamEvent{Type: "status", Execution: ex})
 		return ex, nil

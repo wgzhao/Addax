@@ -17,7 +17,7 @@ import { toast } from 'sonner';
 import { ConfirmDialog } from '@/components/common/confirm-dialog';
 import { DataTable } from '@/components/common/data-table';
 import { PageHeader } from '@/components/common/page-header';
-import { StatusBadge } from '@/components/common/status-badge';
+import { CollectionStatusBadge, StatusBadge } from '@/components/common/status-badge';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
@@ -55,6 +55,7 @@ export function TableListPage() {
   const [scope, setScope] = useState('active');
   const [sourceId, setSourceId] = useState('');
   const [targetId, setTargetId] = useState('');
+  const [colStatus, setColStatus] = useState('');
   const [keyword, setKeyword] = useState('');
   const [appliedQ, setAppliedQ] = useState('');
 
@@ -72,12 +73,13 @@ export function TableListPage() {
     staleTime: 30_000,
   });
   const { data: collections = [], isFetching, refetch } = useQuery({
-    queryKey: ['collections', scope, sourceId, targetId, appliedQ],
+    queryKey: ['collections', scope, sourceId, targetId, colStatus, appliedQ],
     queryFn: () =>
       collectionService.list({
         scope,
         sourceId: sourceId || undefined,
         targetId: targetId || undefined,
+        status: colStatus || undefined,
         q: appliedQ || undefined,
       }),
   });
@@ -199,13 +201,7 @@ export function TableListPage() {
         id: 'state',
         header: '状态',
         enableSorting: false,
-        cell: ({ row }) => {
-          const c = row.original;
-          if (c.retiredAt) return <Badge variant="secondary">已退役</Badge>;
-          if (c.paused) return <Badge variant="warning">已停采</Badge>;
-          if (!c.sourceEnabled || (c.targetId && !c.targetEnabled)) return <Badge variant="warning">端点停用</Badge>;
-          return <Badge variant="success">正常</Badge>;
-        },
+        cell: ({ row }) => <CollectionStatusBadge collection={row.original} />,
       },
       {
         id: 'lastRun',
@@ -329,6 +325,19 @@ export function TableListPage() {
               {sources.filter(d => d.kind === 'writer').map(d => (
                 <option key={d.id} value={d.id}>{d.name}</option>
               ))}
+            </NativeSelect>
+          </div>
+
+          <div className="w-36">
+            <NativeSelect value={colStatus} onChange={e => setColStatus(e.target.value)}>
+              <option value="">全部状态</option>
+              <option value="N">待采集 (N)</option>
+              <option value="W">等待采集 (W)</option>
+              <option value="R">采集中 (R)</option>
+              <option value="Y">已采集 (Y)</option>
+              <option value="E">采集失败 (E)</option>
+              <option value="U">待更新结构 (U)</option>
+              <option value="X">已停采 (X)</option>
             </NativeSelect>
           </div>
 

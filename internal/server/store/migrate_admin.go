@@ -547,6 +547,24 @@ func migrateTablesAndPartitions(
 		}
 		status := strings.ToUpper(strings.TrimSpace(asString(m["status"])))
 		paused := status == "X" || status == "P" || status == "PAUSED"
+		colStatus := CollectionStatusNotCollected
+		if !paused {
+			switch status {
+			case CollectionStatusNotCollected, CollectionStatusWaiting, CollectionStatusRunning,
+				CollectionStatusCollected, CollectionStatusFailed, CollectionStatusWaitSchema:
+				colStatus = status
+			}
+		}
+		maxRetries := DefaultMaxRetries
+		retryCount := maxRetries
+		if rawRetry, exists := m["retry_cnt"]; exists && rawRetry != nil {
+			if rc := int(asInt64(rawRetry)); rc >= 0 {
+				retryCount = rc
+				if rc > maxRetries {
+					maxRetries = rc
+				}
+			}
+		}
 		schemaMode := strings.ToUpper(strings.TrimSpace(asString(m["schema_management_mode"])))
 		if schemaMode != SchemaModeManaged && schemaMode != SchemaModeExternal {
 			schemaMode = SchemaModeManaged
@@ -577,6 +595,9 @@ func migrateTablesAndPartitions(
 			TargetOptions:           targetOpts,
 			ReaderOverrides:         rawJSONOrDefault(asString(m["reader_plugin_config"]), "{}"),
 			WriterOverrides:         rawJSONOrDefault(asString(m["writer_plugin_config"]), "{}"),
+			CollectionStatus:        colStatus,
+			RetryCount:              retryCount,
+			MaxRetries:              maxRetries,
 			CreatedAt:               firstPositiveInt64(parseAdminTimeMs(m["created_at"]), nowMs),
 			UpdatedAt:               firstPositiveInt64(parseAdminTimeMs(m["updated_at"]), nowMs),
 		}
@@ -1220,6 +1241,18 @@ func upsertDataSource(ctx context.Context, dst *sqlStore, ds *DataSource) error 
 }
 
 func upsertCollection(ctx context.Context, dst *sqlStore, col *Collection) error {
+	colStatus := strings.ToUpper(strings.TrimSpace(col.CollectionStatus))
+	if colStatus == "" {
+		colStatus = CollectionStatusNotCollected
+	}
+	maxRetries := col.MaxRetries
+	if maxRetries <= 0 {
+		maxRetries = DefaultMaxRetries
+	}
+	retryCount := col.RetryCount
+	if retryCount < 0 {
+		retryCount = 0
+	}
 	_, err := dst.exec(ctx, `
 		INSERT INTO collections (
 			id, name, description, source_id, source_schema, source_table,
@@ -1228,8 +1261,9 @@ func upsertCollection(ctx context.Context, dst *sqlStore, col *Collection) error
 			schedule_cron, calendar, timeout_sec,
 			target_options_json, reader_overrides_json, writer_overrides_json, worker_labels_json,
 			last_status, last_exec_id, last_biz_date, last_run_at,
+			collection_status, retry_count, max_retries,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', 0, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', 0, ?, ?, ?, ?, ?)
 		ON CONFLICT (id) DO UPDATE SET
 			name = excluded.name,
 			description = excluded.description,
@@ -1252,6 +1286,9 @@ func upsertCollection(ctx context.Context, dst *sqlStore, col *Collection) error
 			target_options_json = excluded.target_options_json,
 			reader_overrides_json = excluded.reader_overrides_json,
 			writer_overrides_json = excluded.writer_overrides_json,
+			collection_status = excluded.collection_status,
+			retry_count = excluded.retry_count,
+			max_retries = excluded.max_retries,
 			updated_at = excluded.updated_at
 	`, col.ID, col.Name, col.Description, col.SourceID, col.SourceSchema, col.SourceTable,
 		col.TargetID, col.TargetSchema, col.TargetTable, boolToInt(col.Paused), col.RetiredAt, col.RetiredBy,
@@ -1259,6 +1296,7 @@ func upsertCollection(ctx context.Context, dst *sqlStore, col *Collection) error
 		col.ScheduleCron, col.Calendar, col.TimeoutSec,
 		migJSONStr(col.TargetOptions, "{}"), migJSONStr(col.ReaderOverrides, "{}"),
 		migJSONStr(col.WriterOverrides, "{}"), migLabelsStr(col.WorkerLabels),
+		colStatus, retryCount, maxRetries,
 		col.CreatedAt, col.UpdatedAt)
 	return err
 }

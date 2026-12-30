@@ -204,4 +204,25 @@ func TestDayCutRefreshAndDedup(t *testing.T) {
 	if err != nil || !done {
 		t.Fatalf("expected HasSucceededDayCutRun=true, got %v (err=%v)", done, err)
 	}
+
+	// Failed schema refresh marks collection 'U' and subsequent success clears it back to 'N'.
+	sched.SetDayCutRefreshFunc(func(_ context.Context, col *store.Collection, _ RunDateContext) store.DayCutTableResult {
+		return store.DayCutTableResult{Status: "failed", Error: "ddl error"}
+	})
+	_, _ = sched.RunDayCutRefresh(ctx, store.DayCutTriggerManual, roundTime)
+	colAfterFail, _ := st.GetCollection(ctx, "c-active")
+	if colAfterFail.CollectionStatus != store.CollectionStatusWaitSchema {
+		t.Fatalf("expected collection marked U after failed refresh, got %s", colAfterFail.CollectionStatus)
+	}
+	if _, err := sched.TriggerCollection(ctx, "c-active", store.TriggerSchedule, "2026-12-30", "", nil); err == nil {
+		t.Fatalf("expected scheduled trigger refused for U collection")
+	}
+	sched.SetDayCutRefreshFunc(func(_ context.Context, col *store.Collection, _ RunDateContext) store.DayCutTableResult {
+		return store.DayCutTableResult{Status: "unchanged", ContractOK: true}
+	})
+	_, _ = sched.RunDayCutRefresh(ctx, store.DayCutTriggerManual, roundTime)
+	colAfterOK, _ := st.GetCollection(ctx, "c-active")
+	if colAfterOK.CollectionStatus != store.CollectionStatusNotCollected {
+		t.Fatalf("expected U cleared back to N after successful refresh, got %s", colAfterOK.CollectionStatus)
+	}
 }
