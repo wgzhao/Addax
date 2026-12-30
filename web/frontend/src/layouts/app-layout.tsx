@@ -12,6 +12,7 @@ import {
   Moon,
   PlaySquare,
   Server,
+  Settings,
   ShieldOff,
   Sun,
   Table2,
@@ -47,6 +48,12 @@ const NAV_GROUPS = [
       { to: '/task', label: '任务与补数', icon: PlaySquare },
       { to: '/logs', label: '实时日志', icon: FileText },
       { to: '/status', label: '系统状态', icon: Server },
+    ],
+  },
+  {
+    label: '系统管理',
+    items: [
+      { to: '/settings', label: '系统配置', icon: Settings },
     ],
   },
 ];

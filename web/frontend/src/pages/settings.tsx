@@ -1,0 +1,951 @@
+import { useEffect, useMemo, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  AlertTriangle,
+  CalendarDays,
+  CalendarPlus,
+  Clock,
+  Edit3,
+  Play,
+  Plus,
+  RefreshCw,
+  Save,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { toast } from 'sonner';
+import { ConfirmDialog } from '@/components/common/confirm-dialog';
+import { PageHeader } from '@/components/common/page-header';
+import { StatusBadge } from '@/components/common/status-badge';
+import { Alert } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Checkbox } from '@/components/ui/checkbox';
+import {
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { NativeSelect } from '@/components/ui/native-select';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Textarea } from '@/components/ui/textarea';
+import { useAuth } from '@/hooks/use-auth';
+import { formatDuration, formatTimestamp } from '@/lib/format';
+import { calendarService, dayCutService, settingsService } from '@/services';
+import type { DayCutRun, SysItem } from '@/types';
+
+const COMMON_TIMEZONES = [
+  'Asia/Shanghai',
+  'Asia/Hong_Kong',
+  'Asia/Singapore',
+  'Asia/Tokyo',
+  'UTC',
+];
+
+const CORE_SETTING_KEYS = new Set([
+  'SWITCH_TIME',
+  'TIMEZONE',
+  'SCHEMA_REFRESH_TIMEOUT',
+  'CONCURRENT_LIMIT',
+]);
+
+const TRIGGER_LABELS: Record<string, string> = {
+  schedule: '定时',
+  catch_up: '补跑',
+  retry: '重试',
+  manual: '手动',
+};
+
+const TABLE_RESULT_LABELS: Record<string, { label: string; variant: 'success' | 'info' | 'warning' | 'destructive' | 'secondary' }> = {
+  unchanged: { label: '无变更', variant: 'secondary' },
+  changed: { label: '已变更', variant: 'info' },
+  skipped: { label: '已跳过', variant: 'warning' },
+  failed: { label: '失败', variant: 'destructive' },
+};
+
+export function SettingsPage() {
+  const { isAdmin } = useAuth();
+  const [tab, setTab] = useState('general');
+
+  return (
+    <div className="space-y-4">
+      <PageHeader
+        title="系统配置"
+        subtitle="管理切日时间、业务时区、交易日/工作日历、采集模板与切日刷新状态。"
+      />
+
+      {!isAdmin && (
+        <Alert variant="warning">当前账号为只读权限，仅管理员可修改系统配置、日历或触发切日刷新。</Alert>
+      )}
+
+      <Tabs value={tab} onValueChange={setTab}>
+        <TabsList>
+          <TabsTrigger value="general">基础参数</TabsTrigger>
+          <TabsTrigger value="daycut">切日状态</TabsTrigger>
+          <TabsTrigger value="calendar">日历维护</TabsTrigger>
+          <TabsTrigger value="dicts">字典与模板</TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="general">
+          <GeneralSettingsTab isAdmin={isAdmin} />
+        </TabsContent>
+        <TabsContent value="daycut">
+          <DayCutStatusTab isAdmin={isAdmin} />
+        </TabsContent>
+        <TabsContent value="calendar">
+          <CalendarTab isAdmin={isAdmin} />
+        </TabsContent>
+        <TabsContent value="dicts">
+          <DictTemplatesTab isAdmin={isAdmin} />
+        </TabsContent>
+      </Tabs>
+    </div>
+  );
+}
+
+// --- Tab 1: Basic Settings (Dict 1000) ---
+
+function GeneralSettingsTab({ isAdmin }: { isAdmin: boolean }) {
+  const qc = useQueryClient();
+  const { data, isFetching, refetch } = useQuery({
+    queryKey: ['settings'],
+    queryFn: settingsService.get,
+  });
+
+  const [form, setForm] = useState<Record<string, string>>({});
+  const [customTz, setCustomTz] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!data?.settings) return;
+    setForm({ ...data.settings });
+    const tz = data.settings.TIMEZONE || 'Asia/Shanghai';
+    setCustomTz(COMMON_TIMEZONES.includes(tz) ? '' : tz);
+  }, [data]);
+
+  const extraItems = useMemo(
+    () => (data?.items || []).filter(it => !CORE_SETTING_KEYS.has(it.itemKey)),
+    [data]
+  );
+
+  const selectedTz = customTz
+    ? '__custom__'
+    : COMMON_TIMEZONES.includes(form.TIMEZONE || '')
+      ? form.TIMEZONE
+      : '__custom__';
+
+  const handleSave = async () => {
+    setSaving(true);
+    try {
+      const payload: Record<string, string> = {
+        ...form,
+        TIMEZONE: selectedTz === '__custom__' ? customTz.trim() || form.TIMEZONE || '' : selectedTz,
+      };
+      await settingsService.update(payload);
+      toast.success('系统配置已保存');
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['settings'] }),
+        qc.invalidateQueries({ queryKey: ['day-cut-status'] }),
+      ]);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存失败');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <Card>
+        <CardHeader className="flex-row items-center justify-between border-b border-border py-3">
+          <CardTitle className="text-sm">运行与切日参数</CardTitle>
+          <div className="flex items-center gap-2">
+            <Button variant="outline" size="sm" onClick={() => void refetch()} disabled={isFetching}>
+              <RefreshCw className={isFetching ? 'animate-spin' : ''} />
+              刷新
+            </Button>
+            {isAdmin && (
+              <Button size="sm" onClick={() => void handleSave()} disabled={saving}>
+                <Save />
+                保存配置
+              </Button>
+            )}
+          </div>
+        </CardHeader>
+        <CardContent className="grid gap-4 py-4 md:grid-cols-2">
+          <div className="space-y-1.5">
+            <Label htmlFor="switch-time">切日时间（HH:mm）</Label>
+            <Input
+              id="switch-time"
+              type="time"
+              disabled={!isAdmin}
+              value={form.SWITCH_TIME || '16:30'}
+              onChange={e => setForm(prev => ({ ...prev, SWITCH_TIME: e.target.value }))}
+            />
+            <p className="text-xs text-muted-foreground">切日之前触发的任务仍归属上一业务日。</p>
+          </div>
+
+          <div className="space-y-1.5">
+            <Label htmlFor="timezone">业务时区</Label>
+            <div className="flex gap-2">
+              <NativeSelect
+                id="timezone"
+                disabled={!isAdmin}
+                value={selectedTz}
+                onChange={e => {
+                  const val = e.target.value;
+                  if (val === '__custom__') {
+                    setCustomTz(form.TIMEZONE || 'Asia/Shanghai');
+                  } else {
+                    setCustomTz('');
+                    setForm(prev => ({ ...prev, TIMEZONE: val }));
+                  }
+                }}
+              >
+                {COMMON_TIMEZONES.map(tz => (
+                  <option key={tz} value={tz}>{tz}</option>
+                ))}
+                <option value="__custom__">自定义…</option>
+              </NativeSelect>
+              {selectedTz === '__custom__' && (
+                <Input
+                  disabled={!isAdmin}
+                  placeholder="例如 Asia/Shanghai"
+                  value={customTz}
+                  onChange={e => setCustomTz(e.target.value)}
+                />
+              )}
+            </div>
+            <p className="text-xs text-muted-foreground">调度匹配、切日时刻与默认业务日期均按该时区计算。</p>
+          </div>
+
+          <div className="space-y-1.5">
+            <Label htmlFor="refresh-timeout">切日刷新超时（秒）</Label>
+            <Input
+              id="refresh-timeout"
+              type="number"
+              min={10}
+              disabled={!isAdmin}
+              value={form.SCHEMA_REFRESH_TIMEOUT || '600'}
+              onChange={e => setForm(prev => ({ ...prev, SCHEMA_REFRESH_TIMEOUT: e.target.value }))}
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label htmlFor="concurrent-limit">最大采集并发数</Label>
+            <Input
+              id="concurrent-limit"
+              type="number"
+              min={1}
+              disabled={!isAdmin}
+              value={form.CONCURRENT_LIMIT || '20'}
+              onChange={e => setForm(prev => ({ ...prev, CONCURRENT_LIMIT: e.target.value }))}
+            />
+          </div>
+        </CardContent>
+      </Card>
+
+      {extraItems.length > 0 && (
+        <Card>
+          <CardHeader className="border-b border-border py-3">
+            <CardTitle className="text-sm">其他系统参数</CardTitle>
+          </CardHeader>
+          <CardContent className="grid gap-4 py-4 md:grid-cols-2">
+            {extraItems.map(it => (
+              <div key={it.itemKey} className="space-y-1.5">
+                <Label htmlFor={`cfg-${it.itemKey}`}>
+                  <span className="font-mono text-xs">{it.itemKey}</span>
+                  {it.remark && <span className="ml-2 font-normal text-muted-foreground">{it.remark}</span>}
+                </Label>
+                <Input
+                  id={`cfg-${it.itemKey}`}
+                  disabled={!isAdmin}
+                  value={form[it.itemKey] ?? it.itemValue}
+                  onChange={e => setForm(prev => ({ ...prev, [it.itemKey]: e.target.value }))}
+                />
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
+    </div>
+  );
+}
+
+// --- Tab 2: Day-Cut Status & History ---
+
+function DayCutStatusTab({ isAdmin }: { isAdmin: boolean }) {
+  const qc = useQueryClient();
+  const [triggering, setTriggering] = useState(false);
+  const [selectedRun, setSelectedRun] = useState<DayCutRun | null>(null);
+
+  const { data: status, isFetching: fs, refetch: rs } = useQuery({
+    queryKey: ['day-cut-status'],
+    queryFn: dayCutService.status,
+  });
+  const { data: runs = [], isFetching: fr, refetch: rr } = useQuery({
+    queryKey: ['day-cut-runs'],
+    queryFn: () => dayCutService.runs(30),
+  });
+
+  const refreshAll = () => {
+    void rs();
+    void rr();
+  };
+
+  const handleTrigger = async () => {
+    setTriggering(true);
+    try {
+      const run = await dayCutService.trigger();
+      toast.success(`切日刷新完成：${run.bizDate}（变更 ${run.tablesChanged}，失败 ${run.tablesFailed}）`);
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['day-cut-status'] }),
+        qc.invalidateQueries({ queryKey: ['day-cut-runs'] }),
+        qc.invalidateQueries({ queryKey: ['collections'] }),
+      ]);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '触发切日刷新失败');
+    } finally {
+      setTriggering(false);
+    }
+  };
+
+  const calCards = [
+    { key: 'NATURAL_DAY' as const, label: '自然日历', data: status?.calendars?.NATURAL_DAY },
+    { key: 'WORK_DAY' as const, label: '工作日历', data: status?.calendars?.WORK_DAY },
+    { key: 'TRADE_DAY' as const, label: '交易日历', data: status?.calendars?.TRADE_DAY },
+  ];
+
+  return (
+    <div className="space-y-4">
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+        <Card>
+          <CardContent className="space-y-1 py-3">
+            <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              <Clock className="size-3.5" />
+              切日时间
+            </div>
+            <div className="font-mono text-lg font-semibold tabular-nums">{status?.switchTime || '-'}</div>
+            <div className="text-xs text-muted-foreground">{status?.timezone || '-'}</div>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent className="space-y-1 py-3">
+            <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              <CalendarDays className="size-3.5" />
+              当前周期日
+            </div>
+            <div className="font-mono text-lg font-semibold tabular-nums">{status?.periodDate || '-'}</div>
+            <div className="text-xs text-muted-foreground">全局业务日：{status?.globalBizDate || '-'}</div>
+          </CardContent>
+        </Card>
+        {calCards.map(c => (
+          <Card key={c.key}>
+            <CardContent className="space-y-1 py-3">
+              <div className="flex items-center justify-between text-xs text-muted-foreground">
+                <span>{c.label}</span>
+                {c.data?.coverageWarning && <AlertTriangle className="size-3.5 text-warning" />}
+              </div>
+              <div className="font-mono text-lg font-semibold tabular-nums">{c.data?.businessDate || '-'}</div>
+              <div className="truncate text-xs text-muted-foreground">
+                {c.key === 'NATURAL_DAY'
+                  ? '每日有效'
+                  : c.data?.maxCoveredDate
+                    ? `覆盖至 ${c.data.maxCoveredDate}`
+                    : '未导入日期'}
+              </div>
+            </CardContent>
+          </Card>
+        ))}
+      </div>
+
+      {calCards.some(c => c.data?.coverageWarning) && (
+        <Alert variant="warning">
+          <div className="space-y-1 text-xs">
+            {calCards.map(
+              c => c.data?.coverageWarning && <div key={c.key}>{c.data.coverageWarning}</div>
+            )}
+          </div>
+        </Alert>
+      )}
+
+      <Card>
+        <CardHeader className="flex-row items-center justify-between border-b border-border py-3">
+          <CardTitle className="text-sm">切日刷新历史</CardTitle>
+          <div className="flex items-center gap-2">
+            <Button variant="outline" size="sm" onClick={refreshAll} disabled={fs || fr}>
+              <RefreshCw className={fs || fr ? 'animate-spin' : ''} />
+              刷新
+            </Button>
+            {isAdmin && (
+              <Button size="sm" onClick={() => void handleTrigger()} disabled={triggering}>
+                <Play className={triggering ? 'animate-pulse' : ''} />
+                立即执行切日刷新
+              </Button>
+            )}
+          </div>
+        </CardHeader>
+        <CardContent className="p-0">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>业务日期</TableHead>
+                <TableHead>触发</TableHead>
+                <TableHead>状态</TableHead>
+                <TableHead>表统计</TableHead>
+                <TableHead>耗时</TableHead>
+                <TableHead>开始时间</TableHead>
+                <TableHead className="text-right">明细</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {runs.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={7} className="py-8 text-center text-sm text-muted-foreground">
+                    暂无切日刷新记录。
+                  </TableCell>
+                </TableRow>
+              ) : (
+                runs.map(run => (
+                  <TableRow key={run.id}>
+                    <TableCell className="font-mono text-xs">{run.bizDate}</TableCell>
+                    <TableCell>
+                      <Badge variant="outline">{TRIGGER_LABELS[run.triggerType] || run.triggerType}</Badge>
+                    </TableCell>
+                    <TableCell>
+                      <StatusBadge status={run.status} />
+                    </TableCell>
+                    <TableCell className="text-xs tabular-nums">
+                      共 {run.tablesTotal} · 变更 {run.tablesChanged} · 跳过 {run.tablesSkipped} · 失败 {run.tablesFailed}
+                      {run.contractErrors > 0 && (
+                        <span className="ml-1 text-destructive">· 契约错误 {run.contractErrors}</span>
+                      )}
+                    </TableCell>
+                    <TableCell className="text-xs tabular-nums">
+                      {run.finishedAt ? formatDuration(run.finishedAt - run.startedAt) : '-'}
+                    </TableCell>
+                    <TableCell className="text-xs text-muted-foreground tabular-nums">
+                      {formatTimestamp(run.startedAt)}
+                    </TableCell>
+                    <TableCell className="text-right">
+                      <Button variant="ghost" size="sm" onClick={() => setSelectedRun(run)}>
+                        查看
+                      </Button>
+                    </TableCell>
+                  </TableRow>
+                ))
+              )}
+            </TableBody>
+          </Table>
+        </CardContent>
+      </Card>
+
+      <Dialog open={Boolean(selectedRun)} onOpenChange={open => { if (!open) setSelectedRun(null); }}>
+        <DialogContent className="max-w-3xl">
+          <DialogHeader>
+            <DialogTitle>切日刷新明细：{selectedRun?.bizDate}</DialogTitle>
+          </DialogHeader>
+          <DialogBody className="space-y-3">
+            {selectedRun?.errorMessage && <Alert variant="destructive">{selectedRun.errorMessage}</Alert>}
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>采集表</TableHead>
+                  <TableHead>日历 / 业务日</TableHead>
+                  <TableHead>结果</TableHead>
+                  <TableHead>说明</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {!selectedRun?.details?.length ? (
+                  <TableRow>
+                    <TableCell colSpan={4} className="py-6 text-center text-sm text-muted-foreground">
+                      本轮无表级明细。
+                    </TableCell>
+                  </TableRow>
+                ) : (
+                  selectedRun.details.map(d => {
+                    const meta = TABLE_RESULT_LABELS[d.status] || { label: d.status, variant: 'secondary' as const };
+                    return (
+                      <TableRow key={d.collectionId}>
+                        <TableCell className="text-xs font-medium">{d.collectionName}</TableCell>
+                        <TableCell className="font-mono text-xs">{d.calendar} · {d.bizDate}</TableCell>
+                        <TableCell>
+                          <Badge variant={meta.variant}>
+                            {meta.label}
+                            {d.changes ? ` (${d.changes})` : ''}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="max-w-xs truncate text-xs text-muted-foreground" title={d.error || ''}>
+                          {d.error || (d.contractErrors ? `契约错误 ${d.contractErrors}` : '-')}
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })
+                )}
+              </TableBody>
+            </Table>
+          </DialogBody>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setSelectedRun(null)}>关闭</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
+
+// --- Tab 3: Calendar Maintenance (TRADE_DAY / WORK_DAY) ---
+
+function CalendarTab({ isAdmin }: { isAdmin: boolean }) {
+  const qc = useQueryClient();
+  const [calendar, setCalendar] = useState<'TRADE_DAY' | 'WORK_DAY'>('TRADE_DAY');
+  const [year, setYear] = useState(() => new Date().getFullYear());
+  const [newDate, setNewDate] = useState('');
+  const [newRemark, setNewRemark] = useState('');
+  const [genOpen, setGenOpen] = useState(false);
+  const [genIncludeWeekend, setGenIncludeWeekend] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  const { data, isFetching, refetch } = useQuery({
+    queryKey: ['calendar-dates', calendar, year],
+    queryFn: () => calendarService.listDates(calendar, year),
+  });
+
+  const groupedByMonth = useMemo(() => {
+    const groups = new Map<string, string[]>();
+    for (const d of data?.dates || []) {
+      const ym = d.slice(0, 7);
+      const list = groups.get(ym) || [];
+      list.push(d);
+      groups.set(ym, list);
+    }
+    return Array.from(groups.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [data]);
+
+  const invalidate = () => {
+    void qc.invalidateQueries({ queryKey: ['calendar-dates', calendar, year] });
+    void qc.invalidateQueries({ queryKey: ['day-cut-status'] });
+  };
+
+  const handleAdd = async () => {
+    if (!newDate) return;
+    setBusy(true);
+    try {
+      const res = await calendarService.addDate(calendar, newDate, newRemark.trim());
+      toast.success(res.added ? `已添加 ${res.date}` : `${res.date} 已存在`);
+      setNewDate('');
+      setNewRemark('');
+      invalidate();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '添加日期失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemove = async (d: string) => {
+    try {
+      await calendarService.deleteDate(calendar, d);
+      toast.success(`已移除 ${d}`);
+      invalidate();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '移除日期失败');
+    }
+  };
+
+  const handleGenerate = async () => {
+    setBusy(true);
+    try {
+      const res = await calendarService.generate(calendar, year, genIncludeWeekend);
+      setGenOpen(false);
+      toast.success(`已生成 ${res.year} 年日历，新增 ${res.added} 天`);
+      invalidate();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '生成日历失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <Card>
+        <CardContent className="flex flex-wrap items-center gap-3 py-3">
+          <div className="inline-flex rounded-md border border-border bg-muted p-0.5">
+            {([
+              { key: 'TRADE_DAY', label: '交易日历 (1021)' },
+              { key: 'WORK_DAY', label: '工作日历 (1022)' },
+            ] as const).map(item => (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => setCalendar(item.key)}
+                className={`cursor-pointer rounded-sm px-3 py-1 text-xs font-medium transition-colors ${
+                  calendar === item.key ? 'bg-card text-foreground shadow-2xs' : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <Button variant="outline" size="sm" onClick={() => setYear(y => y - 1)}>←</Button>
+            <span className="w-16 text-center font-mono text-sm font-medium tabular-nums">{year}</span>
+            <Button variant="outline" size="sm" onClick={() => setYear(y => y + 1)}>→</Button>
+          </div>
+
+          <span className="text-xs text-muted-foreground tabular-nums">
+            共 {data?.dates?.length || 0} 天
+            {data?.maxCoveredDate ? ` · 最大覆盖至 ${data.maxCoveredDate}` : ''}
+          </span>
+
+          <div className="ml-auto flex items-center gap-2">
+            <Button variant="outline" size="sm" onClick={() => void refetch()} disabled={isFetching}>
+              <RefreshCw className={isFetching ? 'animate-spin' : ''} />
+              刷新
+            </Button>
+            {isAdmin && (
+              <Button size="sm" onClick={() => setGenOpen(true)}>
+                <CalendarPlus />
+                生成 {year} 年
+              </Button>
+            )}
+          </div>
+        </CardContent>
+      </Card>
+
+      {data?.coverageWarning && <Alert variant="warning">{data.coverageWarning}</Alert>}
+
+      {isAdmin && (
+        <Card>
+          <CardContent className="flex flex-wrap items-end gap-3 py-3">
+            <div className="space-y-1">
+              <Label htmlFor="cal-new-date" className="text-xs">新增日期（调休上班 / 补录交易日）</Label>
+              <Input
+                id="cal-new-date"
+                type="date"
+                className="w-44"
+                value={newDate}
+                onChange={e => setNewDate(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="cal-new-remark" className="text-xs">备注（可选）</Label>
+              <Input
+                id="cal-new-remark"
+                className="w-48"
+                placeholder="例如 调休上班"
+                value={newRemark}
+                onChange={e => setNewRemark(e.target.value)}
+              />
+            </div>
+            <Button size="sm" disabled={!newDate || busy} onClick={() => void handleAdd()}>
+              <Plus />
+              添加
+            </Button>
+          </CardContent>
+        </Card>
+      )}
+
+      {groupedByMonth.length === 0 ? (
+        <Card>
+          <CardContent className="py-10 text-center text-sm text-muted-foreground">
+            {year} 年暂无日历数据。{isAdmin ? '可点击右上角「生成」初始化周一至周五日期。' : ''}
+          </CardContent>
+        </Card>
+      ) : (
+        <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
+          {groupedByMonth.map(([ym, dates]) => (
+            <Card key={ym}>
+              <CardHeader className="flex-row items-center justify-between border-b border-border py-2">
+                <CardTitle className="font-mono text-xs">{ym}</CardTitle>
+                <span className="text-xs text-muted-foreground tabular-nums">{dates.length} 天</span>
+              </CardHeader>
+              <CardContent className="flex flex-wrap gap-1.5 py-3">
+                {dates.map(d => (
+                  <span
+                    key={d}
+                    className="inline-flex items-center gap-1 rounded-md border border-border bg-muted/50 px-2 py-0.5 font-mono text-xs tabular-nums"
+                  >
+                    {d.slice(8, 10)}
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        aria-label={`移除 ${d}`}
+                        onClick={() => void handleRemove(d)}
+                        className="cursor-pointer text-muted-foreground hover:text-destructive"
+                      >
+                        <X className="size-3" />
+                      </button>
+                    )}
+                  </span>
+                ))}
+              </CardContent>
+            </Card>
+          ))}
+        </div>
+      )}
+
+      <Dialog open={genOpen} onOpenChange={setGenOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>生成 {year} 年{calendar === 'TRADE_DAY' ? '交易日历' : '工作日历'}</DialogTitle>
+          </DialogHeader>
+          <DialogBody className="space-y-3 text-sm">
+            <p className="text-muted-foreground">仅补充缺失日期，不会覆盖已人工增删的节假日或调休记录。</p>
+            <label className="flex cursor-pointer items-center gap-2">
+              <Checkbox checked={genIncludeWeekend} onCheckedChange={v => setGenIncludeWeekend(Boolean(v))} />
+              <span>包含周六和周日</span>
+            </label>
+          </DialogBody>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setGenOpen(false)}>取消</Button>
+            <Button disabled={busy} onClick={() => void handleGenerate()}>确认生成</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
+
+// --- Tab 4: Dictionaries & Job Templates ---
+
+function DictTemplatesTab({ isAdmin }: { isAdmin: boolean }) {
+  const qc = useQueryClient();
+  const [dictCode, setDictCode] = useState(5000);
+  const [editing, setEditing] = useState<{ isNew: boolean; key: string; value: string; remark: string } | null>(null);
+  const [deleting, setDeleting] = useState<SysItem | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const { data: dicts = [] } = useQuery({
+    queryKey: ['dicts'],
+    queryFn: settingsService.listDicts,
+  });
+
+  const visibleDicts = useMemo(
+    () => dicts.filter(d => d.code !== 1021 && d.code !== 1022),
+    [dicts]
+  );
+
+  const { data: items = [], isFetching, refetch } = useQuery({
+    queryKey: ['dict-items', dictCode],
+    queryFn: () => settingsService.listDictItems(dictCode),
+  });
+
+  const isTemplateDict = dictCode === 5000 || dictCode === 5001;
+
+  const handleSave = async () => {
+    if (!editing || !editing.key.trim()) return;
+    setBusy(true);
+    try {
+      await settingsService.upsertDictItem(dictCode, editing.key.trim(), {
+        itemValue: editing.value,
+        remark: editing.remark,
+      });
+      toast.success('字典项已保存');
+      setEditing(null);
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['dict-items', dictCode] }),
+        ...(dictCode === 1000
+          ? [qc.invalidateQueries({ queryKey: ['settings'] }), qc.invalidateQueries({ queryKey: ['day-cut-status'] })]
+          : []),
+      ]);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!deleting) return;
+    setBusy(true);
+    try {
+      await settingsService.deleteDictItem(dictCode, deleting.itemKey);
+      toast.success(`已删除 ${deleting.itemKey}`);
+      setDeleting(null);
+      await qc.invalidateQueries({ queryKey: ['dict-items', dictCode] });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '删除失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <Card>
+        <CardContent className="flex flex-wrap items-center gap-3 py-3">
+          <div className="flex flex-wrap gap-1.5">
+            {visibleDicts.map(d => (
+              <Button
+                key={d.code}
+                variant={dictCode === d.code ? 'default' : 'outline'}
+                size="sm"
+                onClick={() => setDictCode(d.code)}
+              >
+                <span className="font-mono text-xs">{d.code}</span>
+                {d.name}
+              </Button>
+            ))}
+          </div>
+          <div className="ml-auto flex items-center gap-2">
+            <Button variant="outline" size="sm" onClick={() => void refetch()} disabled={isFetching}>
+              <RefreshCw className={isFetching ? 'animate-spin' : ''} />
+              刷新
+            </Button>
+            {isAdmin && !isTemplateDict && (
+              <Button size="sm" onClick={() => setEditing({ isNew: true, key: '', value: '', remark: '' })}>
+                <Plus />
+                新增项
+              </Button>
+            )}
+          </div>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardContent className="p-0">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead className="w-44">键</TableHead>
+                <TableHead>值</TableHead>
+                <TableHead className="w-48">备注</TableHead>
+                {isAdmin && <TableHead className="w-28 text-right">操作</TableHead>}
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {items.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={isAdmin ? 4 : 3} className="py-8 text-center text-sm text-muted-foreground">
+                    暂无字典项。
+                  </TableCell>
+                </TableRow>
+              ) : (
+                items.map(it => (
+                  <TableRow key={it.itemKey}>
+                    <TableCell className="font-mono text-xs font-medium">{it.itemKey}</TableCell>
+                    <TableCell className="max-w-xl">
+                      {isTemplateDict ? (
+                        <pre className="max-h-24 overflow-hidden whitespace-pre-wrap break-all font-mono text-[11px] text-muted-foreground">
+                          {it.itemValue}
+                        </pre>
+                      ) : (
+                        <span className="font-mono text-xs break-all">{it.itemValue}</span>
+                      )}
+                    </TableCell>
+                    <TableCell className="text-xs text-muted-foreground">{it.remark || '-'}</TableCell>
+                    {isAdmin && (
+                      <TableCell className="text-right">
+                        <div className="inline-flex items-center gap-1">
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            title="编辑"
+                            onClick={() =>
+                              setEditing({
+                                isNew: false,
+                                key: it.itemKey,
+                                value: it.itemValue,
+                                remark: it.remark || '',
+                              })
+                            }
+                          >
+                            <Edit3 />
+                          </Button>
+                          {!isTemplateDict && (
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              title="删除"
+                              onClick={() => setDeleting(it)}
+                            >
+                              <Trash2 className="text-destructive" />
+                            </Button>
+                          )}
+                        </div>
+                      </TableCell>
+                    )}
+                  </TableRow>
+                ))
+              )}
+            </TableBody>
+          </Table>
+        </CardContent>
+      </Card>
+
+      <Dialog open={Boolean(editing)} onOpenChange={open => { if (!open) setEditing(null); }}>
+        <DialogContent className={isTemplateDict ? 'max-w-3xl' : 'max-w-lg'}>
+          <DialogHeader>
+            <DialogTitle>{editing?.isNew ? '新增字典项' : `编辑：${editing?.key}`}</DialogTitle>
+          </DialogHeader>
+          <DialogBody className="space-y-3">
+            <div className="space-y-1.5">
+              <Label>键</Label>
+              <Input
+                disabled={!editing?.isNew}
+                value={editing?.key || ''}
+                onChange={e => setEditing(prev => (prev ? { ...prev, key: e.target.value } : prev))}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label>值{isTemplateDict ? '（JSON 模板，保留原有 ${...} 占位符）' : ''}</Label>
+              {isTemplateDict ? (
+                <Textarea
+                  rows={16}
+                  className="font-mono text-xs"
+                  value={editing?.value || ''}
+                  onChange={e => setEditing(prev => (prev ? { ...prev, value: e.target.value } : prev))}
+                />
+              ) : (
+                <Input
+                  value={editing?.value || ''}
+                  onChange={e => setEditing(prev => (prev ? { ...prev, value: e.target.value } : prev))}
+                />
+              )}
+            </div>
+            <div className="space-y-1.5">
+              <Label>备注</Label>
+              <Input
+                value={editing?.remark || ''}
+                onChange={e => setEditing(prev => (prev ? { ...prev, remark: e.target.value } : prev))}
+              />
+            </div>
+          </DialogBody>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setEditing(null)}>取消</Button>
+            <Button disabled={busy || !editing?.key.trim()} onClick={() => void handleSave()}>保存</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <ConfirmDialog
+        open={Boolean(deleting)}
+        onOpenChange={open => { if (!open) setDeleting(null); }}
+        title="删除字典项"
+        description={`确定删除 ${dictCode} / ${deleting?.itemKey} 吗？`}
+        confirmText="确认删除"
+        destructive
+        loading={busy}
+        onConfirm={handleDelete}
+      />
+    </div>
+  );
+}
