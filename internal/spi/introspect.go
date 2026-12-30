@@ -47,6 +47,13 @@ type Introspector interface {
 	DescribeTable(ctx context.Context, rawParam json.RawMessage, schema, table string) (*TableMetadata, error)
 }
 
+// DDLExecutor is an optional control-plane interface implemented by plugins
+// capable of executing managed DDL statements (CREATE TABLE / ALTER TABLE)
+// against a target endpoint using the plugin's native driver and auth.
+type DDLExecutor interface {
+	ExecuteDDL(ctx context.Context, rawParam json.RawMessage, statements []string) error
+}
+
 // ParamSpec describes a single configuration parameter accepted by a plugin,
 // used for dynamic UI form rendering and static validation.
 type ParamSpec struct {

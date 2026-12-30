@@ -110,6 +110,22 @@ func RunInspect(ctx context.Context, req workerproto.InspectRequestPayload) work
 		}
 		payload = meta
 
+	case "exec-ddl":
+		if len(req.Statements) == 0 {
+			res.Error = "statements is required for exec-ddl"
+			return res
+		}
+		exec, ok := intro.(spi.DDLExecutor)
+		if !ok {
+			res.Error = fmt.Sprintf("plugin %q does not support managed DDL execution", pluginName)
+			return res
+		}
+		if err := exec.ExecuteDDL(runCtx, rawParam, req.Statements); err != nil {
+			res.Error = err.Error()
+			return res
+		}
+		payload = map[string]any{"plugin": pluginName, "executed": len(req.Statements)}
+
 	default:
 		res.Error = fmt.Sprintf("unsupported inspect action %q", req.Action)
 		return res
