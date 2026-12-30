@@ -273,13 +273,16 @@ func numericTypeRank(raw string) int {
 	}
 	if fields := strings.Fields(t); len(fields) > 0 {
 		t = fields[0]
+		if t == "UNSIGNED" && len(fields) > 1 {
+			t = fields[1]
+		}
 	}
 
 	switch t {
 	case "BIGINT", "INT8", "INT64", "UINT64", "INT", "INTEGER", "INT4", "INT32", "UINT32",
 		"MEDIUMINT", "SMALLINT", "INT2", "INT16", "UINT16", "TINYINT", "INT1", "UINT8", "SERIAL", "BIGSERIAL":
 		return 2
-	case "DECIMAL", "NUMERIC", "NUMBER", "FLOAT", "FLOAT32", "FLOAT64", "REAL", "DOUBLE":
+	case "DECIMAL", "DEC", "FIXED", "NUMERIC", "NUMBER", "MONEY", "SMALLMONEY", "FLOAT", "FLOAT32", "FLOAT64", "REAL", "DOUBLE":
 		return 1
 	default:
 		return 0
