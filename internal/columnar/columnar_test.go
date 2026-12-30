@@ -106,9 +106,14 @@ func TestColumnVectorAppendNullResetAndByteSize(t *testing.T) {
 		t.Fatal("row 2 should not be null")
 	}
 
-	bytes := b.RecomputeBytes()
-	if bytes <= 0 || b.Bytes != bytes {
-		t.Fatalf("expected positive RecomputeBytes, got %d", bytes)
+	gotBytes := b.RecomputeBytes()
+	// Logical payload excludes null slots and internal Offsets overhead:
+	// Row 0: 8 + 8 + 1 + len("alice")(5) + 2 = 24
+	// Row 1 (all nulls): 0
+	// Row 2: 8 + 8 + 1 + len("bob")(3) + 2 = 22
+	const wantBytes int64 = 46
+	if gotBytes != wantBytes || b.Bytes != wantBytes {
+		t.Fatalf("RecomputeBytes() = %d (b.Bytes=%d), want %d", gotBytes, b.Bytes, wantBytes)
 	}
 
 	// Reset must clear lengths and validity while reusing backing buffers.
@@ -118,6 +123,67 @@ func TestColumnVectorAppendNullResetAndByteSize(t *testing.T) {
 	}
 	if b.Columns[0].HasNulls || len(b.Columns[0].Int64s) != 0 || len(b.Columns[3].Offsets) != 1 {
 		t.Fatal("column vectors not reset cleanly")
+	}
+}
+
+func TestColumnVectorByteSizeLogicalPayload(t *testing.T) {
+	// All-null columns of every type must contribute 0 bytes.
+	allTypes := []DataType{
+		TypeLong, TypeDouble, TypeBool, TypeString, TypeBytes,
+		TypeDate, TypeTimestamp, TypeTimestampTZ,
+	}
+	for _, dt := range allTypes {
+		cv := NewColumnVector(dt, 4)
+		cv.AppendNull()
+		cv.AppendNull()
+		if got := cv.ByteSize(); got != 0 {
+			t.Fatalf("all-null type %v: ByteSize() = %d, want 0", dt, got)
+		}
+	}
+
+	// Empty non-null string/bytes contribute 0 bytes (no offset overhead).
+	sv := NewColumnVector(TypeString, 4)
+	sv.AppendString("")
+	sv.AppendNull()
+	sv.AppendString("中文") // 6 UTF-8 bytes
+	if got := sv.ByteSize(); got != 6 {
+		t.Fatalf("string ByteSize() = %d, want 6", got)
+	}
+
+	bv := NewColumnVector(TypeBytes, 4)
+	bv.AppendBytes(nil)
+	bv.AppendBytes([]byte{1, 2, 3})
+	if got := bv.ByteSize(); got != 3 {
+		t.Fatalf("bytes ByteSize() = %d, want 3", got)
+	}
+
+	// Temporal types count 8 bytes per non-null row, 0 per null row.
+	for _, dt := range []DataType{TypeDate, TypeTimestamp, TypeTimestampTZ} {
+		cv := NewColumnVector(dt, 4)
+		cv.AppendInt64(100)
+		cv.AppendNull()
+		cv.AppendInt64(200)
+		if got := cv.ByteSize(); got != 16 {
+			t.Fatalf("temporal type %v: ByteSize() = %d, want 16", dt, got)
+		}
+	}
+
+	// Fast path (no nulls) counts full fixed-width sizes.
+	lv := NewColumnVector(TypeLong, 4)
+	lv.AppendInt64(1)
+	lv.AppendInt64(2)
+	if got := lv.ByteSize(); got != 16 {
+		t.Fatalf("non-null long ByteSize() = %d, want 16", got)
+	}
+
+	// Defensive check: when Valid is shorter than value slice, trailing rows are non-null
+	// (matching IsNull semantics).
+	dv := NewColumnVector(TypeDouble, 4)
+	dv.HasNulls = true
+	dv.Valid = []bool{false, true}
+	dv.Float64s = []float64{0, 1.5, 2.5}
+	if got := dv.ByteSize(); got != 16 {
+		t.Fatalf("short Valid double ByteSize() = %d, want 16", got)
 	}
 }
 

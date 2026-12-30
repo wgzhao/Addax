@@ -133,16 +133,33 @@ func (cv *ColumnVector) BytesAt(row int) []byte {
 	return cv.Data[cv.Offsets[row]:cv.Offsets[row+1]]
 }
 
+func (cv *ColumnVector) nonNullCount(n int) int64 {
+	if !cv.HasNulls {
+		return int64(n)
+	}
+	limit := min(n, len(cv.Valid))
+	var nulls int64
+	for i := range limit {
+		if !cv.Valid[i] {
+			nulls++
+		}
+	}
+	return int64(n) - nulls
+}
+
+// ByteSize returns the logical payload size in bytes, excluding internal layout
+// overhead (such as variable-length offsets) and null slots.
 func (cv *ColumnVector) ByteSize() int64 {
 	switch cv.Type {
 	case TypeLong, TypeDate, TypeTimestamp, TypeTimestampTZ:
-		return int64(len(cv.Int64s)) * 8
+		return cv.nonNullCount(len(cv.Int64s)) * 8
 	case TypeDouble:
-		return int64(len(cv.Float64s)) * 8
+		return cv.nonNullCount(len(cv.Float64s)) * 8
 	case TypeBool:
-		return int64(len(cv.Bools))
+		return cv.nonNullCount(len(cv.Bools))
 	case TypeString, TypeBytes:
-		return int64(len(cv.Data)) + int64(len(cv.Offsets))*4
+		// AppendNull adds no bytes to Data, so len(Data) is already the exact UTF-8/raw payload.
+		return int64(len(cv.Data))
 	default:
 		return 0
 	}
