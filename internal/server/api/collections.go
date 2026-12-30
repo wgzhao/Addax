@@ -1,0 +1,550 @@
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/wgzhao/addax/internal/server/scheduler"
+	"github.com/wgzhao/addax/internal/server/store"
+	"github.com/wgzhao/addax/internal/spi"
+	"github.com/wgzhao/addax/internal/workerproto"
+)
+
+// --- DataSource enable/disable & collectable-tables ---
+
+func (s *Server) handleSetDataSourceEnabled(enabled bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		ds, err := s.store.GetDataSource(r.Context(), id)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "datasource not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		ds.Enabled = enabled
+		ds.UpdatedAt = time.Now().UnixMilli()
+		if err := s.store.UpdateDataSource(r.Context(), ds); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, ds)
+	}
+}
+
+type collectableTableView struct {
+	Name         string `json:"name"`
+	Type         string `json:"type,omitempty"`
+	Comment      string `json:"comment,omitempty"`
+	State        string `json:"state"` // AVAILABLE | RETIRED | COLLECTED
+	CollectionID string `json:"collectionId,omitempty"`
+	Paused       bool   `json:"paused,omitempty"`
+	RetiredAt    int64  `json:"retiredAt,omitempty"`
+	RetiredBy    string `json:"retiredBy,omitempty"`
+}
+
+func (s *Server) handleCollectableTables(w http.ResponseWriter, r *http.Request) {
+	sourceID := r.PathValue("id")
+	src, err := s.store.GetDataSource(r.Context(), sourceID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "datasource not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	var req struct {
+		Schema       string `json:"schema"`
+		TargetID     string `json:"targetId"`
+		TargetSchema string `json:"targetSchema"`
+		TimeoutSec   int    `json:"timeoutSec"`
+	}
+	if r.Body != nil && r.ContentLength > 0 {
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	res := s.scheduler.Inspect(r.Context(), workerproto.InspectRequestPayload{
+		Action:     "tables",
+		Plugin:     src.Plugin,
+		Param:      src.Config,
+		Schema:     strings.TrimSpace(req.Schema),
+		TimeoutSec: req.TimeoutSec,
+	}, src.WorkerLabels)
+	if !res.OK {
+		writeError(w, http.StatusBadRequest, res.Error)
+		return
+	}
+
+	var inspectOut struct {
+		Tables []spi.TableBrief `json:"tables"`
+	}
+	if err := json.Unmarshal(res.Data, &inspectOut); err != nil {
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("decode inspect tables: %v", err))
+		return
+	}
+
+	existing, err := s.store.ListCollectionsByRoutePrefix(
+		r.Context(),
+		sourceID,
+		strings.TrimSpace(req.Schema),
+		strings.TrimSpace(req.TargetID),
+		strings.TrimSpace(req.TargetSchema),
+	)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	byTable := make(map[string]store.Collection, len(existing))
+	for _, c := range existing {
+		byTable[c.SourceTable] = c
+	}
+
+	out := make([]collectableTableView, 0, len(inspectOut.Tables))
+	for _, tbl := range inspectOut.Tables {
+		item := collectableTableView{
+			Name:    tbl.Name,
+			Type:    tbl.Type,
+			Comment: tbl.Comment,
+			State:   "AVAILABLE",
+		}
+		if col, ok := byTable[tbl.Name]; ok {
+			item.CollectionID = col.ID
+			item.Paused = col.Paused
+			item.RetiredAt = col.RetiredAt
+			item.RetiredBy = col.RetiredBy
+			if col.RetiredAt > 0 {
+				item.State = "RETIRED"
+			} else {
+				item.State = "COLLECTED"
+			}
+		}
+		out = append(out, item)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"tables": out})
+}
+
+// --- Collections CRUD & Route Lifecycle ---
+
+func (s *Server) handleListCollections(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	items, err := s.store.ListCollections(r.Context(), store.CollectionFilter{
+		Scope:    q.Get("scope"),
+		SourceID: q.Get("sourceId"),
+		TargetID: q.Get("targetId"),
+		Query:    q.Get("q"),
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"collections": items})
+}
+
+func (s *Server) handleGetCollection(w http.ResponseWriter, r *http.Request) {
+	col, err := s.store.GetCollection(r.Context(), r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "collection not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, col)
+}
+
+func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) {
+	var req store.Collection
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	req.SourceID = strings.TrimSpace(req.SourceID)
+	req.SourceSchema = strings.TrimSpace(req.SourceSchema)
+	req.SourceTable = strings.TrimSpace(req.SourceTable)
+	req.TargetID = strings.TrimSpace(req.TargetID)
+	req.TargetSchema = strings.TrimSpace(req.TargetSchema)
+	req.TargetTable = strings.TrimSpace(req.TargetTable)
+	req.Name = strings.TrimSpace(req.Name)
+	req.ScheduleCron = strings.TrimSpace(req.ScheduleCron)
+	req.Calendar = strings.TrimSpace(req.Calendar)
+
+	if req.SourceID == "" || req.SourceTable == "" {
+		writeError(w, http.StatusBadRequest, "sourceId and sourceTable are required")
+		return
+	}
+	if _, err := s.store.GetDataSource(r.Context(), req.SourceID); errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusBadRequest, "source datasource not found")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if req.TargetID != "" {
+		if _, err := s.store.GetDataSource(r.Context(), req.TargetID); errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusBadRequest, "target datasource not found")
+			return
+		} else if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	if req.ScheduleCron != "" {
+		if _, err := scheduler.ParseSchedule(req.ScheduleCron); err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid scheduleCron: %v", err))
+			return
+		}
+	}
+
+	if req.TargetTable == "" {
+		req.TargetTable = req.SourceTable
+	}
+	if req.Name == "" {
+		if req.SourceSchema != "" {
+			req.Name = req.SourceSchema + "." + req.SourceTable
+		} else {
+			req.Name = req.SourceTable
+		}
+	}
+	if req.WriteMode == "" {
+		req.WriteMode = "overwrite"
+	}
+	if req.SchemaMode == "" {
+		req.SchemaMode = store.SchemaModeManaged
+	} else {
+		req.SchemaMode = strings.ToUpper(strings.TrimSpace(req.SchemaMode))
+		if req.SchemaMode != store.SchemaModeManaged && req.SchemaMode != store.SchemaModeExternal {
+			writeError(w, http.StatusBadRequest, "schemaMode must be MANAGED or EXTERNAL")
+			return
+		}
+	}
+	if req.Parallelism <= 0 {
+		req.Parallelism = 1
+	}
+
+	for name, raw := range map[string]json.RawMessage{
+		"targetOptions":   req.TargetOptions,
+		"readerOverrides": req.ReaderOverrides,
+		"writerOverrides": req.WriterOverrides,
+	} {
+		if len(raw) > 0 && !json.Valid(raw) {
+			writeError(w, http.StatusBadRequest, name+" must be valid JSON")
+			return
+		}
+	}
+
+	now := time.Now().UnixMilli()
+	req.ID = "col-" + randomHex(6)
+	req.RetiredAt = 0
+	req.RetiredBy = ""
+	req.CreatedAt = now
+	req.UpdatedAt = now
+
+	if err := s.store.CreateCollection(r.Context(), &req); errors.Is(err, store.ErrRouteExists) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	created, err := s.store.GetCollection(r.Context(), req.ID)
+	if err != nil {
+		writeJSON(w, http.StatusCreated, req)
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
+}
+
+func (s *Server) handleUpdateCollection(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	existing, err := s.store.GetCollection(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "collection not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	var req store.Collection
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	// Route identity is immutable; preserve existing values.
+	req.ID = id
+	req.SourceID = existing.SourceID
+	req.SourceSchema = existing.SourceSchema
+	req.SourceTable = existing.SourceTable
+	req.TargetID = existing.TargetID
+	req.TargetSchema = existing.TargetSchema
+	req.Paused = existing.Paused
+	req.RetiredAt = existing.RetiredAt
+	req.RetiredBy = existing.RetiredBy
+	req.CreatedAt = existing.CreatedAt
+	req.UpdatedAt = time.Now().UnixMilli()
+
+	if strings.TrimSpace(req.Name) == "" {
+		req.Name = existing.Name
+	}
+	if strings.TrimSpace(req.TargetTable) == "" {
+		req.TargetTable = existing.TargetTable
+	}
+	if strings.TrimSpace(req.WriteMode) == "" {
+		req.WriteMode = existing.WriteMode
+	}
+	if strings.TrimSpace(req.SchemaMode) == "" {
+		req.SchemaMode = existing.SchemaMode
+	} else {
+		req.SchemaMode = strings.ToUpper(strings.TrimSpace(req.SchemaMode))
+		if req.SchemaMode != store.SchemaModeManaged && req.SchemaMode != store.SchemaModeExternal {
+			writeError(w, http.StatusBadRequest, "schemaMode must be MANAGED or EXTERNAL")
+			return
+		}
+	}
+	if req.Parallelism <= 0 {
+		req.Parallelism = existing.Parallelism
+		if req.Parallelism <= 0 {
+			req.Parallelism = 1
+		}
+	}
+	req.ScheduleCron = strings.TrimSpace(req.ScheduleCron)
+	if req.ScheduleCron != "" {
+		if _, err := scheduler.ParseSchedule(req.ScheduleCron); err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid scheduleCron: %v", err))
+			return
+		}
+	}
+	if len(req.TargetOptions) == 0 {
+		req.TargetOptions = existing.TargetOptions
+	}
+	if len(req.ReaderOverrides) == 0 {
+		req.ReaderOverrides = existing.ReaderOverrides
+	}
+	if len(req.WriterOverrides) == 0 {
+		req.WriterOverrides = existing.WriterOverrides
+	}
+	if req.WorkerLabels == nil {
+		req.WorkerLabels = existing.WorkerLabels
+	}
+
+	for name, raw := range map[string]json.RawMessage{
+		"targetOptions":   req.TargetOptions,
+		"readerOverrides": req.ReaderOverrides,
+		"writerOverrides": req.WriterOverrides,
+	} {
+		if len(raw) > 0 && !json.Valid(raw) {
+			writeError(w, http.StatusBadRequest, name+" must be valid JSON")
+			return
+		}
+	}
+
+	if err := s.store.UpdateCollection(r.Context(), &req); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	updated, err := s.store.GetCollection(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusOK, req)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleRetireCollection(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var body struct {
+		RetiredBy string `json:"retiredBy"`
+	}
+	if r.Body != nil && r.ContentLength > 0 {
+		_ = decodeJSON(r, &body)
+	}
+	now := time.Now().UnixMilli()
+	if err := s.store.SetCollectionRetired(r.Context(), id, now, strings.TrimSpace(body.RetiredBy), now); errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "collection not found")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	col, err := s.store.GetCollection(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, col)
+}
+
+func (s *Server) handleRestoreCollection(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	// Restore clears only the retired flag; table-level pause and source-level
+	// disabled states remain untouched per domain invariants.
+	now := time.Now().UnixMilli()
+	if err := s.store.SetCollectionRetired(r.Context(), id, 0, "", now); errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "collection not found")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	col, err := s.store.GetCollection(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, col)
+}
+
+func (s *Server) handleSetCollectionPaused(paused bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		col, err := s.store.GetCollection(r.Context(), id)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "collection not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if col.RetiredAt > 0 {
+			writeError(w, http.StatusConflict, "retired collection must be restored before changing pause state")
+			return
+		}
+		now := time.Now().UnixMilli()
+		if err := s.store.SetCollectionPaused(r.Context(), id, paused, now); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		updated, err := s.store.GetCollection(r.Context(), id)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, updated)
+	}
+}
+
+func (s *Server) handlePreviewCollectionJob(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	col, err := s.store.GetCollection(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "collection not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	src, err := s.store.GetDataSource(r.Context(), col.SourceID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("source datasource not found: %v", err))
+		return
+	}
+	var dst *store.DataSource
+	if col.TargetID != "" {
+		dst, err = s.store.GetDataSource(r.Context(), col.TargetID)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("target datasource not found: %v", err))
+			return
+		}
+	}
+
+	bizDate := strings.TrimSpace(r.URL.Query().Get("bizDate"))
+	jobCfg, defSnap, err := scheduler.RenderCollectionJob(col, src, dst, store.TriggerManual, bizDate, nil)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"collectionId":       col.ID,
+		"bizDate":            bizDate,
+		"jobConfig":          jobCfg,
+		"definitionSnapshot": defSnap,
+	})
+}
+
+func (s *Server) handleRunCollection(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var body struct {
+		BizDate string            `json:"bizDate"`
+		Vars    map[string]string `json:"vars"`
+	}
+	if r.Body != nil && r.ContentLength > 0 {
+		if err := decodeJSON(r, &body); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if d := strings.TrimSpace(body.BizDate); d != "" {
+		if _, err := time.Parse("2006-01-02", d); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid bizDate (expected YYYY-MM-DD)")
+			return
+		}
+	}
+
+	ex, err := s.scheduler.TriggerCollection(r.Context(), id, store.TriggerManual, body.BizDate, "", body.Vars)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "collection not found")
+		return
+	}
+	if err != nil {
+		if strings.Contains(err.Error(), "retired") {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, ex)
+}
+
+func (s *Server) handleListCollectionExecutions(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	items, err := s.store.ListExecutionsByCollection(r.Context(), id, limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"executions": items})
+}
+
+func (s *Server) handleListCollectedDates(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	rawDates := strings.TrimSpace(r.URL.Query().Get("dates"))
+	var dates []string
+	if rawDates != "" {
+		for _, part := range strings.Split(rawDates, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				dates = append(dates, p)
+			}
+		}
+	}
+	items, err := s.store.ListCollectedDates(r.Context(), id, dates)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"collectionId": id,
+		"dates":        items,
+	})
+}

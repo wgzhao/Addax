@@ -45,7 +45,7 @@ func runServer() int {
 		showVersionSh     = flag.Bool("v", false, "shorthand for --version")
 		listenAddr        = flag.String("listen", ":8080", "HTTP listen address (e.g. :8080 or 127.0.0.1:8080)")
 		dataDir           = flag.String("data-dir", "./data", "directory for SQLite database and server state")
-		dsn               = flag.String("dsn", "", "explicit SQLite database path (overrides --data-dir)")
+		dsn               = flag.String("dsn", "", "database DSN: SQLite file path or postgres://... URL (overrides --data-dir)")
 		workerToken       = flag.String("worker-token", "", "shared bearer token required for worker registration (fallback: ADDAX_WORKER_TOKEN)")
 		localWorker       = flag.Bool("local-worker", true, "start built-in local worker inside addax-server")
 		localWorkerID     = flag.String("local-worker-id", "local", "worker ID for built-in local worker")
@@ -68,7 +68,7 @@ func runServer() int {
 	if dbPath == "" {
 		dbPath = filepath.Join(*dataDir, "addax-server.db")
 	}
-	st, err := store.OpenSQLite(dbPath)
+	st, err := store.Open(dbPath)
 	if err != nil {
 		logger.Printf("ERROR: open store: %v", err)
 		return 1
@@ -102,6 +102,8 @@ func runServer() int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	sched.StartCron(ctx)
 
 	if *localWorker {
 		resolvedBin := resolveAddaxBinary(strings.TrimSpace(*addaxBin))
