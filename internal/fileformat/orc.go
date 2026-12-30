@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
+	"math/big"
 	"strconv"
 	"strings"
 	"time"
@@ -49,6 +51,7 @@ type orcColScratch struct {
 	strOffsets []int32
 	times      []time.Time
 	decimals   []orc.Decimal
+	bigInts    []big.Int
 }
 
 // ORCWriter streams columnar.Batch records into a pure-Go Apache ORC file.
@@ -336,25 +339,46 @@ func fillORCColumn(dst *orc.ColumnData, sc *orcColScratch, col *columnar.ColumnV
 
 	case orcKindDecimal:
 		sc.decimals = ensureLen(sc.decimals, n)
+		sc.bigInts = ensureLen(sc.bigInts, n)
 		for row := range n {
 			if col.IsNull(row) {
 				sc.decimals[row] = orc.Decimal{}
 				continue
 			}
-			var raw string
+			mant := &sc.bigInts[row]
+			var scale int64
+			var err error
 			switch col.Type {
 			case columnar.TypeLong:
-				raw = strconv.FormatInt(col.Int64s[row], 10)
+				v := col.Int64s[row]
+				scale = plan.scale
+				if scale < 0 {
+					scale = 0
+				}
+				if scale == 0 || v == 0 {
+					mant.SetInt64(v)
+				} else if scale < int64(len(pow10Int64)) {
+					p := pow10Int64[scale]
+					if v <= math.MaxInt64/p && v >= math.MinInt64/p {
+						mant.SetInt64(v * p)
+					} else {
+						mant.SetInt64(v)
+						mant.Mul(mant, scalePow10(scale))
+					}
+				} else {
+					mant.SetInt64(v)
+					mant.Mul(mant, scalePow10(scale))
+				}
 			case columnar.TypeDouble:
-				raw = strconv.FormatFloat(col.Float64s[row], 'f', -1, 64)
+				sc.strBytes = strconv.AppendFloat(sc.strBytes[:0], col.Float64s[row], 'f', -1, 64)
+				scale, err = parseDecimalScaledBytes(sc.strBytes, plan.scale, mant)
 			default:
-				raw = string(col.BytesAt(row))
+				scale, err = parseDecimalScaledBytes(col.BytesAt(row), plan.scale, mant)
 			}
-			d, err := parseORCDecimal(raw, plan.scale)
 			if err != nil {
 				return err
 			}
-			sc.decimals[row] = d
+			sc.decimals[row] = orc.Decimal{Int: mant, Scale: scale}
 		}
 		dst.Decimals = sc.decimals
 		return nil
@@ -362,15 +386,6 @@ func fillORCColumn(dst *orc.ColumnData, sc *orcColScratch, col *columnar.ColumnV
 	default:
 		return fmt.Errorf("unsupported orc column kind %d", plan.kind)
 	}
-}
-
-// parseORCDecimal converts a decimal string into an orc.Decimal without floating-point loss.
-func parseORCDecimal(raw string, targetScale int64) (orc.Decimal, error) {
-	mant, scale, err := parseDecimalScaled(raw, targetScale)
-	if err != nil {
-		return orc.Decimal{}, err
-	}
-	return orc.NewDecimal(mant, scale), nil
 }
 
 func (w *ORCWriter) Close() error {
