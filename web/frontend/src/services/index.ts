@@ -7,6 +7,7 @@ import type {
   ColumnMapping,
   DataSource,
   DataSourcePayload,
+  DayCutStatus,
   DDLPlan,
   Execution,
   FillbackBatch,
@@ -159,4 +160,8 @@ export const taskService = {
     (await api.get<{ batches?: FillbackBatch[] }>('/fillbacks', { collectionId, limit })).batches || [],
   getFillback: (id: string) => api.get<FillbackDetail>(`/fillbacks/${encodeURIComponent(id)}`),
   cancelFillback: (id: string) => api.post<FillbackDetail>(`/fillbacks/${encodeURIComponent(id)}/cancel`),
+};
+
+export const dayCutService = {
+  status: () => api.get<DayCutStatus>('/day-cut/status'),
 };

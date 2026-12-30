@@ -123,6 +123,11 @@ export function resolveSafeRedirect(raw: string | null | undefined): string {
   return raw;
 }
 
-export function yesterdayISO(): string {
-  return new Date(Date.now() - 86400 * 1000).toISOString().slice(0, 10);
+export function resolveBizDate(
+  status: { globalBizDate?: string; calendars?: Record<string, { businessDate?: string } | undefined> } | null | undefined,
+  calendar?: string
+): string {
+  if (!status) return '';
+  const key = (calendar || '').trim().toUpperCase() || 'NATURAL_DAY';
+  return status.calendars?.[key]?.businessDate || status.globalBizDate || '';
 }

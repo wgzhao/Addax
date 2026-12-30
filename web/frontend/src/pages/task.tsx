@@ -18,8 +18,8 @@ import { NativeSelect } from '@/components/ui/native-select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useAuth } from '@/hooks/use-auth';
-import { formatBytes, formatDuration, formatNumber, formatTimestamp, isTerminalStatus, yesterdayISO } from '@/lib/format';
-import { collectionService, taskService } from '@/services';
+import { formatBytes, formatDuration, formatNumber, formatTimestamp, isTerminalStatus } from '@/lib/format';
+import { collectionService, dayCutService, taskService } from '@/services';
 import type { Collection, Execution, FillbackBatch, FillbackDetail } from '@/types';
 
 export function TaskPage() {
@@ -32,12 +32,18 @@ export function TaskPage() {
 
   const [fbOpen, setFbOpen] = useState(false);
   const [fbColIds, setFbColIds] = useState<string[]>([]);
-  const [fbStart, setFbStart] = useState(yesterdayISO);
-  const [fbEnd, setFbEnd] = useState(yesterdayISO);
+  const [fbStart, setFbStart] = useState('');
+  const [fbEnd, setFbEnd] = useState('');
   const [fbSubmitting, setFbSubmitting] = useState(false);
 
   const [detail, setDetail] = useState<FillbackDetail | null>(null);
   const [cancellingBatch, setCancellingBatch] = useState(false);
+
+  const { data: dayCutStatus } = useQuery({
+    queryKey: ['day-cut-status'],
+    queryFn: dayCutService.status,
+    staleTime: 30_000,
+  });
 
   const { data: collections = [] } = useQuery({
     queryKey: ['collections', 'all'],
@@ -284,7 +290,16 @@ export function TaskPage() {
               <RefreshCw className={fe || fb ? 'animate-spin' : ''} />刷新
             </Button>
             {hasOperateSources && (
-              <Button size="sm" onClick={() => { setFbColIds([]); setFbOpen(true); }}>
+              <Button
+                size="sm"
+                onClick={() => {
+                  const defaultDate = dayCutStatus?.globalBizDate || '';
+                  setFbColIds([]);
+                  setFbStart(defaultDate);
+                  setFbEnd(defaultDate);
+                  setFbOpen(true);
+                }}
+              >
                 <CalendarSync />提交补数批次
               </Button>
             )}
