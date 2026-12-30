@@ -1,0 +1,1233 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+type sqlDialect int
+
+const (
+	dialectSQLite sqlDialect = iota
+	dialectPostgres
+)
+
+// sqlStore implements Store using strictly portable standard SQL that works
+// identically on SQLite (WAL) and PostgreSQL.
+type sqlStore struct {
+	db      *sql.DB
+	dialect sqlDialect
+}
+
+func (s *sqlStore) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+func (s *sqlStore) rebind(query string) string {
+	if s.dialect != dialectPostgres {
+		return query
+	}
+	var b strings.Builder
+	b.Grow(len(query) + 16)
+	idx := 1
+	for i := 0; i < len(query); i++ {
+		if query[i] == '?' {
+			b.WriteByte('$')
+			b.WriteString(strconv.Itoa(idx))
+			idx++
+		} else {
+			b.WriteByte(query[i])
+		}
+	}
+	return b.String()
+}
+
+func (s *sqlStore) exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return s.db.ExecContext(ctx, s.rebind(query), args...)
+}
+
+func (s *sqlStore) query(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return s.db.QueryContext(ctx, s.rebind(query), args...)
+}
+
+func (s *sqlStore) queryRow(ctx context.Context, query string, args ...any) *sql.Row {
+	return s.db.QueryRowContext(ctx, s.rebind(query), args...)
+}
+
+func (s *sqlStore) migrate() error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS datasources (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL UNIQUE,
+			plugin TEXT NOT NULL,
+			kind TEXT NOT NULL,
+			config_json TEXT NOT NULL,
+			worker_labels_json TEXT NOT NULL DEFAULT '{}',
+			description TEXT NOT NULL DEFAULT '',
+			enabled INTEGER NOT NULL DEFAULT 1,
+			target_family TEXT NOT NULL DEFAULT '',
+			schedule_cron TEXT NOT NULL DEFAULT '',
+			calendar TEXT NOT NULL DEFAULT '',
+			max_concurrency INTEGER NOT NULL DEFAULT 0,
+			created_at BIGINT NOT NULL,
+			updated_at BIGINT NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS collections (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			description TEXT NOT NULL DEFAULT '',
+			source_id TEXT NOT NULL,
+			source_schema TEXT NOT NULL DEFAULT '',
+			source_table TEXT NOT NULL,
+			target_id TEXT NOT NULL DEFAULT '',
+			target_schema TEXT NOT NULL DEFAULT '',
+			target_table TEXT NOT NULL,
+			paused INTEGER NOT NULL DEFAULT 0,
+			retired_at BIGINT NOT NULL DEFAULT 0,
+			retired_by TEXT NOT NULL DEFAULT '',
+			write_mode TEXT NOT NULL DEFAULT 'overwrite',
+			schema_mode TEXT NOT NULL DEFAULT 'MANAGED',
+			split_pk TEXT NOT NULL DEFAULT '',
+			filter TEXT NOT NULL DEFAULT '',
+			parallelism INTEGER NOT NULL DEFAULT 1,
+			schedule_cron TEXT NOT NULL DEFAULT '',
+			calendar TEXT NOT NULL DEFAULT '',
+			timeout_sec INTEGER NOT NULL DEFAULT 0,
+			target_options_json TEXT NOT NULL DEFAULT '{}',
+			reader_overrides_json TEXT NOT NULL DEFAULT '{}',
+			writer_overrides_json TEXT NOT NULL DEFAULT '{}',
+			worker_labels_json TEXT NOT NULL DEFAULT '{}',
+			last_status TEXT NOT NULL DEFAULT '',
+			last_exec_id TEXT NOT NULL DEFAULT '',
+			last_biz_date TEXT NOT NULL DEFAULT '',
+			last_run_at BIGINT NOT NULL DEFAULT 0,
+			created_at BIGINT NOT NULL,
+			updated_at BIGINT NOT NULL,
+			UNIQUE(source_id, source_schema, source_table, target_id, target_schema)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_collections_source ON collections(source_id, retired_at);`,
+		`CREATE INDEX IF NOT EXISTS idx_collections_target ON collections(target_id, retired_at);`,
+		`CREATE TABLE IF NOT EXISTS jobs (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL UNIQUE,
+			description TEXT NOT NULL DEFAULT '',
+			reader_source_id TEXT NOT NULL DEFAULT '',
+			writer_source_id TEXT NOT NULL DEFAULT '',
+			reader_plugin TEXT NOT NULL DEFAULT '',
+			writer_plugin TEXT NOT NULL DEFAULT '',
+			config_json TEXT NOT NULL,
+			worker_labels_json TEXT NOT NULL DEFAULT '{}',
+			timeout_sec INTEGER NOT NULL DEFAULT 0,
+			created_at BIGINT NOT NULL,
+			updated_at BIGINT NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS executions (
+			id TEXT PRIMARY KEY,
+			job_id TEXT NOT NULL,
+			job_name TEXT NOT NULL,
+			collection_id TEXT NOT NULL DEFAULT '',
+			trigger_type TEXT NOT NULL DEFAULT 'manual',
+			biz_date TEXT NOT NULL DEFAULT '',
+			fillback_batch_id TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL,
+			worker_id TEXT NOT NULL DEFAULT '',
+			job_snapshot_json TEXT NOT NULL DEFAULT '{}',
+			definition_snapshot_json TEXT NOT NULL DEFAULT '{}',
+			exit_code INTEGER NOT NULL DEFAULT 0,
+			error_message TEXT NOT NULL DEFAULT '',
+			total_rows BIGINT NOT NULL DEFAULT 0,
+			failed_rows BIGINT NOT NULL DEFAULT 0,
+			total_bytes BIGINT NOT NULL DEFAULT 0,
+			splits_done BIGINT NOT NULL DEFAULT 0,
+			splits_total BIGINT NOT NULL DEFAULT 0,
+			rows_per_sec DOUBLE PRECISION NOT NULL DEFAULT 0,
+			mb_per_sec DOUBLE PRECISION NOT NULL DEFAULT 0,
+			last_log_seq BIGINT NOT NULL DEFAULT 0,
+			created_at BIGINT NOT NULL,
+			started_at BIGINT NOT NULL DEFAULT 0,
+			finished_at BIGINT NOT NULL DEFAULT 0
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_executions_job_created ON executions(job_id, created_at DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_executions_created ON executions(created_at DESC);`,
+		`CREATE TABLE IF NOT EXISTS execution_logs (
+			execution_id TEXT NOT NULL,
+			seq BIGINT NOT NULL,
+			stream TEXT NOT NULL,
+			data TEXT NOT NULL,
+			timestamp BIGINT NOT NULL,
+			PRIMARY KEY (execution_id, seq)
+		);`,
+		`CREATE TABLE IF NOT EXISTS fillback_batches (
+			id TEXT PRIMARY KEY,
+			submitter TEXT NOT NULL DEFAULT '',
+			dates_json TEXT NOT NULL DEFAULT '[]',
+			collection_ids_json TEXT NOT NULL DEFAULT '[]',
+			total_items INTEGER NOT NULL DEFAULT 0,
+			skipped_count INTEGER NOT NULL DEFAULT 0,
+			created_at BIGINT NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS fillback_items (
+			id TEXT PRIMARY KEY,
+			batch_id TEXT NOT NULL,
+			collection_id TEXT NOT NULL,
+			collection_name TEXT NOT NULL DEFAULT '',
+			biz_date TEXT NOT NULL,
+			status TEXT NOT NULL,
+			execution_id TEXT NOT NULL DEFAULT '',
+			skip_reason TEXT NOT NULL DEFAULT '',
+			error_message TEXT NOT NULL DEFAULT '',
+			created_at BIGINT NOT NULL,
+			started_at BIGINT NOT NULL DEFAULT 0,
+			finished_at BIGINT NOT NULL DEFAULT 0
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_fillback_items_batch ON fillback_items(batch_id, biz_date);`,
+		`CREATE INDEX IF NOT EXISTS idx_fillback_items_exec ON fillback_items(execution_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_fillback_items_status ON fillback_items(status, created_at);`,
+	}
+	for _, stmt := range stmts {
+		if _, err := s.db.Exec(stmt); err != nil {
+			return fmt.Errorf("migrate schema: %w", err)
+		}
+	}
+
+	// Idempotent column upgrades for pre-existing M1 databases.
+	alterColumns := []struct {
+		table string
+		col   string
+		def   string
+	}{
+		{"datasources", "enabled", "INTEGER NOT NULL DEFAULT 1"},
+		{"datasources", "target_family", "TEXT NOT NULL DEFAULT ''"},
+		{"datasources", "schedule_cron", "TEXT NOT NULL DEFAULT ''"},
+		{"datasources", "calendar", "TEXT NOT NULL DEFAULT ''"},
+		{"datasources", "max_concurrency", "INTEGER NOT NULL DEFAULT 0"},
+		{"executions", "collection_id", "TEXT NOT NULL DEFAULT ''"},
+		{"executions", "trigger_type", "TEXT NOT NULL DEFAULT 'manual'"},
+		{"executions", "biz_date", "TEXT NOT NULL DEFAULT ''"},
+		{"executions", "fillback_batch_id", "TEXT NOT NULL DEFAULT ''"},
+		{"executions", "definition_snapshot_json", "TEXT NOT NULL DEFAULT '{}'"},
+	}
+	for _, ac := range alterColumns {
+		has, err := s.hasColumn(ac.table, ac.col)
+		if err != nil {
+			return fmt.Errorf("check column %s.%s: %w", ac.table, ac.col, err)
+		}
+		if !has {
+			q := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", ac.table, ac.col, ac.def)
+			if _, err := s.db.Exec(q); err != nil {
+				return fmt.Errorf("add column %s.%s: %w", ac.table, ac.col, err)
+			}
+		}
+	}
+
+	postIndexes := []string{
+		`CREATE INDEX IF NOT EXISTS idx_executions_collection_created ON executions(collection_id, created_at DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_executions_collection_bizdate ON executions(collection_id, biz_date, status);`,
+	}
+	for _, stmt := range postIndexes {
+		if _, err := s.db.Exec(stmt); err != nil {
+			return fmt.Errorf("create index: %w", err)
+		}
+	}
+	return nil
+}
+
+func (s *sqlStore) hasColumn(table, col string) (bool, error) {
+	if s.dialect == dialectPostgres {
+		var count int
+		err := s.db.QueryRow(
+			`SELECT COUNT(*) FROM information_schema.columns WHERE table_name = $1 AND column_name = $2`,
+			table, col,
+		).Scan(&count)
+		return count > 0, err
+	}
+	rows, err := s.db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if strings.EqualFold(name, col) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+// --- DataSources ---
+
+const dataSourceSelectCols = `id, name, plugin, kind, config_json, worker_labels_json, description,
+	enabled, target_family, schedule_cron, calendar, max_concurrency, created_at, updated_at`
+
+func (s *sqlStore) ListDataSources(ctx context.Context) ([]DataSource, error) {
+	rows, err := s.query(ctx, `SELECT `+dataSourceSelectCols+` FROM datasources ORDER BY updated_at DESC, name ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []DataSource{}
+	for rows.Next() {
+		ds, err := scanDataSource(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *ds)
+	}
+	return out, rows.Err()
+}
+
+func (s *sqlStore) GetDataSource(ctx context.Context, id string) (*DataSource, error) {
+	row := s.queryRow(ctx, `SELECT `+dataSourceSelectCols+` FROM datasources WHERE id = ?`, id)
+	ds, err := scanDataSource(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return ds, err
+}
+
+func (s *sqlStore) CreateDataSource(ctx context.Context, ds *DataSource) error {
+	labelsJSON, err := marshalLabels(ds.WorkerLabels)
+	if err != nil {
+		return err
+	}
+	cfgJSON := normalizeJSON(ds.Config)
+	_, err = s.exec(ctx, `
+		INSERT INTO datasources (
+			id, name, plugin, kind, config_json, worker_labels_json, description,
+			enabled, target_family, schedule_cron, calendar, max_concurrency, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, ds.ID, ds.Name, ds.Plugin, ds.Kind, cfgJSON, labelsJSON, ds.Description,
+		boolToInt(ds.Enabled), ds.TargetFamily, ds.ScheduleCron, ds.Calendar, ds.MaxConcurrency,
+		ds.CreatedAt, ds.UpdatedAt)
+	return err
+}
+
+func (s *sqlStore) UpdateDataSource(ctx context.Context, ds *DataSource) error {
+	labelsJSON, err := marshalLabels(ds.WorkerLabels)
+	if err != nil {
+		return err
+	}
+	cfgJSON := normalizeJSON(ds.Config)
+	res, err := s.exec(ctx, `
+		UPDATE datasources
+		SET name = ?, plugin = ?, kind = ?, config_json = ?, worker_labels_json = ?, description = ?,
+		    enabled = ?, target_family = ?, schedule_cron = ?, calendar = ?, max_concurrency = ?, updated_at = ?
+		WHERE id = ?
+	`, ds.Name, ds.Plugin, ds.Kind, cfgJSON, labelsJSON, ds.Description,
+		boolToInt(ds.Enabled), ds.TargetFamily, ds.ScheduleCron, ds.Calendar, ds.MaxConcurrency,
+		ds.UpdatedAt, ds.ID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *sqlStore) DeleteDataSource(ctx context.Context, id string) error {
+	res, err := s.exec(ctx, `DELETE FROM datasources WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// --- Collections ---
+
+const collectionSelectJoined = `
+	SELECT c.id, c.name, c.description, c.source_id, c.source_schema, c.source_table,
+	       c.target_id, c.target_schema, c.target_table, c.paused, c.retired_at, c.retired_by,
+	       c.write_mode, c.schema_mode, c.split_pk, c.filter, c.parallelism,
+	       c.schedule_cron, c.calendar, c.timeout_sec,
+	       c.target_options_json, c.reader_overrides_json, c.writer_overrides_json, c.worker_labels_json,
+	       c.last_status, c.last_exec_id, c.last_biz_date, c.last_run_at, c.created_at, c.updated_at,
+	       COALESCE(src.name, ''), COALESCE(src.plugin, ''), COALESCE(src.enabled, 1),
+	       COALESCE(dst.name, ''), COALESCE(dst.plugin, ''), COALESCE(dst.target_family, ''), COALESCE(dst.enabled, 1)
+	FROM collections c
+	LEFT JOIN datasources src ON src.id = c.source_id
+	LEFT JOIN datasources dst ON dst.id = c.target_id
+`
+
+func (s *sqlStore) ListCollections(ctx context.Context, filter CollectionFilter) ([]Collection, error) {
+	scope := strings.ToLower(strings.TrimSpace(filter.Scope))
+	if scope == "" {
+		scope = ScopeActive
+	}
+
+	var conds []string
+	var args []any
+
+	switch scope {
+	case ScopeActive:
+		conds = append(conds, "c.retired_at = 0")
+	case ScopePaused:
+		conds = append(conds, "c.retired_at = 0 AND (c.paused = 1 OR COALESCE(src.enabled, 1) = 0 OR (c.target_id <> '' AND COALESCE(dst.enabled, 1) = 0))")
+	case ScopeRetired:
+		conds = append(conds, "c.retired_at > 0")
+	case ScopeAll:
+		// no retired filter
+	default:
+		conds = append(conds, "c.retired_at = 0")
+	}
+
+	if v := strings.TrimSpace(filter.SourceID); v != "" {
+		conds = append(conds, "c.source_id = ?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(filter.TargetID); v != "" {
+		conds = append(conds, "c.target_id = ?")
+		args = append(args, v)
+	}
+	if q := strings.ToLower(strings.TrimSpace(filter.Query)); q != "" {
+		like := "%" + q + "%"
+		conds = append(conds, "(LOWER(c.name) LIKE ? OR LOWER(c.source_table) LIKE ? OR LOWER(c.target_table) LIKE ? OR LOWER(c.source_schema) LIKE ? OR LOWER(c.target_schema) LIKE ?)")
+		args = append(args, like, like, like, like, like)
+	}
+
+	query := collectionSelectJoined
+	if len(conds) > 0 {
+		query += " WHERE " + strings.Join(conds, " AND ")
+	}
+	query += " ORDER BY c.updated_at DESC, c.name ASC"
+
+	rows, err := s.query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []Collection{}
+	for rows.Next() {
+		col, err := scanCollection(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *col)
+	}
+	return out, rows.Err()
+}
+
+func (s *sqlStore) GetCollection(ctx context.Context, id string) (*Collection, error) {
+	row := s.queryRow(ctx, collectionSelectJoined+` WHERE c.id = ?`, id)
+	col, err := scanCollection(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return col, err
+}
+
+func (s *sqlStore) GetCollectionByRoute(ctx context.Context, sourceID, sourceSchema, sourceTable, targetID, targetSchema string) (*Collection, error) {
+	row := s.queryRow(ctx, collectionSelectJoined+`
+		WHERE c.source_id = ? AND c.source_schema = ? AND c.source_table = ? AND c.target_id = ? AND c.target_schema = ?
+	`, sourceID, sourceSchema, sourceTable, targetID, targetSchema)
+	col, err := scanCollection(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return col, err
+}
+
+func (s *sqlStore) ListCollectionsByRoutePrefix(ctx context.Context, sourceID, sourceSchema, targetID, targetSchema string) ([]Collection, error) {
+	rows, err := s.query(ctx, collectionSelectJoined+`
+		WHERE c.source_id = ? AND c.source_schema = ? AND c.target_id = ? AND c.target_schema = ?
+		ORDER BY c.source_table ASC
+	`, sourceID, sourceSchema, targetID, targetSchema)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []Collection{}
+	for rows.Next() {
+		col, err := scanCollection(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *col)
+	}
+	return out, rows.Err()
+}
+
+func (s *sqlStore) CreateCollection(ctx context.Context, col *Collection) error {
+	if existing, err := s.GetCollectionByRoute(ctx, col.SourceID, col.SourceSchema, col.SourceTable, col.TargetID, col.TargetSchema); err == nil && existing != nil {
+		return fmt.Errorf("%w: existing id=%s retired=%v", ErrRouteExists, existing.ID, existing.RetiredAt > 0)
+	} else if err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+
+	labelsJSON, err := marshalLabels(col.WorkerLabels)
+	if err != nil {
+		return err
+	}
+	_, err = s.exec(ctx, `
+		INSERT INTO collections (
+			id, name, description, source_id, source_schema, source_table,
+			target_id, target_schema, target_table, paused, retired_at, retired_by,
+			write_mode, schema_mode, split_pk, filter, parallelism,
+			schedule_cron, calendar, timeout_sec,
+			target_options_json, reader_overrides_json, writer_overrides_json, worker_labels_json,
+			last_status, last_exec_id, last_biz_date, last_run_at, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, col.ID, col.Name, col.Description, col.SourceID, col.SourceSchema, col.SourceTable,
+		col.TargetID, col.TargetSchema, col.TargetTable, boolToInt(col.Paused), col.RetiredAt, col.RetiredBy,
+		col.WriteMode, col.SchemaMode, col.SplitPK, col.Filter, col.Parallelism,
+		col.ScheduleCron, col.Calendar, col.TimeoutSec,
+		normalizeJSON(col.TargetOptions), normalizeJSON(col.ReaderOverrides), normalizeJSON(col.WriterOverrides), labelsJSON,
+		col.LastStatus, col.LastExecID, col.LastBizDate, col.LastRunAt, col.CreatedAt, col.UpdatedAt)
+	if err != nil && isUniqueViolation(err) {
+		return ErrRouteExists
+	}
+	return err
+}
+
+func (s *sqlStore) UpdateCollection(ctx context.Context, col *Collection) error {
+	labelsJSON, err := marshalLabels(col.WorkerLabels)
+	if err != nil {
+		return err
+	}
+	res, err := s.exec(ctx, `
+		UPDATE collections
+		SET name = ?, description = ?, target_table = ?,
+		    write_mode = ?, schema_mode = ?, split_pk = ?, filter = ?, parallelism = ?,
+		    schedule_cron = ?, calendar = ?, timeout_sec = ?,
+		    target_options_json = ?, reader_overrides_json = ?, writer_overrides_json = ?,
+		    worker_labels_json = ?, updated_at = ?
+		WHERE id = ?
+	`, col.Name, col.Description, col.TargetTable,
+		col.WriteMode, col.SchemaMode, col.SplitPK, col.Filter, col.Parallelism,
+		col.ScheduleCron, col.Calendar, col.TimeoutSec,
+		normalizeJSON(col.TargetOptions), normalizeJSON(col.ReaderOverrides), normalizeJSON(col.WriterOverrides),
+		labelsJSON, col.UpdatedAt, col.ID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *sqlStore) SetCollectionRetired(ctx context.Context, id string, retiredAt int64, retiredBy string, updatedAt int64) error {
+	res, err := s.exec(ctx, `
+		UPDATE collections
+		SET retired_at = ?, retired_by = ?, updated_at = ?
+		WHERE id = ?
+	`, retiredAt, retiredBy, updatedAt, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *sqlStore) SetCollectionPaused(ctx context.Context, id string, paused bool, updatedAt int64) error {
+	res, err := s.exec(ctx, `
+		UPDATE collections
+		SET paused = ?, updated_at = ?
+		WHERE id = ?
+	`, boolToInt(paused), updatedAt, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *sqlStore) UpdateCollectionLastRun(ctx context.Context, id, status, execID, bizDate string, runAt int64) error {
+	_, err := s.exec(ctx, `
+		UPDATE collections
+		SET last_status = ?, last_exec_id = ?, last_biz_date = ?, last_run_at = ?
+		WHERE id = ?
+	`, status, execID, bizDate, runAt, id)
+	return err
+}
+
+// --- Jobs ---
+
+func (s *sqlStore) ListJobs(ctx context.Context) ([]Job, error) {
+	rows, err := s.query(ctx, `
+		SELECT id, name, description, reader_source_id, writer_source_id, reader_plugin, writer_plugin,
+		       config_json, worker_labels_json, timeout_sec, created_at, updated_at
+		FROM jobs
+		ORDER BY updated_at DESC, name ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []Job{}
+	for rows.Next() {
+		j, err := scanJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *j)
+	}
+	return out, rows.Err()
+}
+
+func (s *sqlStore) GetJob(ctx context.Context, id string) (*Job, error) {
+	row := s.queryRow(ctx, `
+		SELECT id, name, description, reader_source_id, writer_source_id, reader_plugin, writer_plugin,
+		       config_json, worker_labels_json, timeout_sec, created_at, updated_at
+		FROM jobs WHERE id = ?
+	`, id)
+	j, err := scanJob(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return j, err
+}
+
+func (s *sqlStore) CreateJob(ctx context.Context, job *Job) error {
+	labelsJSON, err := marshalLabels(job.WorkerLabels)
+	if err != nil {
+		return err
+	}
+	cfgJSON := normalizeJSON(job.Config)
+	_, err = s.exec(ctx, `
+		INSERT INTO jobs (id, name, description, reader_source_id, writer_source_id, reader_plugin, writer_plugin,
+		                  config_json, worker_labels_json, timeout_sec, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, job.ID, job.Name, job.Description, job.ReaderSourceID, job.WriterSourceID, job.ReaderPlugin, job.WriterPlugin,
+		cfgJSON, labelsJSON, job.TimeoutSec, job.CreatedAt, job.UpdatedAt)
+	return err
+}
+
+func (s *sqlStore) UpdateJob(ctx context.Context, job *Job) error {
+	labelsJSON, err := marshalLabels(job.WorkerLabels)
+	if err != nil {
+		return err
+	}
+	cfgJSON := normalizeJSON(job.Config)
+	res, err := s.exec(ctx, `
+		UPDATE jobs
+		SET name = ?, description = ?, reader_source_id = ?, writer_source_id = ?,
+		    reader_plugin = ?, writer_plugin = ?, config_json = ?, worker_labels_json = ?,
+		    timeout_sec = ?, updated_at = ?
+		WHERE id = ?
+	`, job.Name, job.Description, job.ReaderSourceID, job.WriterSourceID,
+		job.ReaderPlugin, job.WriterPlugin, cfgJSON, labelsJSON,
+		job.TimeoutSec, job.UpdatedAt, job.ID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *sqlStore) DeleteJob(ctx context.Context, id string) error {
+	res, err := s.exec(ctx, `DELETE FROM jobs WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// --- Executions ---
+
+const executionSelectCols = `
+	id, job_id, job_name, collection_id, trigger_type, biz_date, fillback_batch_id,
+	status, worker_id, job_snapshot_json, definition_snapshot_json, exit_code, error_message,
+	total_rows, failed_rows, total_bytes, splits_done, splits_total, rows_per_sec, mb_per_sec,
+	last_log_seq, created_at, started_at, finished_at
+`
+
+func (s *sqlStore) ListExecutions(ctx context.Context, jobID string, limit int) ([]Execution, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if strings.TrimSpace(jobID) != "" {
+		rows, err = s.query(ctx, `SELECT `+executionSelectCols+` FROM executions WHERE job_id = ? ORDER BY created_at DESC LIMIT ?`, jobID, limit)
+	} else {
+		rows, err = s.query(ctx, `SELECT `+executionSelectCols+` FROM executions ORDER BY created_at DESC LIMIT ?`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []Execution{}
+	for rows.Next() {
+		ex, err := scanExecution(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *ex)
+	}
+	return out, rows.Err()
+}
+
+func (s *sqlStore) ListExecutionsByCollection(ctx context.Context, collectionID string, limit int) ([]Execution, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := s.query(ctx, `SELECT `+executionSelectCols+` FROM executions WHERE collection_id = ? ORDER BY created_at DESC LIMIT ?`, collectionID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []Execution{}
+	for rows.Next() {
+		ex, err := scanExecution(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *ex)
+	}
+	return out, rows.Err()
+}
+
+func (s *sqlStore) GetExecution(ctx context.Context, id string) (*Execution, error) {
+	row := s.queryRow(ctx, `SELECT `+executionSelectCols+` FROM executions WHERE id = ?`, id)
+	ex, err := scanExecution(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return ex, err
+}
+
+func (s *sqlStore) CreateExecution(ctx context.Context, ex *Execution) error {
+	snapJSON := normalizeJSON(ex.JobSnapshot)
+	defSnapJSON := normalizeJSON(ex.DefinitionSnapshot)
+	triggerType := strings.TrimSpace(ex.TriggerType)
+	if triggerType == "" {
+		triggerType = TriggerManual
+	}
+	_, err := s.exec(ctx, `
+		INSERT INTO executions (
+			id, job_id, job_name, collection_id, trigger_type, biz_date, fillback_batch_id,
+			status, worker_id, job_snapshot_json, definition_snapshot_json, exit_code, error_message,
+			total_rows, failed_rows, total_bytes, splits_done, splits_total, rows_per_sec, mb_per_sec,
+			last_log_seq, created_at, started_at, finished_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, ex.ID, ex.JobID, ex.JobName, ex.CollectionID, triggerType, ex.BizDate, ex.FillbackBatchID,
+		ex.Status, ex.WorkerID, snapJSON, defSnapJSON, ex.ExitCode, ex.ErrorMessage,
+		ex.TotalRows, ex.FailedRows, ex.TotalBytes, ex.SplitsDone, ex.SplitsTotal, ex.RowsPerSec, ex.MBPerSec,
+		ex.LastLogSeq, ex.CreatedAt, ex.StartedAt, ex.FinishedAt)
+	return err
+}
+
+func (s *sqlStore) UpdateExecution(ctx context.Context, ex *Execution) error {
+	res, err := s.exec(ctx, `
+		UPDATE executions
+		SET status = ?, worker_id = ?, exit_code = ?, error_message = ?,
+		    total_rows = ?, failed_rows = ?, total_bytes = ?, splits_done = ?, splits_total = ?,
+		    rows_per_sec = ?, mb_per_sec = ?, last_log_seq = ?, started_at = ?, finished_at = ?
+		WHERE id = ?
+	`, ex.Status, ex.WorkerID, ex.ExitCode, ex.ErrorMessage,
+		ex.TotalRows, ex.FailedRows, ex.TotalBytes, ex.SplitsDone, ex.SplitsTotal,
+		ex.RowsPerSec, ex.MBPerSec, ex.LastLogSeq, ex.StartedAt, ex.FinishedAt, ex.ID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *sqlStore) ListCollectedDates(ctx context.Context, collectionID string, dates []string) ([]CollectedDate, error) {
+	if len(dates) == 0 {
+		rows, err := s.query(ctx, `
+			SELECT biz_date, MAX(CASE WHEN finished_at > 0 THEN finished_at ELSE created_at END)
+			FROM executions
+			WHERE collection_id = ? AND status = 'succeeded' AND biz_date <> ''
+			GROUP BY biz_date
+			ORDER BY biz_date DESC
+		`, collectionID)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		out := []CollectedDate{}
+		for rows.Next() {
+			var cd CollectedDate
+			if err := rows.Scan(&cd.BizDate, &cd.LastSuccessAt); err != nil {
+				return nil, err
+			}
+			out = append(out, cd)
+		}
+		return out, rows.Err()
+	}
+
+	placeholders := make([]string, len(dates))
+	args := make([]any, 0, len(dates)+1)
+	args = append(args, collectionID)
+	for i, d := range dates {
+		placeholders[i] = "?"
+		args = append(args, d)
+	}
+	rows, err := s.query(ctx, `
+		SELECT biz_date, MAX(CASE WHEN finished_at > 0 THEN finished_at ELSE created_at END)
+		FROM executions
+		WHERE collection_id = ? AND status = 'succeeded' AND biz_date IN (`+strings.Join(placeholders, ",")+`)
+		GROUP BY biz_date
+		ORDER BY biz_date ASC
+	`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []CollectedDate{}
+	for rows.Next() {
+		var cd CollectedDate
+		if err := rows.Scan(&cd.BizDate, &cd.LastSuccessAt); err != nil {
+			return nil, err
+		}
+		out = append(out, cd)
+	}
+	return out, rows.Err()
+}
+
+// --- Execution Logs ---
+
+func (s *sqlStore) AppendLog(ctx context.Context, entry LogEntry) error {
+	_, err := s.exec(ctx, `
+		INSERT INTO execution_logs (execution_id, seq, stream, data, timestamp)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT (execution_id, seq) DO NOTHING
+	`, entry.ExecutionID, entry.Seq, entry.Stream, entry.Data, entry.Timestamp)
+	if err != nil {
+		return err
+	}
+	_, err = s.exec(ctx, `
+		UPDATE executions
+		SET last_log_seq = CASE WHEN last_log_seq < ? THEN ? ELSE last_log_seq END
+		WHERE id = ?
+	`, entry.Seq, entry.Seq, entry.ExecutionID)
+	return err
+}
+
+func (s *sqlStore) ListLogs(ctx context.Context, executionID string, afterSeq int64, limit int) ([]LogEntry, error) {
+	if limit <= 0 || limit > 5000 {
+		limit = 1000
+	}
+	rows, err := s.query(ctx, `
+		SELECT execution_id, seq, stream, data, timestamp
+		FROM execution_logs
+		WHERE execution_id = ? AND seq > ?
+		ORDER BY seq ASC
+		LIMIT ?
+	`, executionID, afterSeq, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []LogEntry{}
+	for rows.Next() {
+		var e LogEntry
+		if err := rows.Scan(&e.ExecutionID, &e.Seq, &e.Stream, &e.Data, &e.Timestamp); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// --- Fillback ---
+
+func (s *sqlStore) CreateFillbackBatch(ctx context.Context, batch *FillbackBatch, items []FillbackItem) error {
+	datesJSON, err := marshalStringSlice(batch.Dates)
+	if err != nil {
+		return err
+	}
+	colIDsJSON, err := marshalStringSlice(batch.CollectionIDs)
+	if err != nil {
+		return err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, s.rebind(`
+		INSERT INTO fillback_batches (id, submitter, dates_json, collection_ids_json, total_items, skipped_count, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`), batch.ID, batch.Submitter, datesJSON, colIDsJSON, batch.TotalItems, batch.SkippedCount, batch.CreatedAt); err != nil {
+		return err
+	}
+
+	insertItemSQL := s.rebind(`
+		INSERT INTO fillback_items (
+			id, batch_id, collection_id, collection_name, biz_date, status,
+			execution_id, skip_reason, error_message, created_at, started_at, finished_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`)
+	for _, it := range items {
+		if _, err := tx.ExecContext(ctx, insertItemSQL,
+			it.ID, it.BatchID, it.CollectionID, it.CollectionName, it.BizDate, it.Status,
+			it.ExecutionID, it.SkipReason, it.ErrorMessage, it.CreatedAt, it.StartedAt, it.FinishedAt,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *sqlStore) ListFillbackBatches(ctx context.Context, collectionID string, limit int) ([]FillbackBatch, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if strings.TrimSpace(collectionID) != "" {
+		rows, err = s.query(ctx, `
+			SELECT DISTINCT b.id, b.submitter, b.dates_json, b.collection_ids_json, b.total_items, b.skipped_count, b.created_at
+			FROM fillback_batches b
+			JOIN fillback_items i ON i.batch_id = b.id
+			WHERE i.collection_id = ?
+			ORDER BY b.created_at DESC
+			LIMIT ?
+		`, collectionID, limit)
+	} else {
+		rows, err = s.query(ctx, `
+			SELECT id, submitter, dates_json, collection_ids_json, total_items, skipped_count, created_at
+			FROM fillback_batches
+			ORDER BY created_at DESC
+			LIMIT ?
+		`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []FillbackBatch{}
+	for rows.Next() {
+		b, err := scanFillbackBatch(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *b)
+	}
+	return out, rows.Err()
+}
+
+func (s *sqlStore) GetFillbackBatch(ctx context.Context, batchID string) (*FillbackBatch, error) {
+	row := s.queryRow(ctx, `
+		SELECT id, submitter, dates_json, collection_ids_json, total_items, skipped_count, created_at
+		FROM fillback_batches
+		WHERE id = ?
+	`, batchID)
+	b, err := scanFillbackBatch(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return b, err
+}
+
+func (s *sqlStore) ListFillbackItems(ctx context.Context, batchID string) ([]FillbackItem, error) {
+	rows, err := s.query(ctx, `
+		SELECT id, batch_id, collection_id, collection_name, biz_date, status,
+		       execution_id, skip_reason, error_message, created_at, started_at, finished_at
+		FROM fillback_items
+		WHERE batch_id = ?
+		ORDER BY collection_id ASC, biz_date ASC
+	`, batchID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []FillbackItem{}
+	for rows.Next() {
+		it, err := scanFillbackItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *it)
+	}
+	return out, rows.Err()
+}
+
+func (s *sqlStore) ListPendingFillbackItems(ctx context.Context, limit int) ([]FillbackItem, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.query(ctx, `
+		SELECT id, batch_id, collection_id, collection_name, biz_date, status,
+		       execution_id, skip_reason, error_message, created_at, started_at, finished_at
+		FROM fillback_items
+		WHERE status = ?
+		ORDER BY created_at ASC, biz_date ASC
+		LIMIT ?
+	`, FillbackStatusPending, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []FillbackItem{}
+	for rows.Next() {
+		it, err := scanFillbackItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *it)
+	}
+	return out, rows.Err()
+}
+
+func (s *sqlStore) UpdateFillbackItem(ctx context.Context, item *FillbackItem) error {
+	res, err := s.exec(ctx, `
+		UPDATE fillback_items
+		SET status = ?, execution_id = ?, skip_reason = ?, error_message = ?, started_at = ?, finished_at = ?
+		WHERE id = ?
+	`, item.Status, item.ExecutionID, item.SkipReason, item.ErrorMessage, item.StartedAt, item.FinishedAt, item.ID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *sqlStore) UpdateFillbackItemByExecution(ctx context.Context, execID, status, errMsg string, startedAt, finishedAt int64) error {
+	if strings.TrimSpace(execID) == "" {
+		return nil
+	}
+	_, err := s.exec(ctx, `
+		UPDATE fillback_items
+		SET status = ?, error_message = ?,
+		    started_at = CASE WHEN started_at = 0 AND ? > 0 THEN ? ELSE started_at END,
+		    finished_at = CASE WHEN ? > 0 THEN ? ELSE finished_at END
+		WHERE execution_id = ?
+	`, status, errMsg, startedAt, startedAt, finishedAt, finishedAt, execID)
+	return err
+}
+
+// --- Scan & encoding helpers ---
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanDataSource(r rowScanner) (*DataSource, error) {
+	var (
+		ds         DataSource
+		cfgText    string
+		labelsText string
+		enabledInt int
+	)
+	if err := r.Scan(
+		&ds.ID, &ds.Name, &ds.Plugin, &ds.Kind, &cfgText, &labelsText, &ds.Description,
+		&enabledInt, &ds.TargetFamily, &ds.ScheduleCron, &ds.Calendar, &ds.MaxConcurrency,
+		&ds.CreatedAt, &ds.UpdatedAt,
+	); err != nil {
+		return nil, err
+	}
+	ds.Config = json.RawMessage(cfgText)
+	ds.WorkerLabels = unmarshalLabels(labelsText)
+	ds.Enabled = enabledInt != 0
+	return &ds, nil
+}
+
+func scanCollection(r rowScanner) (*Collection, error) {
+	var (
+		c              Collection
+		pausedInt      int
+		srcEnabledInt  int
+		dstEnabledInt  int
+		targetOptsText string
+		readerOvrText  string
+		writerOvrText  string
+		labelsText     string
+	)
+	if err := r.Scan(
+		&c.ID, &c.Name, &c.Description, &c.SourceID, &c.SourceSchema, &c.SourceTable,
+		&c.TargetID, &c.TargetSchema, &c.TargetTable, &pausedInt, &c.RetiredAt, &c.RetiredBy,
+		&c.WriteMode, &c.SchemaMode, &c.SplitPK, &c.Filter, &c.Parallelism,
+		&c.ScheduleCron, &c.Calendar, &c.TimeoutSec,
+		&targetOptsText, &readerOvrText, &writerOvrText, &labelsText,
+		&c.LastStatus, &c.LastExecID, &c.LastBizDate, &c.LastRunAt, &c.CreatedAt, &c.UpdatedAt,
+		&c.SourceName, &c.SourcePlugin, &srcEnabledInt,
+		&c.TargetName, &c.TargetPlugin, &c.TargetFamily, &dstEnabledInt,
+	); err != nil {
+		return nil, err
+	}
+	c.Paused = pausedInt != 0
+	c.SourceEnabled = srcEnabledInt != 0
+	c.TargetEnabled = dstEnabledInt != 0
+	c.TargetOptions = json.RawMessage(targetOptsText)
+	c.ReaderOverrides = json.RawMessage(readerOvrText)
+	c.WriterOverrides = json.RawMessage(writerOvrText)
+	c.WorkerLabels = unmarshalLabels(labelsText)
+	return &c, nil
+}
+
+func scanJob(r rowScanner) (*Job, error) {
+	var (
+		j          Job
+		cfgText    string
+		labelsText string
+	)
+	if err := r.Scan(&j.ID, &j.Name, &j.Description, &j.ReaderSourceID, &j.WriterSourceID, &j.ReaderPlugin, &j.WriterPlugin,
+		&cfgText, &labelsText, &j.TimeoutSec, &j.CreatedAt, &j.UpdatedAt); err != nil {
+		return nil, err
+	}
+	j.Config = json.RawMessage(cfgText)
+	j.WorkerLabels = unmarshalLabels(labelsText)
+	return &j, nil
+}
+
+func scanExecution(r rowScanner) (*Execution, error) {
+	var (
+		ex          Execution
+		snapText    string
+		defSnapText string
+	)
+	if err := r.Scan(
+		&ex.ID, &ex.JobID, &ex.JobName, &ex.CollectionID, &ex.TriggerType, &ex.BizDate, &ex.FillbackBatchID,
+		&ex.Status, &ex.WorkerID, &snapText, &defSnapText, &ex.ExitCode, &ex.ErrorMessage,
+		&ex.TotalRows, &ex.FailedRows, &ex.TotalBytes, &ex.SplitsDone, &ex.SplitsTotal, &ex.RowsPerSec, &ex.MBPerSec,
+		&ex.LastLogSeq, &ex.CreatedAt, &ex.StartedAt, &ex.FinishedAt,
+	); err != nil {
+		return nil, err
+	}
+	ex.JobSnapshot = json.RawMessage(snapText)
+	ex.DefinitionSnapshot = json.RawMessage(defSnapText)
+	return &ex, nil
+}
+
+func scanFillbackBatch(r rowScanner) (*FillbackBatch, error) {
+	var (
+		b          FillbackBatch
+		datesText  string
+		colIDsText string
+	)
+	if err := r.Scan(&b.ID, &b.Submitter, &datesText, &colIDsText, &b.TotalItems, &b.SkippedCount, &b.CreatedAt); err != nil {
+		return nil, err
+	}
+	b.Dates = unmarshalStringSlice(datesText)
+	b.CollectionIDs = unmarshalStringSlice(colIDsText)
+	return &b, nil
+}
+
+func scanFillbackItem(r rowScanner) (*FillbackItem, error) {
+	var it FillbackItem
+	if err := r.Scan(
+		&it.ID, &it.BatchID, &it.CollectionID, &it.CollectionName, &it.BizDate, &it.Status,
+		&it.ExecutionID, &it.SkipReason, &it.ErrorMessage, &it.CreatedAt, &it.StartedAt, &it.FinishedAt,
+	); err != nil {
+		return nil, err
+	}
+	return &it, nil
+}
+
+func boolToInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+func normalizeJSON(raw json.RawMessage) string {
+	s := strings.TrimSpace(string(raw))
+	if s == "" {
+		return "{}"
+	}
+	return s
+}
+
+func marshalLabels(m map[string]string) (string, error) {
+	if len(m) == 0 {
+		return "{}", nil
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func unmarshalLabels(s string) map[string]string {
+	if strings.TrimSpace(s) == "" || s == "{}" {
+		return map[string]string{}
+	}
+	out := map[string]string{}
+	_ = json.Unmarshal([]byte(s), &out)
+	return out
+}
+
+func marshalStringSlice(items []string) (string, error) {
+	if len(items) == 0 {
+		return "[]", nil
+	}
+	b, err := json.Marshal(items)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func unmarshalStringSlice(s string) []string {
+	if strings.TrimSpace(s) == "" || s == "[]" {
+		return []string{}
+	}
+	out := []string{}
+	_ = json.Unmarshal([]byte(s), &out)
+	return out
+}
+
+func isUniqueViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique constraint") ||
+		strings.Contains(msg, "duplicate key") ||
+		strings.Contains(msg, "23505")
+}

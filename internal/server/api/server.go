@@ -64,12 +64,35 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/plugins", s.handleListPlugins)
 	s.mux.HandleFunc("GET /api/v1/workers", s.handleListWorkers)
 
-	// Data sources.
+	// Data sources (readers & target endpoints).
 	s.mux.HandleFunc("GET /api/v1/datasources", s.handleListDataSources)
 	s.mux.HandleFunc("POST /api/v1/datasources", s.handleCreateDataSource)
 	s.mux.HandleFunc("GET /api/v1/datasources/{id}", s.handleGetDataSource)
 	s.mux.HandleFunc("PUT /api/v1/datasources/{id}", s.handleUpdateDataSource)
 	s.mux.HandleFunc("DELETE /api/v1/datasources/{id}", s.handleDeleteDataSource)
+	s.mux.HandleFunc("POST /api/v1/datasources/{id}/enable", s.handleSetDataSourceEnabled(true))
+	s.mux.HandleFunc("POST /api/v1/datasources/{id}/disable", s.handleSetDataSourceEnabled(false))
+	s.mux.HandleFunc("POST /api/v1/datasources/{id}/collectable-tables", s.handleCollectableTables)
+
+	// Collection definitions & route lifecycle.
+	s.mux.HandleFunc("GET /api/v1/collections", s.handleListCollections)
+	s.mux.HandleFunc("POST /api/v1/collections", s.handleCreateCollection)
+	s.mux.HandleFunc("GET /api/v1/collections/{id}", s.handleGetCollection)
+	s.mux.HandleFunc("PUT /api/v1/collections/{id}", s.handleUpdateCollection)
+	s.mux.HandleFunc("POST /api/v1/collections/{id}/retire", s.handleRetireCollection)
+	s.mux.HandleFunc("POST /api/v1/collections/{id}/restore", s.handleRestoreCollection)
+	s.mux.HandleFunc("POST /api/v1/collections/{id}/pause", s.handleSetCollectionPaused(true))
+	s.mux.HandleFunc("POST /api/v1/collections/{id}/resume", s.handleSetCollectionPaused(false))
+	s.mux.HandleFunc("GET /api/v1/collections/{id}/job-preview", s.handlePreviewCollectionJob)
+	s.mux.HandleFunc("POST /api/v1/collections/{id}/run", s.handleRunCollection)
+	s.mux.HandleFunc("GET /api/v1/collections/{id}/executions", s.handleListCollectionExecutions)
+	s.mux.HandleFunc("GET /api/v1/collections/{id}/collected-dates", s.handleListCollectedDates)
+
+	// Fillback (backfill) batches.
+	s.mux.HandleFunc("POST /api/v1/fillbacks", s.handleSubmitFillback)
+	s.mux.HandleFunc("GET /api/v1/fillbacks", s.handleListFillbacks)
+	s.mux.HandleFunc("GET /api/v1/fillbacks/{id}", s.handleGetFillback)
+	s.mux.HandleFunc("POST /api/v1/fillbacks/{id}/cancel", s.handleCancelFillback)
 
 	// Control-plane metadata introspection (local or remote worker proxy).
 	s.mux.HandleFunc("POST /api/v1/inspect/{action}", s.handleInspect)
@@ -143,16 +166,32 @@ func (s *Server) handleGetDataSource(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateDataSource(w http.ResponseWriter, r *http.Request) {
-	var req store.DataSource
-	if err := decodeJSON(r, &req); err != nil {
+	var body struct {
+		store.DataSource
+		Enabled *bool `json:"enabled"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	req := body.DataSource
+	req.Enabled = true
+	if body.Enabled != nil {
+		req.Enabled = *body.Enabled
+	}
 	req.Name = strings.TrimSpace(req.Name)
 	req.Plugin = strings.ToLower(strings.TrimSpace(req.Plugin))
+	req.ScheduleCron = strings.TrimSpace(req.ScheduleCron)
+	req.Calendar = strings.TrimSpace(req.Calendar)
 	if req.Name == "" || req.Plugin == "" {
 		writeError(w, http.StatusBadRequest, "name and plugin are required")
 		return
+	}
+	if req.ScheduleCron != "" {
+		if _, err := scheduler.ParseSchedule(req.ScheduleCron); err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid scheduleCron: %v", err))
+			return
+		}
 	}
 	if req.Kind == "" {
 		if desc, ok := spi.GetDescriptor(req.Plugin); ok {
@@ -162,6 +201,9 @@ func (s *Server) handleCreateDataSource(w http.ResponseWriter, r *http.Request) 
 		} else {
 			req.Kind = "reader"
 		}
+	}
+	if req.Kind == "writer" && strings.TrimSpace(req.TargetFamily) == "" {
+		req.TargetFamily = inferTargetFamily(req.Plugin)
 	}
 	if len(req.Config) == 0 {
 		req.Config = json.RawMessage(`{}`)
@@ -193,14 +235,22 @@ func (s *Server) handleUpdateDataSource(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	var req store.DataSource
-	if err := decodeJSON(r, &req); err != nil {
+	var body struct {
+		store.DataSource
+		Enabled *bool `json:"enabled"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	req := body.DataSource
 	req.ID = id
 	req.CreatedAt = existing.CreatedAt
 	req.UpdatedAt = time.Now().UnixMilli()
+	req.Enabled = existing.Enabled
+	if body.Enabled != nil {
+		req.Enabled = *body.Enabled
+	}
 	if strings.TrimSpace(req.Name) == "" {
 		req.Name = existing.Name
 	}
@@ -211,6 +261,16 @@ func (s *Server) handleUpdateDataSource(w http.ResponseWriter, r *http.Request) 
 	}
 	if strings.TrimSpace(req.Kind) == "" {
 		req.Kind = existing.Kind
+	}
+	if strings.TrimSpace(req.TargetFamily) == "" {
+		req.TargetFamily = existing.TargetFamily
+	}
+	req.ScheduleCron = strings.TrimSpace(req.ScheduleCron)
+	if req.ScheduleCron != "" {
+		if _, err := scheduler.ParseSchedule(req.ScheduleCron); err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid scheduleCron: %v", err))
+			return
+		}
 	}
 	if len(req.Config) == 0 {
 		req.Config = existing.Config
@@ -224,6 +284,14 @@ func (s *Server) handleUpdateDataSource(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, req)
+}
+
+func inferTargetFamily(plugin string) string {
+	p := strings.ToLower(strings.TrimSpace(plugin))
+	if strings.Contains(p, "hdfs") || strings.Contains(p, "hive") {
+		return store.TargetFamilyHDFS
+	}
+	return store.TargetFamilyRDBMS
 }
 
 func (s *Server) handleDeleteDataSource(w http.ResponseWriter, r *http.Request) {
@@ -489,9 +557,18 @@ func (s *Server) handleRunJob(w http.ResponseWriter, r *http.Request) {
 // --- Executions & SSE ---
 
 func (s *Server) handleListExecutions(w http.ResponseWriter, r *http.Request) {
+	colID := strings.TrimSpace(r.URL.Query().Get("collectionId"))
 	jobID := strings.TrimSpace(r.URL.Query().Get("jobId"))
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	items, err := s.store.ListExecutions(r.Context(), jobID, limit)
+	var (
+		items []store.Execution
+		err   error
+	)
+	if colID != "" {
+		items, err = s.store.ListExecutionsByCollection(r.Context(), colID, limit)
+	} else {
+		items, err = s.store.ListExecutions(r.Context(), jobID, limit)
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

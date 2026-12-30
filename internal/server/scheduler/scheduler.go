@@ -1,6 +1,7 @@
 // Package scheduler manages the live Worker pool, label-based job dispatch,
 // remote metadata introspection proxying, server-restart execution
-// reconciliation, and real-time SSE log/status fan-out.
+// reconciliation, cron/calendar scheduling, fillback batch dispatching, and
+// real-time SSE log/status fan-out.
 package scheduler
 
 import (
@@ -59,6 +60,10 @@ type Scheduler struct {
 	mu         sync.RWMutex
 	workers    map[string]*workerConn
 	execWorker map[string]string // executionId -> workerId
+	execSource map[string]string // executionId -> sourceId (for per-source concurrency cap)
+	cronFired  map[string]string // collectionId -> last fired minute key
+
+	fillbackMu sync.Mutex
 
 	inspectMu      sync.Mutex
 	pendingInspect map[string]chan workerproto.InspectResultPayload
@@ -79,6 +84,8 @@ func New(st store.Store, workerToken string, logger *log.Logger) *Scheduler {
 		logger:         logger,
 		workers:        make(map[string]*workerConn),
 		execWorker:     make(map[string]string),
+		execSource:     make(map[string]string),
+		cronFired:      make(map[string]string),
 		pendingInspect: make(map[string]chan workerproto.InspectResultPayload),
 		subs:           make(map[string]map[chan StreamEvent]struct{}),
 	}
@@ -202,6 +209,9 @@ func (s *Scheduler) HandleWorkerWS(w http.ResponseWriter, r *http.Request) {
 
 	s.logger.Printf("worker registered: id=%s host=%s slots=%d labels=%v active=%d pending=%d",
 		reg.WorkerID, reg.Hostname, reg.MaxSlots, reg.Labels, len(reg.ActiveExecs), len(reg.PendingResults))
+
+	// A newly connected worker may unblock pending fillback items.
+	go s.ProcessPendingFillbacks(context.Background())
 
 	for {
 		var env workerproto.Envelope
@@ -339,35 +349,174 @@ func (s *Scheduler) applyExecEvent(ctx context.Context, workerID string, ev work
 		s.logger.Printf("update execution %s: %v", ex.ID, err)
 	}
 
+	if ex.CollectionID != "" {
+		runAt := ex.FinishedAt
+		if runAt == 0 {
+			runAt = ex.StartedAt
+		}
+		if runAt == 0 {
+			runAt = ex.CreatedAt
+		}
+		_ = s.store.UpdateCollectionLastRun(ctx, ex.CollectionID, ex.Status, ex.ID, ex.BizDate, runAt)
+	}
+	if ex.FillbackBatchID != "" {
+		_ = s.store.UpdateFillbackItemByExecution(ctx, ex.ID, mapExecToFillbackStatus(ex.Status), ex.ErrorMessage, ex.StartedAt, ex.FinishedAt)
+	}
+
 	if workerproto.IsTerminalStatus(ex.Status) {
 		s.mu.Lock()
 		delete(s.execWorker, ex.ID)
+		delete(s.execSource, ex.ID)
 		if wc, ok := s.workers[workerID]; ok && wc.info.ActiveSlots > 0 {
 			wc.info.ActiveSlots--
 		}
 		s.mu.Unlock()
+		go s.ProcessPendingFillbacks(context.Background())
 	}
 
 	s.publish(ex.ID, StreamEvent{Type: "status", Execution: ex})
 }
 
+func mapExecToFillbackStatus(execStatus string) string {
+	switch execStatus {
+	case workerproto.StatusPending, workerproto.StatusDispatched:
+		return store.FillbackStatusQueued
+	case workerproto.StatusRunning:
+		return store.FillbackStatusRunning
+	case workerproto.StatusSucceeded:
+		return store.FillbackStatusSucceeded
+	case workerproto.StatusCancelled:
+		return store.FillbackStatusCancelled
+	case workerproto.StatusFailed:
+		return store.FillbackStatusFailed
+	default:
+		return store.FillbackStatusRunning
+	}
+}
+
 // TriggerJob freezes a Job snapshot, selects a matching Worker, persists an
 // Execution, and dispatches it over WebSocket.
 func (s *Scheduler) TriggerJob(ctx context.Context, job *store.Job, vars map[string]string) (*store.Execution, error) {
-	wc, err := s.selectWorker(job.WorkerLabels, true)
+	return s.dispatchExecution(ctx, dispatchSpec{
+		JobID:        job.ID,
+		JobName:      job.Name,
+		TriggerType:  store.TriggerManual,
+		JobConfig:    job.Config,
+		WorkerLabels: job.WorkerLabels,
+		TimeoutSec:   job.TimeoutSec,
+		Vars:         vars,
+	})
+}
+
+// TriggerCollection freezes a Collection definition and its rendered Addax job
+// into an immutable Execution snapshot and dispatches it onto a matching Worker.
+func (s *Scheduler) TriggerCollection(
+	ctx context.Context,
+	collectionID string,
+	triggerType string,
+	bizDate string,
+	fillbackBatchID string,
+	extraVars map[string]string,
+) (*store.Execution, error) {
+	col, err := s.store.GetCollection(ctx, collectionID)
+	if err != nil {
+		return nil, err
+	}
+	if col.RetiredAt > 0 {
+		return nil, fmt.Errorf("collection %s is retired; restore it before running", col.ID)
+	}
+
+	src, err := s.store.GetDataSource(ctx, col.SourceID)
+	if err != nil {
+		return nil, fmt.Errorf("load source datasource %s: %w", col.SourceID, err)
+	}
+	var dst *store.DataSource
+	if strings.TrimSpace(col.TargetID) != "" {
+		dst, err = s.store.GetDataSource(ctx, col.TargetID)
+		if err != nil {
+			return nil, fmt.Errorf("load target datasource %s: %w", col.TargetID, err)
+		}
+	}
+
+	// Enforce per-source MaxConcurrency when configured.
+	if src.MaxConcurrency > 0 && s.activeCountForSource(src.ID) >= src.MaxConcurrency {
+		return nil, fmt.Errorf("source %s reached max concurrency (%d)", src.Name, src.MaxConcurrency)
+	}
+
+	if strings.TrimSpace(triggerType) == "" {
+		triggerType = store.TriggerManual
+	}
+	if strings.TrimSpace(bizDate) == "" {
+		bizDate = time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	}
+
+	jobCfg, defSnap, err := RenderCollectionJob(col, src, dst, triggerType, bizDate, extraVars)
+	if err != nil {
+		return nil, err
+	}
+
+	labels := col.WorkerLabels
+	if len(labels) == 0 {
+		labels = src.WorkerLabels
+	}
+
+	ex, err := s.dispatchExecution(ctx, dispatchSpec{
+		JobID:              col.ID,
+		JobName:            col.Name,
+		CollectionID:       col.ID,
+		SourceID:           src.ID,
+		TriggerType:        triggerType,
+		BizDate:            bizDate,
+		FillbackBatchID:    fillbackBatchID,
+		JobConfig:          jobCfg,
+		DefinitionSnapshot: defSnap,
+		WorkerLabels:       labels,
+		TimeoutSec:         col.TimeoutSec,
+		Vars:               extraVars,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	_ = s.store.UpdateCollectionLastRun(ctx, col.ID, ex.Status, ex.ID, bizDate, ex.CreatedAt)
+	return ex, nil
+}
+
+type dispatchSpec struct {
+	JobID              string
+	JobName            string
+	CollectionID       string
+	SourceID           string
+	TriggerType        string
+	BizDate            string
+	FillbackBatchID    string
+	JobConfig          json.RawMessage
+	DefinitionSnapshot json.RawMessage
+	WorkerLabels       map[string]string
+	TimeoutSec         int
+	Vars               map[string]string
+}
+
+func (s *Scheduler) dispatchExecution(ctx context.Context, spec dispatchSpec) (*store.Execution, error) {
+	wc, err := s.selectWorker(spec.WorkerLabels, true)
 	if err != nil {
 		return nil, err
 	}
 
 	now := time.Now().UnixMilli()
 	ex := &store.Execution{
-		ID:          "exec-" + newID(),
-		JobID:       job.ID,
-		JobName:     job.Name,
-		Status:      workerproto.StatusDispatched,
-		WorkerID:    wc.info.WorkerID,
-		JobSnapshot: job.Config,
-		CreatedAt:   now,
+		ID:                 "exec-" + newID(),
+		JobID:              spec.JobID,
+		JobName:            spec.JobName,
+		CollectionID:       spec.CollectionID,
+		TriggerType:        spec.TriggerType,
+		BizDate:            spec.BizDate,
+		FillbackBatchID:    spec.FillbackBatchID,
+		Status:             workerproto.StatusDispatched,
+		WorkerID:           wc.info.WorkerID,
+		JobSnapshot:        spec.JobConfig,
+		DefinitionSnapshot: spec.DefinitionSnapshot,
+		CreatedAt:          now,
 	}
 	if err := s.store.CreateExecution(ctx, ex); err != nil {
 		return nil, fmt.Errorf("create execution: %w", err)
@@ -375,20 +524,24 @@ func (s *Scheduler) TriggerJob(ctx context.Context, job *store.Job, vars map[str
 
 	s.mu.Lock()
 	s.execWorker[ex.ID] = wc.info.WorkerID
+	if spec.SourceID != "" {
+		s.execSource[ex.ID] = spec.SourceID
+	}
 	wc.info.ActiveSlots++
 	s.mu.Unlock()
 
 	dispatch := workerproto.DispatchExecPayload{
 		ExecutionID: ex.ID,
-		JobID:       job.ID,
-		JobName:     job.Name,
-		JobConfig:   job.Config,
-		Vars:        vars,
-		TimeoutSec:  job.TimeoutSec,
+		JobID:       spec.JobID,
+		JobName:     spec.JobName,
+		JobConfig:   spec.JobConfig,
+		Vars:        spec.Vars,
+		TimeoutSec:  spec.TimeoutSec,
 	}
 	if err := s.sendEnvelope(wc.conn, workerproto.TypeDispatchExec, "", dispatch); err != nil {
 		s.mu.Lock()
 		delete(s.execWorker, ex.ID)
+		delete(s.execSource, ex.ID)
 		if wc.info.ActiveSlots > 0 {
 			wc.info.ActiveSlots--
 		}
@@ -404,8 +557,20 @@ func (s *Scheduler) TriggerJob(ctx context.Context, job *store.Job, vars map[str
 	return ex, nil
 }
 
-// RerunExecution creates a fresh execution using the frozen JobSnapshot of a
-// prior execution (or the current Job definition if found).
+func (s *Scheduler) activeCountForSource(sourceID string) int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	count := 0
+	for _, sid := range s.execSource {
+		if sid == sourceID {
+			count++
+		}
+	}
+	return count
+}
+
+// RerunExecution creates a fresh execution using the frozen JobSnapshot and
+// DefinitionSnapshot of a prior execution, unaffected by later config edits.
 func (s *Scheduler) RerunExecution(ctx context.Context, execID string) (*store.Execution, error) {
 	prev, err := s.store.GetExecution(ctx, execID)
 	if err != nil {
@@ -413,18 +578,35 @@ func (s *Scheduler) RerunExecution(ctx context.Context, execID string) (*store.E
 	}
 	var workerLabels map[string]string
 	var timeoutSec int
-	if job, err := s.store.GetJob(ctx, prev.JobID); err == nil {
+	var sourceID string
+	if prev.CollectionID != "" {
+		if col, err := s.store.GetCollection(ctx, prev.CollectionID); err == nil {
+			workerLabels = col.WorkerLabels
+			timeoutSec = col.TimeoutSec
+			sourceID = col.SourceID
+			if len(workerLabels) == 0 {
+				if src, err := s.store.GetDataSource(ctx, col.SourceID); err == nil {
+					workerLabels = src.WorkerLabels
+				}
+			}
+		}
+	} else if job, err := s.store.GetJob(ctx, prev.JobID); err == nil {
 		workerLabels = job.WorkerLabels
 		timeoutSec = job.TimeoutSec
 	}
-	tempJob := &store.Job{
-		ID:           prev.JobID,
-		Name:         prev.JobName,
-		Config:       prev.JobSnapshot,
-		WorkerLabels: workerLabels,
-		TimeoutSec:   timeoutSec,
-	}
-	return s.TriggerJob(ctx, tempJob, nil)
+
+	return s.dispatchExecution(ctx, dispatchSpec{
+		JobID:              prev.JobID,
+		JobName:            prev.JobName,
+		CollectionID:       prev.CollectionID,
+		SourceID:           sourceID,
+		TriggerType:        store.TriggerRerun,
+		BizDate:            prev.BizDate,
+		JobConfig:          prev.JobSnapshot,
+		DefinitionSnapshot: prev.DefinitionSnapshot,
+		WorkerLabels:       workerLabels,
+		TimeoutSec:         timeoutSec,
+	})
 }
 
 // CancelExecution sends a CancelExec frame to the worker running execID.
@@ -450,6 +632,12 @@ func (s *Scheduler) CancelExecution(ctx context.Context, execID string) (*store.
 		ex.ErrorMessage = "cancelled while worker was offline"
 		ex.FinishedAt = time.Now().UnixMilli()
 		_ = s.store.UpdateExecution(ctx, ex)
+		if ex.FillbackBatchID != "" {
+			_ = s.store.UpdateFillbackItemByExecution(ctx, ex.ID, store.FillbackStatusCancelled, ex.ErrorMessage, ex.StartedAt, ex.FinishedAt)
+		}
+		if ex.CollectionID != "" {
+			_ = s.store.UpdateCollectionLastRun(ctx, ex.CollectionID, ex.Status, ex.ID, ex.BizDate, ex.FinishedAt)
+		}
 		s.publish(ex.ID, StreamEvent{Type: "status", Execution: ex})
 		return ex, nil
 	}

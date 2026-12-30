@@ -1,6 +1,6 @@
 // Package store defines the persistence abstraction and portable SQL models for
 // addax-server. All JSON payloads are stored as plain TEXT so the same schema
-// and queries work identically on SQLite (M1 default) and PostgreSQL (M2).
+// and queries work identically on SQLite (default) and PostgreSQL (optional).
 package store
 
 import (
@@ -9,23 +9,127 @@ import (
 	"errors"
 )
 
-// ErrNotFound is returned when a requested record does not exist.
-var ErrNotFound = errors.New("record not found")
+var (
+	// ErrNotFound is returned when a requested record does not exist.
+	ErrNotFound = errors.New("record not found")
+	// ErrRouteExists is returned when creating a collection definition whose
+	// unique route (source, sourceSchema, sourceTable, target, targetSchema)
+	// already exists (either active or retired).
+	ErrRouteExists = errors.New("collection route already exists")
+)
 
-// DataSource represents a configured reader or writer connection target.
+// Target family constants (display plugin name is separate).
+const (
+	TargetFamilyHDFS  = "HDFS"
+	TargetFamilyRDBMS = "RDBMS"
+)
+
+// Schema management mode constants.
+const (
+	SchemaModeManaged  = "MANAGED"
+	SchemaModeExternal = "EXTERNAL"
+)
+
+// Collection list scope filters.
+const (
+	ScopeActive  = "active"  // non-retired
+	ScopePaused  = "paused"  // non-retired AND (table paused OR source/target disabled)
+	ScopeRetired = "retired" // retired_at > 0
+	ScopeAll     = "all"
+)
+
+// Execution trigger types.
+const (
+	TriggerManual   = "manual"
+	TriggerSchedule = "schedule"
+	TriggerFillback = "fillback"
+	TriggerRerun    = "rerun"
+)
+
+// Fillback item statuses.
+const (
+	FillbackStatusPending   = "pending"
+	FillbackStatusQueued    = "queued"
+	FillbackStatusRunning   = "running"
+	FillbackStatusSucceeded = "succeeded"
+	FillbackStatusFailed    = "failed"
+	FillbackStatusCancelled = "cancelled"
+	FillbackStatusSkipped   = "skipped"
+)
+
+// DataSource represents a configured reader source or writer target endpoint.
 type DataSource struct {
-	ID           string            `json:"id"`
-	Name         string            `json:"name"`
-	Plugin       string            `json:"plugin"`
-	Kind         string            `json:"kind"` // "reader" | "writer"
-	Config       json.RawMessage   `json:"config"`
-	WorkerLabels map[string]string `json:"workerLabels,omitempty"`
-	Description  string            `json:"description,omitempty"`
-	CreatedAt    int64             `json:"createdAt"`
-	UpdatedAt    int64             `json:"updatedAt"`
+	ID             string            `json:"id"`
+	Name           string            `json:"name"`
+	Plugin         string            `json:"plugin"`
+	Kind           string            `json:"kind"` // "reader" | "writer"
+	Config         json.RawMessage   `json:"config"`
+	WorkerLabels   map[string]string `json:"workerLabels,omitempty"`
+	Description    string            `json:"description,omitempty"`
+	Enabled        bool              `json:"enabled"`
+	TargetFamily   string            `json:"targetFamily,omitempty"` // "HDFS" | "RDBMS" (for writer)
+	ScheduleCron   string            `json:"scheduleCron,omitempty"` // default schedule ("HH:mm" or 5-field cron)
+	Calendar       string            `json:"calendar,omitempty"`     // "" (natural), "WORK_DAY", "TRADE_DAY"
+	MaxConcurrency int               `json:"maxConcurrency,omitempty"`
+	CreatedAt      int64             `json:"createdAt"`
+	UpdatedAt      int64             `json:"updatedAt"`
 }
 
-// Job represents a saved Addax batch job definition.
+// Collection is a mutable collection definition uniquely identified by its
+// route (SourceID, SourceSchema, SourceTable, TargetID, TargetSchema).
+// Only one definition may exist per route across its entire lifecycle; retired
+// definitions are restored rather than recreated.
+type Collection struct {
+	ID              string            `json:"id"`
+	Name            string            `json:"name"`
+	Description     string            `json:"description,omitempty"`
+	SourceID        string            `json:"sourceId"`
+	SourceSchema    string            `json:"sourceSchema"`
+	SourceTable     string            `json:"sourceTable"`
+	TargetID        string            `json:"targetId"`
+	TargetSchema    string            `json:"targetSchema"`
+	TargetTable     string            `json:"targetTable"`
+	Paused          bool              `json:"paused"`
+	RetiredAt       int64             `json:"retiredAt,omitempty"`
+	RetiredBy       string            `json:"retiredBy,omitempty"`
+	WriteMode       string            `json:"writeMode,omitempty"`  // overwrite | append | nonConflict
+	SchemaMode      string            `json:"schemaMode,omitempty"` // MANAGED | EXTERNAL
+	SplitPK         string            `json:"splitPk,omitempty"`
+	Filter          string            `json:"filter,omitempty"`
+	Parallelism     int               `json:"parallelism,omitempty"`
+	ScheduleCron    string            `json:"scheduleCron,omitempty"` // overrides source schedule when non-empty
+	Calendar        string            `json:"calendar,omitempty"`     // overrides source calendar when non-empty
+	TimeoutSec      int               `json:"timeoutSec,omitempty"`
+	TargetOptions   json.RawMessage   `json:"targetOptions,omitempty"`
+	ReaderOverrides json.RawMessage   `json:"readerOverrides,omitempty"`
+	WriterOverrides json.RawMessage   `json:"writerOverrides,omitempty"`
+	WorkerLabels    map[string]string `json:"workerLabels,omitempty"`
+	LastStatus      string            `json:"lastStatus,omitempty"`
+	LastExecID      string            `json:"lastExecId,omitempty"`
+	LastBizDate     string            `json:"lastBizDate,omitempty"`
+	LastRunAt       int64             `json:"lastRunAt,omitempty"`
+	CreatedAt       int64             `json:"createdAt"`
+	UpdatedAt       int64             `json:"updatedAt"`
+
+	// Enriched read-only fields populated on list/get queries.
+	SourceName    string `json:"sourceName,omitempty"`
+	SourcePlugin  string `json:"sourcePlugin,omitempty"`
+	SourceEnabled bool   `json:"sourceEnabled"`
+	TargetName    string `json:"targetName,omitempty"`
+	TargetPlugin  string `json:"targetPlugin,omitempty"`
+	TargetFamily  string `json:"targetFamily,omitempty"`
+	TargetEnabled bool   `json:"targetEnabled"`
+}
+
+// CollectionFilter narrows ListCollections queries.
+type CollectionFilter struct {
+	Scope    string // active (default) | paused | retired | all
+	SourceID string
+	TargetID string
+	Query    string
+}
+
+// Job represents a standalone saved Addax batch job definition (M1 compatible).
 type Job struct {
 	ID             string            `json:"id"`
 	Name           string            `json:"name"`
@@ -41,27 +145,32 @@ type Job struct {
 	UpdatedAt      int64             `json:"updatedAt"`
 }
 
-// Execution represents a single immutable run of a Job on a Worker.
+// Execution represents a single immutable run of a Job or Collection on a Worker.
 type Execution struct {
-	ID           string          `json:"id"`
-	JobID        string          `json:"jobId"`
-	JobName      string          `json:"jobName"`
-	Status       string          `json:"status"`
-	WorkerID     string          `json:"workerId,omitempty"`
-	JobSnapshot  json.RawMessage `json:"jobSnapshot,omitempty"`
-	ExitCode     int             `json:"exitCode"`
-	ErrorMessage string          `json:"errorMessage,omitempty"`
-	TotalRows    int64           `json:"totalRows"`
-	FailedRows   int64           `json:"failedRows"`
-	TotalBytes   int64           `json:"totalBytes"`
-	SplitsDone   int64           `json:"splitsDone"`
-	SplitsTotal  int64           `json:"splitsTotal"`
-	RowsPerSec   float64         `json:"rowsPerSec"`
-	MBPerSec     float64         `json:"mbPerSec"`
-	LastLogSeq   int64           `json:"lastLogSeq"`
-	CreatedAt    int64           `json:"createdAt"`
-	StartedAt    int64           `json:"startedAt,omitempty"`
-	FinishedAt   int64           `json:"finishedAt,omitempty"`
+	ID                 string          `json:"id"`
+	JobID              string          `json:"jobId"`
+	JobName            string          `json:"jobName"`
+	CollectionID       string          `json:"collectionId,omitempty"`
+	TriggerType        string          `json:"triggerType,omitempty"`
+	BizDate            string          `json:"bizDate,omitempty"`
+	FillbackBatchID    string          `json:"fillbackBatchId,omitempty"`
+	Status             string          `json:"status"`
+	WorkerID           string          `json:"workerId,omitempty"`
+	JobSnapshot        json.RawMessage `json:"jobSnapshot,omitempty"`
+	DefinitionSnapshot json.RawMessage `json:"definitionSnapshot,omitempty"`
+	ExitCode           int             `json:"exitCode"`
+	ErrorMessage       string          `json:"errorMessage,omitempty"`
+	TotalRows          int64           `json:"totalRows"`
+	FailedRows         int64           `json:"failedRows"`
+	TotalBytes         int64           `json:"totalBytes"`
+	SplitsDone         int64           `json:"splitsDone"`
+	SplitsTotal        int64           `json:"splitsTotal"`
+	RowsPerSec         float64         `json:"rowsPerSec"`
+	MBPerSec           float64         `json:"mbPerSec"`
+	LastLogSeq         int64           `json:"lastLogSeq"`
+	CreatedAt          int64           `json:"createdAt"`
+	StartedAt          int64           `json:"startedAt,omitempty"`
+	FinishedAt         int64           `json:"finishedAt,omitempty"`
 }
 
 // LogEntry represents one ordered log chunk persisted for an Execution.
@@ -71,6 +180,40 @@ type LogEntry struct {
 	Stream      string `json:"stream"`
 	Data        string `json:"data"`
 	Timestamp   int64  `json:"timestamp"`
+}
+
+// FillbackBatch records a batch backfill submission across one or more
+// collections and business dates.
+type FillbackBatch struct {
+	ID            string   `json:"id"`
+	Submitter     string   `json:"submitter,omitempty"`
+	Dates         []string `json:"dates"`
+	CollectionIDs []string `json:"collectionIds"`
+	TotalItems    int      `json:"totalItems"`
+	SkippedCount  int      `json:"skippedCount"`
+	CreatedAt     int64    `json:"createdAt"`
+}
+
+// FillbackItem tracks one (Collection, BizDate) unit inside a FillbackBatch.
+type FillbackItem struct {
+	ID             string `json:"id"`
+	BatchID        string `json:"batchId"`
+	CollectionID   string `json:"collectionId"`
+	CollectionName string `json:"collectionName,omitempty"`
+	BizDate        string `json:"bizDate"`
+	Status         string `json:"status"`
+	ExecutionID    string `json:"executionId,omitempty"`
+	SkipReason     string `json:"skipReason,omitempty"`
+	ErrorMessage   string `json:"errorMessage,omitempty"`
+	CreatedAt      int64  `json:"createdAt"`
+	StartedAt      int64  `json:"startedAt,omitempty"`
+	FinishedAt     int64  `json:"finishedAt,omitempty"`
+}
+
+// CollectedDate summarizes a business date that already has a successful run.
+type CollectedDate struct {
+	BizDate       string `json:"bizDate"`
+	LastSuccessAt int64  `json:"lastSuccessAt"`
 }
 
 // Store is the database-agnostic persistence interface for addax-server.
@@ -84,6 +227,17 @@ type Store interface {
 	UpdateDataSource(ctx context.Context, ds *DataSource) error
 	DeleteDataSource(ctx context.Context, id string) error
 
+	// Collections (Route Lifecycle)
+	ListCollections(ctx context.Context, filter CollectionFilter) ([]Collection, error)
+	GetCollection(ctx context.Context, id string) (*Collection, error)
+	GetCollectionByRoute(ctx context.Context, sourceID, sourceSchema, sourceTable, targetID, targetSchema string) (*Collection, error)
+	ListCollectionsByRoutePrefix(ctx context.Context, sourceID, sourceSchema, targetID, targetSchema string) ([]Collection, error)
+	CreateCollection(ctx context.Context, col *Collection) error
+	UpdateCollection(ctx context.Context, col *Collection) error
+	SetCollectionRetired(ctx context.Context, id string, retiredAt int64, retiredBy string, updatedAt int64) error
+	SetCollectionPaused(ctx context.Context, id string, paused bool, updatedAt int64) error
+	UpdateCollectionLastRun(ctx context.Context, id, status, execID, bizDate string, runAt int64) error
+
 	// Jobs
 	ListJobs(ctx context.Context) ([]Job, error)
 	GetJob(ctx context.Context, id string) (*Job, error)
@@ -93,11 +247,22 @@ type Store interface {
 
 	// Executions
 	ListExecutions(ctx context.Context, jobID string, limit int) ([]Execution, error)
+	ListExecutionsByCollection(ctx context.Context, collectionID string, limit int) ([]Execution, error)
 	GetExecution(ctx context.Context, id string) (*Execution, error)
 	CreateExecution(ctx context.Context, exec *Execution) error
 	UpdateExecution(ctx context.Context, exec *Execution) error
+	ListCollectedDates(ctx context.Context, collectionID string, dates []string) ([]CollectedDate, error)
 
 	// Execution Logs
 	AppendLog(ctx context.Context, entry LogEntry) error
 	ListLogs(ctx context.Context, executionID string, afterSeq int64, limit int) ([]LogEntry, error)
+
+	// Fillback
+	CreateFillbackBatch(ctx context.Context, batch *FillbackBatch, items []FillbackItem) error
+	ListFillbackBatches(ctx context.Context, collectionID string, limit int) ([]FillbackBatch, error)
+	GetFillbackBatch(ctx context.Context, batchID string) (*FillbackBatch, error)
+	ListFillbackItems(ctx context.Context, batchID string) ([]FillbackItem, error)
+	ListPendingFillbackItems(ctx context.Context, limit int) ([]FillbackItem, error)
+	UpdateFillbackItem(ctx context.Context, item *FillbackItem) error
+	UpdateFillbackItemByExecution(ctx context.Context, execID, status, errMsg string, startedAt, finishedAt int64) error
 }
