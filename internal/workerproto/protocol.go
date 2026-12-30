@@ -142,15 +142,16 @@ type CancelExecPayload struct {
 	GracePeriodSec int    `json:"gracePeriodSec,omitempty"`
 }
 
-// InspectRequestPayload delegates control-plane metadata discovery to a worker
-// located in a specific network zone.
+// InspectRequestPayload delegates control-plane metadata discovery or managed
+// DDL execution to a worker located in a specific network zone.
 type InspectRequestPayload struct {
 	RequestID  string          `json:"requestId"`
-	Action     string          `json:"action"` // "test-conn" | "schemas" | "tables" | "describe" | "plugin-schema"
+	Action     string          `json:"action"` // "test-conn" | "schemas" | "tables" | "describe" | "plugin-schema" | "exec-ddl"
 	Plugin     string          `json:"plugin"`
 	Param      json.RawMessage `json:"param,omitempty"`
 	Schema     string          `json:"schema,omitempty"`
 	Table      string          `json:"table,omitempty"`
+	Statements []string        `json:"statements,omitempty"`
 	TimeoutSec int             `json:"timeoutSec,omitempty"`
 }
 

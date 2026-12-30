@@ -88,6 +88,17 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/collections/{id}/executions", s.handleListCollectionExecutions)
 	s.mux.HandleFunc("GET /api/v1/collections/{id}/collected-dates", s.handleListCollectedDates)
 
+	// Column mappings, partition bindings, target contract & DDL evolution (M2.2).
+	s.mux.HandleFunc("GET /api/v1/collections/{id}/column-mappings", s.handleListColumnMappings)
+	s.mux.HandleFunc("PUT /api/v1/collections/{id}/column-mappings", s.handleSaveColumnMappings)
+	s.mux.HandleFunc("GET /api/v1/collections/{id}/partition-bindings", s.handleListPartitionBindings)
+	s.mux.HandleFunc("PUT /api/v1/collections/{id}/partition-bindings", s.handleSavePartitionBindings)
+	s.mux.HandleFunc("POST /api/v1/collections/{id}/schema/refresh", s.handleRefreshCollectionSchema)
+	s.mux.HandleFunc("POST /api/v1/collections/{id}/contract/check", s.handleCheckTargetContract)
+	s.mux.HandleFunc("POST /api/v1/collections/{id}/schema-plan/preview", s.handlePreviewSchemaPlan)
+	s.mux.HandleFunc("POST /api/v1/collections/{id}/schema-plan/apply", s.handleApplySchemaPlan)
+	s.mux.HandleFunc("GET /api/v1/schema-changes", s.handleListSchemaChanges)
+
 	// Fillback (backfill) batches.
 	s.mux.HandleFunc("POST /api/v1/fillbacks", s.handleSubmitFillback)
 	s.mux.HandleFunc("GET /api/v1/fillbacks", s.handleListFillbacks)

@@ -1,0 +1,460 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/wgzhao/addax/internal/server/store"
+	"github.com/wgzhao/addax/internal/spi"
+	"github.com/wgzhao/addax/internal/workerproto"
+)
+
+// --- Column Mappings ---
+
+func (s *Server) handleListColumnMappings(w http.ResponseWriter, r *http.Request) {
+	colID := r.PathValue("id")
+	if _, err := s.store.GetCollection(r.Context(), colID); errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "collection not found")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	items, err := s.store.ListColumnMappings(r.Context(), colID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"mappings": items})
+}
+
+func (s *Server) handleSaveColumnMappings(w http.ResponseWriter, r *http.Request) {
+	colID := r.PathValue("id")
+	if _, err := s.store.GetCollection(r.Context(), colID); errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "collection not found")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	var req struct {
+		Mappings []store.ColumnMapping `json:"mappings"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	now := time.Now().UnixMilli()
+	seenSrc := make(map[string]bool, len(req.Mappings))
+	seenDst := make(map[string]bool, len(req.Mappings))
+	cleaned := make([]store.ColumnMapping, 0, len(req.Mappings))
+
+	for i, m := range req.Mappings {
+		srcCol := strings.TrimSpace(m.SourceColumn)
+		dstCol := strings.TrimSpace(m.TargetColumn)
+		if srcCol == "" || dstCol == "" {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("mapping[%d]: sourceColumn and targetColumn are required", i))
+			return
+		}
+		srcKey := strings.ToLower(srcCol)
+		dstKey := strings.ToLower(dstCol)
+		if seenSrc[srcKey] {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("duplicate sourceColumn %q", srcCol))
+			return
+		}
+		if seenDst[dstKey] {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("duplicate targetColumn %q", dstCol))
+			return
+		}
+		seenSrc[srcKey] = true
+		seenDst[dstKey] = true
+
+		m.CollectionID = colID
+		m.SourceColumn = srcCol
+		m.TargetColumn = dstCol
+		if m.OrdinalNo <= 0 {
+			m.OrdinalNo = i + 1
+		}
+		m.SourceActive = true
+		m.UpdatedAt = now
+		cleaned = append(cleaned, m)
+	}
+
+	if err := s.store.ReplaceColumnMappings(r.Context(), colID, cleaned); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	saved, err := s.store.ListColumnMappings(r.Context(), colID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"mappings": saved})
+}
+
+// --- Partition Bindings ---
+
+func (s *Server) handleListPartitionBindings(w http.ResponseWriter, r *http.Request) {
+	colID := r.PathValue("id")
+	if _, err := s.store.GetCollection(r.Context(), colID); errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "collection not found")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	items, err := s.store.ListPartitionBindings(r.Context(), colID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"bindings": items})
+}
+
+func (s *Server) handleSavePartitionBindings(w http.ResponseWriter, r *http.Request) {
+	colID := r.PathValue("id")
+	if _, err := s.store.GetCollection(r.Context(), colID); errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "collection not found")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	var req struct {
+		Bindings []store.PartitionBinding `json:"bindings"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	now := time.Now().UnixMilli()
+	seen := make(map[string]bool, len(req.Bindings))
+	cleaned := make([]store.PartitionBinding, 0, len(req.Bindings))
+
+	for i, b := range req.Bindings {
+		name := strings.TrimSpace(b.PartitionName)
+		if name == "" {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("binding[%d]: partitionName is required", i))
+			return
+		}
+		key := strings.ToLower(name)
+		if seen[key] {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("duplicate partitionName %q", name))
+			return
+		}
+		seen[key] = true
+
+		vt := strings.ToUpper(strings.TrimSpace(b.ValueType))
+		switch vt {
+		case store.PartitionValueBizDate, store.PartitionValueNaturalDate,
+			store.PartitionValueWorkDate, store.PartitionValueTradeDate, store.PartitionValueConstant:
+		default:
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid valueType %q for partition %q", b.ValueType, name))
+			return
+		}
+		if vt == store.PartitionValueConstant && strings.TrimSpace(b.ConstantValue) == "" {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("constantValue is required for CONSTANT partition %q", name))
+			return
+		}
+		if b.PartitionType == "" {
+			b.PartitionType = "string"
+		}
+		if vt != store.PartitionValueConstant && strings.TrimSpace(b.DateFormat) == "" {
+			b.DateFormat = "yyyyMMdd"
+		}
+		b.CollectionID = colID
+		b.PartitionName = name
+		b.ValueType = vt
+		if b.OrdinalNo <= 0 {
+			b.OrdinalNo = i + 1
+		}
+		b.UpdatedAt = now
+		cleaned = append(cleaned, b)
+	}
+
+	if err := s.store.ReplacePartitionBindings(r.Context(), colID, cleaned); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	saved, err := s.store.ListPartitionBindings(r.Context(), colID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"bindings": saved})
+}
+
+// --- Schema Refresh, Contract Check & Managed DDL Evolution ---
+
+func (s *Server) handleRefreshCollectionSchema(w http.ResponseWriter, r *http.Request) {
+	col, src, dst, err := s.loadCollectionEndpoints(r.Context(), r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "collection not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	sourceMeta, err := s.describeTable(r.Context(), src, col.SourceSchema, col.SourceTable)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("describe source table: %v", err))
+		return
+	}
+
+	prevMappings, err := s.store.ListColumnMappings(r.Context(), col.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	now := time.Now().UnixMilli()
+	targetDialect := ResolveTargetDialect(dst)
+	updatedMappings, changes := DiffSourceSchema(col, prevMappings, sourceMeta, targetDialect, now)
+
+	if err := s.store.ReplaceColumnMappings(r.Context(), col.ID, updatedMappings); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if len(changes) > 0 {
+		if err := s.store.InsertSchemaChanges(r.Context(), changes); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"collectionId": col.ID,
+		"sourceTable":  sourceMeta,
+		"mappings":     updatedMappings,
+		"changes":      changes,
+	})
+}
+
+func (s *Server) handleCheckTargetContract(w http.ResponseWriter, r *http.Request) {
+	col, _, dst, err := s.loadCollectionEndpoints(r.Context(), r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "collection not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if dst == nil {
+		writeError(w, http.StatusBadRequest, "collection has no target datasource configured")
+		return
+	}
+
+	mappings, err := s.store.ListColumnMappings(r.Context(), col.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	partitions, err := s.store.ListPartitionBindings(r.Context(), col.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	targetMeta, _ := s.describeTable(r.Context(), dst, col.TargetSchema, col.TargetTable)
+	targetDialect := ResolveTargetDialect(dst)
+	report := ValidateTargetContract(col, mappings, partitions, targetMeta, targetDialect, dst.TargetFamily)
+
+	if report.Fingerprint != "" {
+		_ = s.store.UpdateCollectionSchemaFingerprint(r.Context(), col.ID, report.Fingerprint, report.CheckedAt)
+	}
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) handlePreviewSchemaPlan(w http.ResponseWriter, r *http.Request) {
+	col, src, dst, err := s.loadCollectionEndpoints(r.Context(), r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "collection not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	mappings, err := s.store.ListColumnMappings(r.Context(), col.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	partitions, err := s.store.ListPartitionBindings(r.Context(), col.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	targetDialect := ResolveTargetDialect(dst)
+	var sourceMeta *spi.TableMetadata
+	if len(mappings) == 0 {
+		sourceMeta, err = s.describeTable(r.Context(), src, col.SourceSchema, col.SourceTable)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("describe source table: %v", err))
+			return
+		}
+		mappings, _ = DiffSourceSchema(col, nil, sourceMeta, targetDialect, time.Now().UnixMilli())
+	}
+
+	var targetMeta *spi.TableMetadata
+	targetFamily := ""
+	if dst != nil {
+		targetFamily = dst.TargetFamily
+		targetMeta, _ = s.describeTable(r.Context(), dst, col.TargetSchema, col.TargetTable)
+	}
+
+	contract := ValidateTargetContract(col, mappings, partitions, targetMeta, targetDialect, targetFamily)
+	ddlPlan := BuildEvolutionDDL(col, mappings, partitions, targetMeta, targetDialect, targetFamily)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"collectionId": col.ID,
+		"schemaMode":   col.SchemaMode,
+		"sourceTable":  sourceMeta,
+		"mappings":     mappings,
+		"partitions":   partitions,
+		"contract":     contract,
+		"ddlPlan":      ddlPlan,
+	})
+}
+
+func (s *Server) handleApplySchemaPlan(w http.ResponseWriter, r *http.Request) {
+	col, src, dst, err := s.loadCollectionEndpoints(r.Context(), r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "collection not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.EqualFold(col.SchemaMode, store.SchemaModeExternal) {
+		writeError(w, http.StatusConflict, "external-managed collections never execute DDL")
+		return
+	}
+	if dst == nil {
+		writeError(w, http.StatusBadRequest, "collection has no target datasource configured")
+		return
+	}
+
+	mappings, err := s.store.ListColumnMappings(r.Context(), col.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	targetDialect := ResolveTargetDialect(dst)
+	if len(mappings) == 0 {
+		sourceMeta, err := s.describeTable(r.Context(), src, col.SourceSchema, col.SourceTable)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("describe source table: %v", err))
+			return
+		}
+		mappings, _ = DiffSourceSchema(col, nil, sourceMeta, targetDialect, time.Now().UnixMilli())
+		if err := s.store.ReplaceColumnMappings(r.Context(), col.ID, mappings); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+
+	partitions, err := s.store.ListPartitionBindings(r.Context(), col.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	targetMeta, _ := s.describeTable(r.Context(), dst, col.TargetSchema, col.TargetTable)
+	ddlPlan := BuildEvolutionDDL(col, mappings, partitions, targetMeta, targetDialect, dst.TargetFamily)
+
+	if len(ddlPlan.Statements) > 0 {
+		res := s.scheduler.Inspect(r.Context(), workerproto.InspectRequestPayload{
+			Action:     "exec-ddl",
+			Plugin:     dst.Plugin,
+			Param:      dst.Config,
+			Statements: ddlPlan.Statements,
+		}, dst.WorkerLabels)
+		if !res.OK {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("execute ddl: %s", res.Error))
+			return
+		}
+	}
+
+	// Re-validate contract after applying DDL and persist updated fingerprint.
+	afterMeta, _ := s.describeTable(r.Context(), dst, col.TargetSchema, col.TargetTable)
+	contract := ValidateTargetContract(col, mappings, partitions, afterMeta, targetDialect, dst.TargetFamily)
+	if contract.Fingerprint != "" {
+		_ = s.store.UpdateCollectionSchemaFingerprint(r.Context(), col.ID, contract.Fingerprint, contract.CheckedAt)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"collectionId": col.ID,
+		"ddlPlan":      ddlPlan,
+		"contract":     contract,
+	})
+}
+
+func (s *Server) handleListSchemaChanges(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	items, err := s.store.ListSchemaChanges(r.Context(), q.Get("collectionId"), q.Get("changeType"), limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"changes": items})
+}
+
+// --- Helpers ---
+
+func (s *Server) loadCollectionEndpoints(ctx context.Context, colID string) (*store.Collection, *store.DataSource, *store.DataSource, error) {
+	col, err := s.store.GetCollection(ctx, colID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	src, err := s.store.GetDataSource(ctx, col.SourceID)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("source datasource %s: %w", col.SourceID, err)
+	}
+	var dst *store.DataSource
+	if strings.TrimSpace(col.TargetID) != "" {
+		dst, err = s.store.GetDataSource(ctx, col.TargetID)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("target datasource %s: %w", col.TargetID, err)
+		}
+	}
+	return col, src, dst, nil
+}
+
+func (s *Server) describeTable(ctx context.Context, ds *store.DataSource, schema, table string) (*spi.TableMetadata, error) {
+	if ds == nil {
+		return nil, errors.New("datasource is nil")
+	}
+	res := s.scheduler.Inspect(ctx, workerproto.InspectRequestPayload{
+		Action: "describe",
+		Plugin: ds.Plugin,
+		Param:  ds.Config,
+		Schema: strings.TrimSpace(schema),
+		Table:  strings.TrimSpace(table),
+	}, ds.WorkerLabels)
+	if !res.OK {
+		return nil, errors.New(res.Error)
+	}
+	var meta spi.TableMetadata
+	if err := json.Unmarshal(res.Data, &meta); err != nil {
+		return nil, fmt.Errorf("decode table metadata: %w", err)
+	}
+	return &meta, nil
+}

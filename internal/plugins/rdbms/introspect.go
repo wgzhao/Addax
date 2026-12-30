@@ -89,6 +89,30 @@ func (i *Introspector) TestConnection(ctx context.Context, rawParam json.RawMess
 	return db.Close()
 }
 
+// ExecuteDDL executes one or more DDL statements sequentially against the
+// target database using the dialect's native driver and session configuration.
+func (i *Introspector) ExecuteDDL(ctx context.Context, rawParam json.RawMessage, statements []string) error {
+	if len(statements) == 0 {
+		return nil
+	}
+	db, _, err := i.openDB(ctx, rawParam)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	for _, stmt := range statements {
+		q := strings.TrimSpace(stmt)
+		if q == "" {
+			continue
+		}
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			return fmt.Errorf("%s execute ddl %q: %w", i.dialect.Name(), q, err)
+		}
+	}
+	return nil
+}
+
 func (i *Introspector) ListSchemas(ctx context.Context, rawParam json.RawMessage) ([]string, error) {
 	db, _, err := i.openDB(ctx, rawParam)
 	if err != nil {

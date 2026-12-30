@@ -191,6 +191,49 @@ func (s *sqlStore) migrate() error {
 		`CREATE INDEX IF NOT EXISTS idx_fillback_items_batch ON fillback_items(batch_id, biz_date);`,
 		`CREATE INDEX IF NOT EXISTS idx_fillback_items_exec ON fillback_items(execution_id);`,
 		`CREATE INDEX IF NOT EXISTS idx_fillback_items_status ON fillback_items(status, created_at);`,
+		`CREATE TABLE IF NOT EXISTS column_mappings (
+			collection_id TEXT NOT NULL,
+			ordinal_no INTEGER NOT NULL,
+			source_column TEXT NOT NULL,
+			target_column TEXT NOT NULL,
+			source_type TEXT NOT NULL DEFAULT '',
+			canonical_type TEXT NOT NULL DEFAULT '',
+			target_type TEXT NOT NULL DEFAULT '',
+			nullable INTEGER NOT NULL DEFAULT 1,
+			primary_key INTEGER NOT NULL DEFAULT 0,
+			length BIGINT NOT NULL DEFAULT 0,
+			precision BIGINT NOT NULL DEFAULT 0,
+			scale BIGINT NOT NULL DEFAULT 0,
+			comment TEXT NOT NULL DEFAULT '',
+			source_active INTEGER NOT NULL DEFAULT 1,
+			updated_at BIGINT NOT NULL,
+			PRIMARY KEY (collection_id, source_column)
+		);`,
+		`CREATE TABLE IF NOT EXISTS partition_bindings (
+			collection_id TEXT NOT NULL,
+			ordinal_no INTEGER NOT NULL,
+			partition_name TEXT NOT NULL,
+			partition_type TEXT NOT NULL DEFAULT 'string',
+			value_type TEXT NOT NULL,
+			constant_value TEXT NOT NULL DEFAULT '',
+			date_format TEXT NOT NULL DEFAULT 'yyyyMMdd',
+			updated_at BIGINT NOT NULL,
+			PRIMARY KEY (collection_id, partition_name)
+		);`,
+		`CREATE TABLE IF NOT EXISTS schema_changes (
+			id TEXT PRIMARY KEY,
+			collection_id TEXT NOT NULL,
+			source_schema TEXT NOT NULL DEFAULT '',
+			source_table TEXT NOT NULL,
+			column_name TEXT NOT NULL,
+			change_type TEXT NOT NULL,
+			old_source_type TEXT NOT NULL DEFAULT '',
+			new_source_type TEXT NOT NULL DEFAULT '',
+			old_comment TEXT NOT NULL DEFAULT '',
+			new_comment TEXT NOT NULL DEFAULT '',
+			detected_at BIGINT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_schema_changes_col_time ON schema_changes(collection_id, detected_at DESC);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
@@ -198,7 +241,7 @@ func (s *sqlStore) migrate() error {
 		}
 	}
 
-	// Idempotent column upgrades for pre-existing M1 databases.
+	// Idempotent column upgrades for pre-existing M1/M2.1 databases.
 	alterColumns := []struct {
 		table string
 		col   string
@@ -209,6 +252,7 @@ func (s *sqlStore) migrate() error {
 		{"datasources", "schedule_cron", "TEXT NOT NULL DEFAULT ''"},
 		{"datasources", "calendar", "TEXT NOT NULL DEFAULT ''"},
 		{"datasources", "max_concurrency", "INTEGER NOT NULL DEFAULT 0"},
+		{"collections", "target_schema_fingerprint", "TEXT NOT NULL DEFAULT ''"},
 		{"executions", "collection_id", "TEXT NOT NULL DEFAULT ''"},
 		{"executions", "trigger_type", "TEXT NOT NULL DEFAULT 'manual'"},
 		{"executions", "biz_date", "TEXT NOT NULL DEFAULT ''"},
@@ -360,7 +404,7 @@ func (s *sqlStore) DeleteDataSource(ctx context.Context, id string) error {
 const collectionSelectJoined = `
 	SELECT c.id, c.name, c.description, c.source_id, c.source_schema, c.source_table,
 	       c.target_id, c.target_schema, c.target_table, c.paused, c.retired_at, c.retired_by,
-	       c.write_mode, c.schema_mode, c.split_pk, c.filter, c.parallelism,
+	       c.write_mode, c.schema_mode, c.target_schema_fingerprint, c.split_pk, c.filter, c.parallelism,
 	       c.schedule_cron, c.calendar, c.timeout_sec,
 	       c.target_options_json, c.reader_overrides_json, c.writer_overrides_json, c.worker_labels_json,
 	       c.last_status, c.last_exec_id, c.last_biz_date, c.last_run_at, c.created_at, c.updated_at,
@@ -1089,7 +1133,7 @@ func scanCollection(r rowScanner) (*Collection, error) {
 	if err := r.Scan(
 		&c.ID, &c.Name, &c.Description, &c.SourceID, &c.SourceSchema, &c.SourceTable,
 		&c.TargetID, &c.TargetSchema, &c.TargetTable, &pausedInt, &c.RetiredAt, &c.RetiredBy,
-		&c.WriteMode, &c.SchemaMode, &c.SplitPK, &c.Filter, &c.Parallelism,
+		&c.WriteMode, &c.SchemaMode, &c.TargetSchemaFingerprint, &c.SplitPK, &c.Filter, &c.Parallelism,
 		&c.ScheduleCron, &c.Calendar, &c.TimeoutSec,
 		&targetOptsText, &readerOvrText, &writerOvrText, &labelsText,
 		&c.LastStatus, &c.LastExecID, &c.LastBizDate, &c.LastRunAt, &c.CreatedAt, &c.UpdatedAt,

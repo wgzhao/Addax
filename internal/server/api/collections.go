@@ -467,8 +467,11 @@ func (s *Server) handlePreviewCollectionJob(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
+	mappings, _ := s.store.ListColumnMappings(r.Context(), col.ID)
+	partitions, _ := s.store.ListPartitionBindings(r.Context(), col.ID)
+
 	bizDate := strings.TrimSpace(r.URL.Query().Get("bizDate"))
-	jobCfg, defSnap, err := scheduler.RenderCollectionJob(col, src, dst, store.TriggerManual, bizDate, nil)
+	jobCfg, defSnap, err := scheduler.RenderCollectionJob(col, src, dst, mappings, partitions, store.TriggerManual, bizDate, nil)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
