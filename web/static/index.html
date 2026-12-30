@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Addax Server</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-title">Addax Server</span>
+      <span id="version-badge" class="badge">M1</span>
+    </div>
+    <nav class="tabs">
+      <button class="tab active" data-tab="workers">Workers</button>
+      <button class="tab" data-tab="datasources">数据源与探测</button>
+      <button class="tab" data-tab="jobs">作业</button>
+      <button class="tab" data-tab="executions">执行与日志</button>
+    </nav>
+    <div class="topbar-right">
+      <span id="health-pill" class="pill pill-muted">连接中...</span>
+      <button id="refresh-btn" class="btn btn-sm">刷新</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Workers Tab -->
+    <section id="tab-workers" class="panel active">
+      <div class="panel-header">
+        <h2>在线 Worker 节点</h2>
+        <span class="hint">远端扩容：<code>addax worker --server http://&lt;server&gt;:8080 --labels zone=prod</code></span>
+      </div>
+      <div class="card">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>Worker ID</th>
+              <th>主机名</th>
+              <th>平台 / 版本</th>
+              <th>标签</th>
+              <th>槽位 (活跃/最大)</th>
+              <th>内存</th>
+              <th>最近心跳</th>
+            </tr>
+          </thead>
+          <tbody id="workers-tbody">
+            <tr><td colspan="7" class="empty">暂无在线 Worker</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- DataSources & Inspect Tab -->
+    <section id="tab-datasources" class="panel">
+      <div class="grid-2">
+        <div class="card">
+          <h3>新增数据源</h3>
+          <form id="ds-form" class="form">
+            <label>名称
+              <input id="ds-name" required placeholder="例如 local-sqlite">
+            </label>
+            <label>插件
+              <select id="ds-plugin" required></select>
+            </label>
+            <label>路由标签（可选，如 <code>zone=finance</code>）
+              <input id="ds-labels" placeholder="留空则本机直连探测">
+            </label>
+            <label>连接参数 (JSON)
+              <textarea id="ds-config" rows="7" required>{"connection":[{"jdbcUrl":["jdbc:sqlite:/tmp/demo.db"]}]}</textarea>
+            </label>
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary">保存数据源</button>
+            </div>
+          </form>
+
+          <h3 class="mt">已保存数据源</h3>
+          <div id="ds-list" class="list"></div>
+        </div>
+
+        <div class="card">
+          <h3>元数据探测 &amp; 一键生成 Job</h3>
+          <div class="inspect-bar">
+            <select id="inspect-ds"></select>
+            <button id="btn-test-conn" class="btn">测试连通</button>
+            <button id="btn-list-schemas" class="btn">列出 Schema</button>
+          </div>
+          <div id="inspect-status" class="status-line"></div>
+
+          <div class="inspect-grid">
+            <div>
+              <div class="subhead">Schemas</div>
+              <div id="schemas-list" class="mini-list"></div>
+            </div>
+            <div>
+              <div class="subhead">Tables</div>
+              <div id="tables-list" class="mini-list"></div>
+            </div>
+          </div>
+
+          <div class="subhead mt">表结构详情</div>
+          <div id="table-meta" class="meta-box">点击任意表查看字段信息</div>
+          <div class="form-actions mt">
+            <select id="gen-writer-ds"><option value="">默认输出 (streamwriter)</option></select>
+            <button id="btn-gen-job" class="btn btn-primary" disabled>生成 Job 到作业页</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Jobs Tab -->
+    <section id="tab-jobs" class="panel">
+      <div class="grid-2">
+        <div class="card">
+          <h3>创建 / 保存作业</h3>
+          <form id="job-form" class="form">
+            <label>作业名称
+              <input id="job-name" required placeholder="例如 sync_users">
+            </label>
+            <div class="grid-2-tight">
+              <label>目标 Worker 标签（可选）
+                <input id="job-labels" placeholder="例如 zone=default">
+              </label>
+              <label>超时（秒，0 不限）
+                <input id="job-timeout" type="number" min="0" value="0">
+              </label>
+            </div>
+            <label>Addax Job JSON
+              <textarea id="job-config" rows="14" required>{
+  "job": {
+    "setting": { "parallelism": 1 },
+    "content": [{
+      "reader": {
+        "name": "streamreader",
+        "parameter": {
+          "column": [{"value": "hello", "type": "string"}, {"value": 42, "type": "long"}],
+          "sliceRecordCount": 100
+        }
+      },
+      "writer": {
+        "name": "streamwriter",
+        "parameter": { "print": false }
+      }
+    }]
+  }
+}</textarea>
+            </label>
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary">保存作业</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <h3>作业列表</h3>
+          <div id="jobs-list" class="list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Executions & Live Logs Tab -->
+    <section id="tab-executions" class="panel">
+      <div class="grid-exec">
+        <div class="card">
+          <h3>执行记录</h3>
+          <div id="exec-list" class="list"></div>
+        </div>
+
+        <div class="card log-card">
+          <div class="panel-header">
+            <div>
+              <h3 id="log-title">选择一条执行查看实时日志</h3>
+              <div id="log-metrics" class="hint"></div>
+            </div>
+            <div class="form-actions">
+              <button id="btn-cancel-exec" class="btn btn-danger btn-sm" disabled>取消</button>
+              <button id="btn-rerun-exec" class="btn btn-sm" disabled>重跑</button>
+            </div>
+          </div>
+          <pre id="log-console" class="console"></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
