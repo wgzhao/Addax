@@ -1,6 +1,6 @@
 {
   "parallelism": 5,
-  "maxMemoryMB": 64,
+  "maxMemoryMB": 128,
   "reportIntervalMs": 10000,
   "server": {
     "address": "",
