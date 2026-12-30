@@ -1,0 +1,104 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-success: var(--success);
+  --color-success-foreground: var(--success-foreground);
+  --color-warning: var(--warning);
+  --color-warning-foreground: var(--warning-foreground);
+  --color-info: var(--info);
+  --color-info-foreground: var(--info-foreground);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+:root {
+  color-scheme: light;
+  --radius: 0.5rem;
+  --background: oklch(0.985 0.002 247.839);
+  --foreground: oklch(0.145 0.005 285.823);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.145 0.005 285.823);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.145 0.005 285.823);
+  --primary: oklch(0.511 0.214 261.2);
+  --primary-foreground: oklch(0.985 0 0);
+  --secondary: oklch(0.961 0.006 264.531);
+  --secondary-foreground: oklch(0.205 0.006 285.885);
+  --muted: oklch(0.961 0.006 264.531);
+  --muted-foreground: oklch(0.49 0.015 264.531);
+  --accent: oklch(0.955 0.008 264.531);
+  --accent-foreground: oklch(0.205 0.006 285.885);
+  --destructive: oklch(0.577 0.245 27.325);
+  --destructive-foreground: oklch(0.985 0 0);
+  --border: oklch(0.905 0.008 264.531);
+  --input: oklch(0.89 0.009 264.531);
+  --ring: oklch(0.511 0.214 261.2);
+  --success: oklch(0.527 0.154 150.069);
+  --success-foreground: oklch(0.985 0 0);
+  --warning: oklch(0.666 0.179 58.318);
+  --warning-foreground: oklch(0.985 0 0);
+  --info: oklch(0.546 0.19 258.338);
+  --info-foreground: oklch(0.985 0 0);
+}
+
+.dark {
+  color-scheme: dark;
+  --background: oklch(0.141 0.005 285.823);
+  --foreground: oklch(0.965 0.003 264.531);
+  --card: oklch(0.178 0.007 285.823);
+  --card-foreground: oklch(0.965 0.003 264.531);
+  --popover: oklch(0.195 0.008 285.823);
+  --popover-foreground: oklch(0.965 0.003 264.531);
+  --primary: oklch(0.64 0.185 259.8);
+  --primary-foreground: oklch(0.141 0.005 285.823);
+  --secondary: oklch(0.24 0.01 285.823);
+  --secondary-foreground: oklch(0.965 0.003 264.531);
+  --muted: oklch(0.23 0.01 285.823);
+  --muted-foreground: oklch(0.68 0.012 264.531);
+  --accent: oklch(0.25 0.012 285.823);
+  --accent-foreground: oklch(0.965 0.003 264.531);
+  --destructive: oklch(0.65 0.21 25.331);
+  --destructive-foreground: oklch(0.985 0 0);
+  --border: oklch(0.28 0.012 285.823);
+  --input: oklch(0.3 0.012 285.823);
+  --ring: oklch(0.64 0.185 259.8);
+  --success: oklch(0.68 0.16 149.214);
+  --success-foreground: oklch(0.141 0.005 285.823);
+  --warning: oklch(0.76 0.16 70.08);
+  --warning-foreground: oklch(0.141 0.005 285.823);
+  --info: oklch(0.68 0.16 254.624);
+  --info-foreground: oklch(0.141 0.005 285.823);
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+  body {
+    background-color: var(--background);
+    color: var(--foreground);
+  }
+}

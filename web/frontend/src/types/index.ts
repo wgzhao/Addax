@@ -1,0 +1,371 @@
+export type Role = 'admin' | 'user' | 'guest';
+
+export interface ServerUser {
+  id: string;
+  username: string;
+  role: Role;
+  displayName?: string;
+  email?: string;
+  remark?: string;
+  enabled: boolean;
+  createdAt: number;
+  updatedAt: number;
+  lastLoginAt?: number;
+  passwordChangedAt?: number;
+}
+
+export interface LoginResponse {
+  token: string;
+  expiresAt: number;
+  user: ServerUser;
+  operateSources: string[];
+}
+
+export interface AuthMeResponse {
+  authEnabled: boolean;
+  authenticated: boolean;
+  user?: ServerUser;
+  operateSources?: string[];
+}
+
+export interface HealthResponse {
+  status: string;
+  version: string;
+  uptimeSec: number;
+  workerCount: number;
+  timestampUnix: number;
+}
+
+export interface ParamSpec {
+  name: string;
+  type: string;
+  required?: boolean;
+  default?: unknown;
+  secret?: boolean;
+  description?: string;
+}
+
+export interface PluginDescriptor {
+  name: string;
+  kind: 'reader' | 'writer' | string;
+  family: string;
+  capabilities?: string[];
+  params?: ParamSpec[];
+}
+
+export interface WorkerInfo {
+  workerId: string;
+  hostname: string;
+  version: string;
+  os: string;
+  arch: string;
+  labels: Record<string, string>;
+  maxSlots: number;
+  activeSlots: number;
+  connectedAt: number;
+  lastHeartbeat: number;
+  memAllocMB: number;
+}
+
+export interface DataSource {
+  id: string;
+  name: string;
+  plugin: string;
+  kind: 'reader' | 'writer' | string;
+  config: Record<string, any>;
+  workerLabels?: Record<string, string>;
+  description?: string;
+  enabled: boolean;
+  targetFamily?: 'HDFS' | 'RDBMS' | string;
+  scheduleCron?: string;
+  calendar?: string;
+  maxConcurrency?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface DataSourcePayload {
+  name: string;
+  plugin: string;
+  kind?: 'reader' | 'writer';
+  config: Record<string, any>;
+  workerLabels?: Record<string, string>;
+  description?: string;
+  enabled?: boolean;
+  targetFamily?: string;
+  scheduleCron?: string;
+  calendar?: string;
+  maxConcurrency?: number;
+}
+
+export interface TableBrief {
+  schema?: string;
+  name: string;
+  type?: string;
+  comment?: string;
+}
+
+export interface ColumnMetadata {
+  name: string;
+  rawType: string;
+  canonicalType: string;
+  nullable: boolean;
+  primaryKey?: boolean;
+  length?: number;
+  precision?: number;
+  scale?: number;
+  comment?: string;
+}
+
+export interface TableMetadata {
+  schema?: string;
+  name: string;
+  type?: string;
+  comment?: string;
+  columns: ColumnMetadata[];
+  primaryKeys?: string[];
+}
+
+export interface CollectableTableView {
+  name: string;
+  type?: string;
+  comment?: string;
+  state: 'AVAILABLE' | 'RETIRED' | 'COLLECTED' | string;
+  collectionId?: string;
+  paused?: boolean;
+  retiredAt?: number;
+  retiredBy?: string;
+}
+
+export interface Collection {
+  id: string;
+  name: string;
+  description?: string;
+  sourceId: string;
+  sourceSchema: string;
+  sourceTable: string;
+  targetId: string;
+  targetSchema: string;
+  targetTable: string;
+  paused: boolean;
+  retiredAt?: number;
+  retiredBy?: string;
+  writeMode?: string;
+  schemaMode?: 'MANAGED' | 'EXTERNAL' | string;
+  targetSchemaFingerprint?: string;
+  splitPk?: string;
+  filter?: string;
+  parallelism?: number;
+  scheduleCron?: string;
+  calendar?: string;
+  timeoutSec?: number;
+  targetOptions?: Record<string, any>;
+  readerOverrides?: Record<string, any>;
+  writerOverrides?: Record<string, any>;
+  workerLabels?: Record<string, string>;
+  lastStatus?: string;
+  lastExecId?: string;
+  lastBizDate?: string;
+  lastRunAt?: number;
+  createdAt: number;
+  updatedAt: number;
+  sourceName?: string;
+  sourcePlugin?: string;
+  sourceEnabled: boolean;
+  targetName?: string;
+  targetPlugin?: string;
+  targetFamily?: string;
+  targetEnabled: boolean;
+}
+
+export interface CollectionPayload {
+  name?: string;
+  description?: string;
+  sourceId?: string;
+  sourceSchema?: string;
+  sourceTable?: string;
+  targetId?: string;
+  targetSchema?: string;
+  targetTable?: string;
+  writeMode?: string;
+  schemaMode?: 'MANAGED' | 'EXTERNAL' | string;
+  splitPk?: string;
+  filter?: string;
+  parallelism?: number;
+  scheduleCron?: string;
+  calendar?: string;
+  timeoutSec?: number;
+  targetOptions?: Record<string, any>;
+  readerOverrides?: Record<string, any>;
+  writerOverrides?: Record<string, any>;
+  workerLabels?: Record<string, string>;
+}
+
+export interface ColumnMapping {
+  collectionId?: string;
+  ordinalNo: number;
+  sourceColumn: string;
+  targetColumn: string;
+  sourceType?: string;
+  canonicalType?: string;
+  targetType?: string;
+  nullable: boolean;
+  primaryKey?: boolean;
+  length?: number;
+  precision?: number;
+  scale?: number;
+  comment?: string;
+  sourceActive: boolean;
+  updatedAt?: number;
+}
+
+export interface PartitionBinding {
+  collectionId?: string;
+  ordinalNo: number;
+  partitionName: string;
+  partitionType?: string;
+  valueType: 'BIZ_DATE' | 'NATURAL_DATE' | 'WORK_DATE' | 'TRADE_DATE' | 'CONSTANT' | string;
+  constantValue?: string;
+  dateFormat?: string;
+  updatedAt?: number;
+}
+
+export interface SchemaChange {
+  id: string;
+  collectionId: string;
+  sourceSchema?: string;
+  sourceTable: string;
+  columnName: string;
+  changeType: 'ADDED' | 'REMOVED' | 'TYPE_CHANGED' | 'COMMENT_CHANGED' | string;
+  oldSourceType?: string;
+  newSourceType?: string;
+  oldComment?: string;
+  newComment?: string;
+  detectedAt: number;
+}
+
+export interface ContractFinding {
+  severity: 'ERROR' | 'WARNING' | string;
+  code: string;
+  column?: string;
+  expected?: string;
+  actual?: string;
+  message: string;
+}
+
+export interface TargetContractReport {
+  status: 'READY' | 'WARNING' | 'ERROR' | string;
+  schemaMode: string;
+  targetFamily?: string;
+  dialect?: string;
+  checkedAt: number;
+  fingerprint: string;
+  targetExists: boolean;
+  targetTable?: TableMetadata;
+  findings: ContractFinding[];
+}
+
+export interface DDLPlan {
+  action: 'CREATE_TABLE' | 'ALTER_TABLE' | 'NO_CHANGE' | 'VALIDATE_EXTERNAL' | string;
+  summary: string;
+  statements: string[];
+}
+
+export interface SchemaPlanPreview {
+  collectionId: string;
+  schemaMode: string;
+  sourceTable?: TableMetadata;
+  mappings: ColumnMapping[];
+  partitions: PartitionBinding[];
+  contract: TargetContractReport;
+  ddlPlan: DDLPlan;
+}
+
+export interface JobPreviewResponse {
+  collectionId: string;
+  bizDate: string;
+  jobConfig: Record<string, any>;
+  definitionSnapshot: Record<string, any>;
+}
+
+export interface Execution {
+  id: string;
+  jobId: string;
+  jobName: string;
+  collectionId?: string;
+  triggerType?: string;
+  bizDate?: string;
+  fillbackBatchId?: string;
+  status: string;
+  workerId?: string;
+  exitCode: number;
+  errorMessage?: string;
+  totalRows: number;
+  failedRows: number;
+  totalBytes: number;
+  splitsDone: number;
+  splitsTotal: number;
+  rowsPerSec: number;
+  mbPerSec: number;
+  lastLogSeq: number;
+  createdAt: number;
+  startedAt?: number;
+  finishedAt?: number;
+}
+
+export interface LogEntry {
+  executionId: string;
+  seq: number;
+  stream: string;
+  data: string;
+  timestamp: number;
+}
+
+export interface FillbackRequest {
+  collectionIds: string[];
+  dates?: string[];
+  startDate?: string;
+  endDate?: string;
+}
+
+export interface FillbackBatch {
+  id: string;
+  submitter?: string;
+  dates: string[];
+  collectionIds: string[];
+  totalItems: number;
+  skippedCount: number;
+  createdAt: number;
+}
+
+export interface FillbackCounts {
+  total: number;
+  pending: number;
+  running: number;
+  succeeded: number;
+  failed: number;
+  cancelled: number;
+  skipped: number;
+}
+
+export interface FillbackItem {
+  id: string;
+  batchId: string;
+  collectionId: string;
+  collectionName?: string;
+  bizDate: string;
+  status: string;
+  executionId?: string;
+  skipReason?: string;
+  errorMessage?: string;
+  createdAt: number;
+  startedAt?: number;
+  finishedAt?: number;
+}
+
+export interface FillbackDetail {
+  batch: FillbackBatch;
+  state: string;
+  counts: FillbackCounts;
+  items: FillbackItem[];
+}

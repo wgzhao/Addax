@@ -1,0 +1,440 @@
+import { useMemo, useState } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import type { ColumnDef } from '@tanstack/react-table';
+import { CalendarSync, FileText, RefreshCw, RotateCcw, Square } from 'lucide-react';
+import { toast } from 'sonner';
+import { DataTable } from '@/components/common/data-table';
+import { PageHeader } from '@/components/common/page-header';
+import { StatusBadge } from '@/components/common/status-badge';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent } from '@/components/ui/card';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { NativeSelect } from '@/components/ui/native-select';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { useAuth } from '@/hooks/use-auth';
+import { formatBytes, formatDuration, formatNumber, formatTimestamp, isTerminalStatus, yesterdayISO } from '@/lib/format';
+import { collectionService, taskService } from '@/services';
+import type { Collection, Execution, FillbackBatch, FillbackDetail } from '@/types';
+
+export function TaskPage() {
+  const { isAdmin, hasOperateSources, canOperateSource } = useAuth();
+  const navigate = useNavigate();
+  const qc = useQueryClient();
+
+  const [execColId, setExecColId] = useState('');
+  const [execStatus, setExecStatus] = useState('');
+
+  const [fbOpen, setFbOpen] = useState(false);
+  const [fbColIds, setFbColIds] = useState<string[]>([]);
+  const [fbStart, setFbStart] = useState(yesterdayISO);
+  const [fbEnd, setFbEnd] = useState(yesterdayISO);
+  const [fbSubmitting, setFbSubmitting] = useState(false);
+
+  const [detail, setDetail] = useState<FillbackDetail | null>(null);
+  const [cancellingBatch, setCancellingBatch] = useState(false);
+
+  const { data: collections = [] } = useQuery({
+    queryKey: ['collections', 'all'],
+    queryFn: () => collectionService.list({ scope: 'all' }),
+  });
+  const { data: executions = [], isFetching: fe, refetch: re } = useQuery({
+    queryKey: ['executions', execColId],
+    queryFn: () => taskService.listExecutions({ collectionId: execColId || undefined, limit: 100 }),
+  });
+  const { data: batches = [], isFetching: fb, refetch: rf } = useQuery({
+    queryKey: ['fillbacks'],
+    queryFn: () => taskService.listFillbacks(undefined, 50),
+  });
+
+  const colMap = useMemo(() => {
+    const m = new Map<string, Collection>();
+    collections.forEach(c => m.set(c.id, c));
+    return m;
+  }, [collections]);
+
+  const operableCols = useMemo(
+    () => collections.filter(c => !c.retiredAt && canOperateSource(c.sourceId)),
+    [collections, canOperateSource]
+  );
+
+  const filteredExecs = useMemo(
+    () => (execStatus ? executions.filter(e => e.status === execStatus) : executions),
+    [executions, execStatus]
+  );
+
+  const canOpExec = (ex: Execution) => {
+    if (isAdmin) return true;
+    const c = ex.collectionId ? colMap.get(ex.collectionId) : undefined;
+    return Boolean(c && canOperateSource(c.sourceId));
+  };
+
+  const canCancelBatch = (d: FillbackDetail) => {
+    if (isAdmin) return true;
+    return (d.batch.collectionIds || []).every(cid => {
+      const c = colMap.get(cid);
+      return Boolean(c && canOperateSource(c.sourceId));
+    });
+  };
+
+  const cancelExec = async (ex: Execution) => {
+    try {
+      await taskService.cancelExecution(ex.id);
+      toast.info(`已取消 ${ex.id}`);
+      void qc.invalidateQueries({ queryKey: ['executions'] });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '取消失败');
+    }
+  };
+
+  const rerunExec = async (ex: Execution) => {
+    try {
+      const next = await taskService.rerunExecution(ex.id);
+      toast.success(`已发起重跑 ${next.id}`);
+      navigate(`/logs?executionId=${encodeURIComponent(next.id)}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '重跑失败');
+    }
+  };
+
+  const submitFillback = async () => {
+    if (!fbColIds.length || !fbStart || !fbEnd) {
+      toast.warning('请选择采集表及起止日期');
+      return;
+    }
+    setFbSubmitting(true);
+    try {
+      const res = await taskService.submitFillback({
+        collectionIds: fbColIds,
+        startDate: fbStart,
+        endDate: fbEnd,
+      });
+      setFbOpen(false);
+      setDetail(res);
+      toast.success(`补数批次 ${res.batch.id} 已提交`);
+      void qc.invalidateQueries({ queryKey: ['fillbacks'] });
+      void qc.invalidateQueries({ queryKey: ['executions'] });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '提交补数失败');
+    } finally {
+      setFbSubmitting(false);
+    }
+  };
+
+  const openBatch = async (id: string) => {
+    try {
+      setDetail(await taskService.getFillback(id));
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '获取批次详情失败');
+    }
+  };
+
+  const cancelBatch = async () => {
+    if (!detail) return;
+    setCancellingBatch(true);
+    try {
+      const res = await taskService.cancelFillback(detail.batch.id);
+      setDetail(res);
+      toast.info('已取消补数批次');
+      void qc.invalidateQueries({ queryKey: ['fillbacks'] });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '取消失败');
+    } finally {
+      setCancellingBatch(false);
+    }
+  };
+
+  const execColumns: ColumnDef<Execution>[] = [
+    {
+      accessorKey: 'id',
+      header: '执行 ID / 任务',
+      cell: ({ row }) => (
+        <div>
+          <Link to={`/logs?executionId=${encodeURIComponent(row.original.id)}`} className="font-mono font-medium text-primary hover:underline">
+            {row.original.id}
+          </Link>
+          <div className="text-xs text-muted-foreground">{row.original.jobName}</div>
+        </div>
+      ),
+    },
+    {
+      id: 'trigger',
+      header: '触发 / 日期',
+      enableSorting: false,
+      cell: ({ row }) => (
+        <div className="space-y-0.5 text-xs">
+          <Badge variant="outline" className="font-mono">{row.original.triggerType || 'manual'}</Badge>
+          {row.original.bizDate && <div className="font-mono text-muted-foreground">{row.original.bizDate}</div>}
+        </div>
+      ),
+    },
+    {
+      accessorKey: 'status',
+      header: '状态 / Worker',
+      cell: ({ row }) => (
+        <div className="space-y-0.5">
+          <StatusBadge status={row.original.status} />
+          {row.original.workerId && <div className="font-mono text-xs text-muted-foreground">{row.original.workerId}</div>}
+        </div>
+      ),
+    },
+    {
+      id: 'metrics',
+      header: '进度指标',
+      enableSorting: false,
+      cell: ({ row }) => (
+        <div className="font-mono text-xs">
+          <div>{formatNumber(row.original.totalRows)} 行 · {formatBytes(row.original.totalBytes)}</div>
+          {row.original.splitsTotal > 0 && (
+            <div className="text-muted-foreground">Splits {row.original.splitsDone}/{row.original.splitsTotal}</div>
+          )}
+        </div>
+      ),
+    },
+    { id: 'dur', header: '耗时', enableSorting: false, cell: ({ row }) => <span className="font-mono text-xs">{formatDuration(row.original.startedAt, row.original.finishedAt)}</span> },
+    { accessorKey: 'createdAt', header: '创建时间', cell: ({ row }) => <span className="text-xs tabular-nums text-muted-foreground">{formatTimestamp(row.original.createdAt)}</span> },
+    {
+      id: 'actions',
+      header: () => <span className="block text-right">操作</span>,
+      enableSorting: false,
+      cell: ({ row }) => {
+        const ex = row.original;
+        return (
+          <div className="flex items-center justify-end gap-0.5">
+            <Button variant="ghost" size="icon" title="实时日志" asChild>
+              <Link to={`/logs?executionId=${encodeURIComponent(ex.id)}`}><FileText className="text-primary" /></Link>
+            </Button>
+            {canOpExec(ex) && (
+              !isTerminalStatus(ex.status) ? (
+                <Button variant="ghost" size="icon" title="取消执行" onClick={() => void cancelExec(ex)}>
+                  <Square className="text-destructive" />
+                </Button>
+              ) : (
+                <Button variant="ghost" size="icon" title="重跑" onClick={() => void rerunExec(ex)}>
+                  <RotateCcw className="text-info" />
+                </Button>
+              )
+            )}
+          </div>
+        );
+      },
+    },
+  ];
+
+  const batchColumns: ColumnDef<FillbackBatch>[] = [
+    {
+      accessorKey: 'id',
+      header: '批次 ID',
+      cell: ({ row }) => (
+        <div>
+          <div className="font-mono font-medium">{row.original.id}</div>
+          <div className="text-xs text-muted-foreground">提交人：{row.original.submitter || '-'}</div>
+        </div>
+      ),
+    },
+    {
+      id: 'scope',
+      header: '补数范围',
+      enableSorting: false,
+      cell: ({ row }) => {
+        const ds = row.original.dates || [];
+        return (
+          <div className="text-xs">
+            <div>{row.original.collectionIds?.length || 0} 张表 × {ds.length} 天</div>
+            <div className="font-mono text-muted-foreground">{ds.length <= 3 ? ds.join(', ') : `${ds[0]} ~ ${ds[ds.length - 1]}`}</div>
+          </div>
+        );
+      },
+    },
+    {
+      id: 'counts',
+      header: '任务数',
+      enableSorting: false,
+      cell: ({ row }) => <span className="font-mono text-xs">总计 {row.original.totalItems} / 跳过 {row.original.skippedCount}</span>,
+    },
+    { accessorKey: 'createdAt', header: '创建时间', cell: ({ row }) => <span className="text-xs tabular-nums text-muted-foreground">{formatTimestamp(row.original.createdAt)}</span> },
+    {
+      id: 'actions',
+      header: () => <span className="block text-right">操作</span>,
+      enableSorting: false,
+      cell: ({ row }) => (
+        <div className="text-right">
+          <Button variant="link" size="sm" onClick={() => void openBatch(row.original.id)}>进度详情</Button>
+        </div>
+      ),
+    },
+  ];
+
+  const isBatchDone = (st?: string) =>
+    ['succeeded', 'failed', 'cancelled', 'partial', 'completed'].includes((st || '').toLowerCase());
+
+  return (
+    <div className="space-y-4">
+      <PageHeader
+        title="任务与补数"
+        subtitle="查看执行历史、提交多表/多日期补数批次，支持实时日志查看、取消与重跑。"
+        actions={
+          <>
+            <Button variant="outline" size="sm" onClick={() => { void re(); void rf(); }} disabled={fe || fb}>
+              <RefreshCw className={fe || fb ? 'animate-spin' : ''} />刷新
+            </Button>
+            {hasOperateSources && (
+              <Button size="sm" onClick={() => { setFbColIds([]); setFbOpen(true); }}>
+                <CalendarSync />提交补数批次
+              </Button>
+            )}
+          </>
+        }
+      />
+
+      <Tabs defaultValue="executions">
+        <TabsList>
+          <TabsTrigger value="executions">执行历史 ({executions.length})</TabsTrigger>
+          <TabsTrigger value="fillbacks">补数批次 ({batches.length})</TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="executions" className="space-y-3">
+          <Card>
+            <CardContent className="flex flex-wrap items-center gap-3 py-3">
+              <div className="w-64">
+                <NativeSelect value={execColId} onChange={e => setExecColId(e.target.value)}>
+                  <option value="">全部采集表</option>
+                  {collections.map(c => <option key={c.id} value={c.id}>{c.name} ({c.id})</option>)}
+                </NativeSelect>
+              </div>
+              <div className="w-40">
+                <NativeSelect value={execStatus} onChange={e => setExecStatus(e.target.value)}>
+                  <option value="">全部状态</option>
+                  <option value="pending">等待中</option>
+                  <option value="dispatched">已派发</option>
+                  <option value="running">运行中</option>
+                  <option value="succeeded">成功</option>
+                  <option value="failed">失败</option>
+                  <option value="cancelled">已取消</option>
+                </NativeSelect>
+              </div>
+            </CardContent>
+          </Card>
+          <Card>
+            <DataTable columns={execColumns} data={filteredExecs} loading={fe} emptyText="暂无执行记录" getRowId={e => e.id} />
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="fillbacks">
+          <Card>
+            <DataTable columns={batchColumns} data={batches} loading={fb} emptyText="暂无补数批次" getRowId={b => b.id} />
+          </Card>
+        </TabsContent>
+      </Tabs>
+
+      {/* Submit Fillback Dialog */}
+      <Dialog open={fbOpen} onOpenChange={setFbOpen}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader><DialogTitle>提交补数批次</DialogTitle></DialogHeader>
+          <DialogBody className="space-y-4">
+            <div className="space-y-1.5">
+              <Label>选择采集表（{fbColIds.length}）*</Label>
+              <div className="max-h-48 space-y-1.5 overflow-y-auto rounded-md border border-border p-2.5">
+                {operableCols.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">暂无可操作的采集表</p>
+                ) : operableCols.map(c => (
+                  <label key={c.id} className="flex cursor-pointer items-center gap-2 text-sm">
+                    <Checkbox
+                      checked={fbColIds.includes(c.id)}
+                      onCheckedChange={() =>
+                        setFbColIds(prev => prev.includes(c.id) ? prev.filter(x => x !== c.id) : [...prev, c.id])
+                      }
+                    />
+                    <span>{c.name}</span>
+                    <span className="font-mono text-xs text-muted-foreground">{c.sourceName || c.sourceId}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1.5"><Label>开始日期 *</Label><Input type="date" value={fbStart} onChange={e => setFbStart(e.target.value)} /></div>
+              <div className="space-y-1.5"><Label>结束日期 *</Label><Input type="date" value={fbEnd} onChange={e => setFbEnd(e.target.value)} /></div>
+            </div>
+            <p className="text-xs text-muted-foreground">已成功采集的日期将自动跳过，单次最多 366 天。</p>
+          </DialogBody>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setFbOpen(false)}>取消</Button>
+            <Button disabled={fbSubmitting} onClick={() => void submitFillback()}>
+              {fbSubmitting ? '提交中…' : '提交补数'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Fillback Detail Dialog */}
+      <Dialog open={Boolean(detail)} onOpenChange={val => !val && setDetail(null)}>
+        <DialogContent className="max-w-3xl">
+          <DialogHeader>
+            <DialogTitle>
+              补数批次进度 <span className="ml-2 font-mono text-xs font-normal text-muted-foreground">{detail?.batch.id}</span>
+            </DialogTitle>
+          </DialogHeader>
+          {detail && (
+            <DialogBody className="space-y-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <StatusBadge status={detail.state} />
+                <Badge variant="outline">总计 {detail.counts.total}</Badge>
+                <Badge variant="info">运行 {detail.counts.running}</Badge>
+                <Badge variant="warning">等待 {detail.counts.pending}</Badge>
+                <Badge variant="success">成功 {detail.counts.succeeded}</Badge>
+                <Badge variant="destructive">失败 {detail.counts.failed}</Badge>
+                <Badge variant="secondary">跳过 {detail.counts.skipped}</Badge>
+                <Button variant="ghost" size="sm" className="ml-auto" onClick={() => void openBatch(detail.batch.id)}>
+                  <RefreshCw />刷新进度
+                </Button>
+              </div>
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>采集表</TableHead>
+                    <TableHead>业务日期</TableHead>
+                    <TableHead>状态</TableHead>
+                    <TableHead>说明 / 错误</TableHead>
+                    <TableHead className="text-right">日志</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {detail.items.map(it => (
+                    <TableRow key={it.id}>
+                      <TableCell className="font-mono text-xs">{it.collectionName || it.collectionId}</TableCell>
+                      <TableCell className="font-mono text-xs">{it.bizDate}</TableCell>
+                      <TableCell><StatusBadge status={it.status} /></TableCell>
+                      <TableCell className="text-xs text-muted-foreground">{it.errorMessage || it.skipReason || '-'}</TableCell>
+                      <TableCell className="text-right">
+                        {it.executionId && (
+                          <Button variant="link" size="sm" asChild onClick={() => setDetail(null)}>
+                            <Link to={`/logs?executionId=${encodeURIComponent(it.executionId)}`}>查看</Link>
+                          </Button>
+                        )}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </DialogBody>
+          )}
+          <DialogFooter className="justify-between">
+            <div>
+              {detail && canCancelBatch(detail) && !isBatchDone(detail.state) && (
+                <Button variant="destructive" size="sm" disabled={cancellingBatch} onClick={() => void cancelBatch()}>
+                  取消批次
+                </Button>
+              )}
+            </div>
+            <Button variant="outline" onClick={() => setDetail(null)}>关闭</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}

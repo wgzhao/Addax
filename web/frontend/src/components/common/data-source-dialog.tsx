@@ -1,0 +1,803 @@
+import { useEffect, useMemo, useState } from 'react';
+import { Eye, EyeOff, Loader2, PlugZap } from 'lucide-react';
+import { toast } from 'sonner';
+import { Alert } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import {
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { NativeSelect } from '@/components/ui/native-select';
+import { Switch } from '@/components/ui/switch';
+import { Textarea } from '@/components/ui/textarea';
+import { labelsToList, parseLabelsList, prettyJSON } from '@/lib/format';
+import {
+  detectJdbcPlugin,
+  extractJdbcUrl,
+  extractMongoAddresses,
+  inferConnectionTypeFromPlugin,
+  type ConnectionType,
+} from '@/lib/plugin-detect';
+import { dataSourceService, systemService } from '@/services';
+import type { DataSource, DataSourcePayload, PluginDescriptor, WorkerInfo } from '@/types';
+
+interface DataSourceDialogProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  kind: 'reader' | 'writer';
+  item: DataSource | null;
+  plugins: PluginDescriptor[];
+  onSaved: () => void;
+}
+
+export function DataSourceDialog({
+  open,
+  onOpenChange,
+  kind,
+  item,
+  plugins,
+  onSaved,
+}: DataSourceDialogProps) {
+  const kindLabel = kind === 'writer' ? '目标端' : '采集源';
+  const isEditing = Boolean(item?.id);
+
+  const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
+  const [showRawJson, setShowRawJson] = useState(false);
+  const [jsonError, setJsonError] = useState('');
+  const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [workers, setWorkers] = useState<WorkerInfo[]>([]);
+
+  const [name, setName] = useState('');
+  const [scheduleCron, setScheduleCron] = useState('');
+  const [calendar, setCalendar] = useState('');
+  const [maxConcurrency, setMaxConcurrency] = useState(0);
+  const [enabled, setEnabled] = useState(true);
+  const [description, setDescription] = useState('');
+
+  const [connectionType, setConnectionType] = useState<ConnectionType>('JDBC');
+  const [customPlugin, setCustomPlugin] = useState('');
+  const [extraOptionsText, setExtraOptionsText] = useState('');
+  const [rawJsonText, setRawJsonText] = useState('{}');
+  const [selectedLabels, setSelectedLabels] = useState<string[]>([]);
+
+  // Structured connection state
+  const [jdbcUrl, setJdbcUrl] = useState('');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [fetchSize, setFetchSize] = useState(1024);
+
+  const [mongoAddress, setMongoAddress] = useState('');
+  const [mongoDb, setMongoDb] = useState('');
+  const [mongoAuthDb, setMongoAuthDb] = useState('admin');
+
+  const [esEndpoint, setEsEndpoint] = useState('');
+
+  const [hdfsDefaultFS, setHdfsDefaultFS] = useState('');
+  const [hdfsPath, setHdfsPath] = useState('');
+  const [hdfsFileType, setHdfsFileType] = useState('orc');
+  const [hdfsCompress, setHdfsCompress] = useState('snappy');
+  const [hdfsDelimiter, setHdfsDelimiter] = useState('\\t');
+  const [hdfsSitePath, setHdfsSitePath] = useState('');
+  const [haveKerberos, setHaveKerberos] = useState(false);
+  const [krbPrincipal, setKrbPrincipal] = useState('');
+  const [krbKeytab, setKrbKeytab] = useState('');
+  const [krbConf, setKrbConf] = useState('');
+
+  const populateStructured = (cfg: Record<string, any>, type: ConnectionType) => {
+    setExtraOptionsText('');
+    if (type === 'JDBC' || type === 'DORIS') {
+      setJdbcUrl(extractJdbcUrl(cfg));
+      setUsername(String(cfg.username || ''));
+      setPassword(String(cfg.password || ''));
+      setFetchSize(Number(cfg.fetchSize) || 1024);
+      const { connection, jdbcUrl: _u, username: _n, password: _p, fetchSize: _f, ...rest } = cfg;
+      setExtraOptionsText(Object.keys(rest).length ? prettyJSON(rest) : '');
+    } else if (type === 'MONGODB') {
+      setMongoAddress(extractMongoAddresses(cfg));
+      setMongoDb(String(cfg.database || cfg.connection?.[0]?.database || ''));
+      setMongoAuthDb(String(cfg.authDb || cfg.connection?.[0]?.authDb || 'admin'));
+      setUsername(String(cfg.username || ''));
+      setPassword(String(cfg.password || ''));
+      const { address, database, authDb, username: _n, password: _p, connection, ...rest } = cfg;
+      setExtraOptionsText(Object.keys(rest).length ? prettyJSON(rest) : '');
+    } else if (type === 'ELASTICSEARCH') {
+      setEsEndpoint(String(cfg.endpoint || ''));
+      setUsername(String(cfg.username || ''));
+      setPassword(String(cfg.password || ''));
+      const { endpoint, username: _n, password: _p, ...rest } = cfg;
+      setExtraOptionsText(Object.keys(rest).length ? prettyJSON(rest) : '');
+    } else if (type === 'HDFS') {
+      setHdfsDefaultFS(String(cfg.defaultFS || ''));
+      setHdfsPath(String(cfg.path || ''));
+      setUsername(String(cfg.username || cfg.hadoopUser || ''));
+      setHdfsFileType(String(cfg.fileType || 'orc'));
+      setHdfsCompress(String(cfg.compress || 'snappy'));
+      setHdfsDelimiter(String(cfg.fieldDelimiter || '\\t'));
+      setHdfsSitePath(String(cfg.hdfsSitePath || ''));
+      setHaveKerberos(Boolean(cfg.haveKerberos));
+      setKrbPrincipal(String(cfg.kerberosPrincipal || ''));
+      setKrbKeytab(String(cfg.kerberosKeytabFilePath || ''));
+      setKrbConf(String(cfg.kerberosKrb5ConfPath || ''));
+      const {
+        defaultFS, path, username: _n, hadoopUser, fileType, compress, fieldDelimiter,
+        hdfsSitePath: _s, haveKerberos: _hk, kerberosPrincipal, kerberosKeytabFilePath, kerberosKrb5ConfPath,
+        ...rest
+      } = cfg;
+      setExtraOptionsText(Object.keys(rest).length ? prettyJSON(rest) : '');
+    }
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    setTestResult(null);
+    setJsonError('');
+    setShowPassword(false);
+    setShowRawJson(false);
+
+    if (item) {
+      setName(item.name || '');
+      setScheduleCron(item.scheduleCron || '');
+      setCalendar(item.calendar || '');
+      setMaxConcurrency(item.maxConcurrency || 0);
+      setEnabled(item.enabled !== false);
+      setDescription(item.description || '');
+      setSelectedLabels(labelsToList(item.workerLabels));
+      const inferred = inferConnectionTypeFromPlugin(item.plugin, kind, item.config);
+      setConnectionType(inferred);
+      setCustomPlugin(item.plugin || '');
+      setRawJsonText(prettyJSON(item.config || {}));
+      if (inferred !== 'CUSTOM') populateStructured(item.config || {}, inferred);
+    } else {
+      setName('');
+      setScheduleCron('');
+      setCalendar('');
+      setMaxConcurrency(0);
+      setEnabled(true);
+      setDescription('');
+      setSelectedLabels([]);
+      setConnectionType('JDBC');
+      setCustomPlugin('');
+      setJdbcUrl('');
+      setUsername('');
+      setPassword('');
+      setFetchSize(1024);
+      setMongoAddress('');
+      setMongoDb('');
+      setMongoAuthDb('admin');
+      setEsEndpoint('');
+      setHdfsDefaultFS('');
+      setHdfsPath('');
+      setHdfsFileType('orc');
+      setHdfsCompress('snappy');
+      setHdfsDelimiter('\\t');
+      setHdfsSitePath('');
+      setHaveKerberos(false);
+      setKrbPrincipal('');
+      setKrbKeytab('');
+      setKrbConf('');
+      setExtraOptionsText('');
+      setRawJsonText('{}');
+    }
+
+    systemService.workers().then(setWorkers).catch(() => setWorkers([]));
+  }, [open, item, kind]);
+
+  const pluginOptions = useMemo(
+    () => plugins.filter(p => p.kind === kind),
+    [plugins, kind]
+  );
+
+  const detected = useMemo(() => {
+    if (connectionType === 'JDBC' || connectionType === 'DORIS') {
+      return detectJdbcPlugin(jdbcUrl, kind, plugins, connectionType);
+    }
+    if (connectionType === 'MONGODB') {
+      return { dialect: 'MongoDB', plugin: kind === 'writer' ? 'mongodbwriter' : 'mongodbreader', supported: true };
+    }
+    if (connectionType === 'ELASTICSEARCH') {
+      return { dialect: 'Elasticsearch', plugin: kind === 'writer' ? 'elasticsearchwriter' : 'elasticsearchreader', supported: true };
+    }
+    if (connectionType === 'HDFS') {
+      return { dialect: 'HDFS / Hive', plugin: kind === 'writer' ? 'hdfswriter' : 'hdfsreader', supported: true };
+    }
+    return null;
+  }, [connectionType, jdbcUrl, kind, plugins]);
+
+  const effectivePlugin = connectionType === 'CUSTOM' ? customPlugin.trim() : detected?.plugin || '';
+
+  const availableLabels = useMemo(() => {
+    const set = new Set<string>();
+    for (const w of workers) {
+      for (const [k, v] of Object.entries(w.labels || {})) {
+        set.add(`${k}=${v}`);
+      }
+    }
+    return Array.from(set).sort();
+  }, [workers]);
+
+  const matchedWorkers = useMemo(() => {
+    const entries = Object.entries(parseLabelsList(selectedLabels));
+    if (entries.length === 0) return workers;
+    return workers.filter(w => entries.every(([k, v]) => w.labels && String(w.labels[k]) === v));
+  }, [workers, selectedLabels]);
+
+  const toggleLabel = (lbl: string) => {
+    setSelectedLabels(prev => (prev.includes(lbl) ? prev.filter(x => x !== lbl) : [...prev, lbl]));
+  };
+
+  const buildStructuredConfig = (): Record<string, any> | null => {
+    let extra: Record<string, any> = {};
+    if (extraOptionsText.trim()) {
+      try {
+        const parsed = JSON.parse(extraOptionsText);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          toast.error('高级选项必须是 JSON 对象');
+          return null;
+        }
+        extra = parsed;
+      } catch (err) {
+        toast.error(`高级选项 JSON 解析失败: ${err instanceof Error ? err.message : err}`);
+        return null;
+      }
+    }
+
+    if (connectionType === 'JDBC' || connectionType === 'DORIS') {
+      const url = jdbcUrl.trim();
+      const cfg: Record<string, any> = {
+        ...extra,
+        connection:
+          Array.isArray(extra.connection) && extra.connection.length
+            ? [{ ...extra.connection[0], jdbcUrl: [url] }]
+            : [{ jdbcUrl: [url] }],
+      };
+      if (username.trim()) cfg.username = username.trim();
+      if (password) cfg.password = password;
+      if (kind === 'reader' && fetchSize > 0) cfg.fetchSize = Number(fetchSize);
+      return cfg;
+    }
+
+    if (connectionType === 'MONGODB') {
+      const cfg: Record<string, any> = {
+        ...extra,
+        address: mongoAddress.split(',').map(s => s.trim()).filter(Boolean),
+        database: mongoDb.trim(),
+      };
+      if (mongoAuthDb.trim()) cfg.authDb = mongoAuthDb.trim();
+      if (username.trim()) cfg.username = username.trim();
+      if (password) cfg.password = password;
+      return cfg;
+    }
+
+    if (connectionType === 'ELASTICSEARCH') {
+      const cfg: Record<string, any> = { ...extra, endpoint: esEndpoint.trim() };
+      if (username.trim()) cfg.username = username.trim();
+      if (password) cfg.password = password;
+      return cfg;
+    }
+
+    if (connectionType === 'HDFS') {
+      const cfg: Record<string, any> = { ...extra, defaultFS: hdfsDefaultFS.trim() };
+      if (hdfsPath.trim()) cfg.path = hdfsPath.trim();
+      if (username.trim()) cfg.username = username.trim();
+      if (kind === 'writer') {
+        cfg.fileType = hdfsFileType;
+        if (hdfsCompress !== 'none') cfg.compress = hdfsCompress;
+        if (hdfsDelimiter) cfg.fieldDelimiter = hdfsDelimiter;
+      }
+      if (hdfsSitePath.trim()) cfg.hdfsSitePath = hdfsSitePath.trim();
+      if (haveKerberos) {
+        cfg.haveKerberos = true;
+        if (krbPrincipal.trim()) cfg.kerberosPrincipal = krbPrincipal.trim();
+        if (krbKeytab.trim()) cfg.kerberosKeytabFilePath = krbKeytab.trim();
+        if (krbConf.trim()) cfg.kerberosKrb5ConfPath = krbConf.trim();
+      }
+      return cfg;
+    }
+
+    return extra;
+  };
+
+  const resolveConfig = (): Record<string, any> | null => {
+    setJsonError('');
+    if (showRawJson || connectionType === 'CUSTOM') {
+      try {
+        const parsed = JSON.parse(rawJsonText || '{}');
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          setJsonError('config 必须是 JSON 对象');
+          return null;
+        }
+        return parsed;
+      } catch (err) {
+        setJsonError(`JSON 解析失败: ${err instanceof Error ? err.message : err}`);
+        return null;
+      }
+    }
+    return buildStructuredConfig();
+  };
+
+  const toggleRawJson = () => {
+    setJsonError('');
+    if (!showRawJson) {
+      const cfg = buildStructuredConfig();
+      if (!cfg) return;
+      setRawJsonText(prettyJSON(cfg));
+      setShowRawJson(true);
+    } else {
+      try {
+        const parsed = JSON.parse(rawJsonText || '{}');
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          setJsonError('config 必须是 JSON 对象');
+          return;
+        }
+        populateStructured(parsed, connectionType);
+        setShowRawJson(false);
+      } catch (err) {
+        setJsonError(`JSON 解析失败: ${err instanceof Error ? err.message : err}`);
+      }
+    }
+  };
+
+  const handleTest = async () => {
+    const cfg = resolveConfig();
+    if (!cfg || !effectivePlugin) return;
+    setTesting(true);
+    setTestResult(null);
+    try {
+      await dataSourceService.testConnection({
+        plugin: effectivePlugin,
+        param: cfg,
+        workerLabels: parseLabelsList(selectedLabels),
+      });
+      setTestResult({ ok: true, message: '连通性测试通过' });
+    } catch (err) {
+      setTestResult({ ok: false, message: `连通性测试失败: ${err instanceof Error ? err.message : err}` });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) {
+      toast.warning('请输入名称');
+      return;
+    }
+    if (!effectivePlugin) {
+      toast.warning('未能推断插件类型，请检查连接地址或选择「其他 / 自定义插件」');
+      return;
+    }
+    const cfg = resolveConfig();
+    if (!cfg) return;
+
+    const payload: DataSourcePayload = {
+      name: name.trim(),
+      plugin: effectivePlugin,
+      kind,
+      config: cfg,
+      workerLabels: parseLabelsList(selectedLabels),
+      description: description.trim() || undefined,
+      enabled,
+      targetFamily: kind === 'writer' ? (connectionType === 'HDFS' ? 'HDFS' : 'RDBMS') : undefined,
+      scheduleCron: scheduleCron.trim() || undefined,
+      calendar: calendar || undefined,
+      maxConcurrency: Number(maxConcurrency) || 0,
+    };
+
+    setSaving(true);
+    try {
+      const saved = isEditing && item
+        ? await dataSourceService.update(item.id, payload)
+        : await dataSourceService.create(payload);
+      toast.success(`${kindLabel}「${saved.name}」已保存 (${saved.plugin})`);
+      onSaved();
+      onOpenChange(false);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : `保存${kindLabel}失败`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={val => !saving && onOpenChange(val)}>
+      <DialogContent className="max-w-3xl">
+        <DialogHeader>
+          <DialogTitle>{isEditing ? `编辑${kindLabel}` : `新增${kindLabel}`}</DialogTitle>
+        </DialogHeader>
+
+        <form onSubmit={e => void handleSubmit(e)} className="flex min-h-0 flex-1 flex-col">
+          <DialogBody className="space-y-5">
+            {/* Basic */}
+            <section className="space-y-3">
+              <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">基本信息</h4>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-12">
+                <div className="space-y-1.5 sm:col-span-5">
+                  <Label>名称 *</Label>
+                  <Input
+                    value={name}
+                    onChange={e => setName(e.target.value)}
+                    placeholder={kind === 'writer' ? '例如：ODS 数仓目标' : '例如：订单库 MySQL'}
+                  />
+                </div>
+                <div className="space-y-1.5 sm:col-span-3">
+                  <Label>默认调度</Label>
+                  <Input
+                    value={scheduleCron}
+                    onChange={e => setScheduleCron(e.target.value)}
+                    placeholder="02:30 或 Cron"
+                  />
+                </div>
+                <div className="space-y-1.5 sm:col-span-2">
+                  <Label>默认日历</Label>
+                  <NativeSelect value={calendar} onChange={e => setCalendar(e.target.value)}>
+                    <option value="">自然日</option>
+                    <option value="WORK_DAY">工作日</option>
+                    <option value="TRADE_DAY">交易日</option>
+                  </NativeSelect>
+                </div>
+                <div className="flex items-end gap-2 pb-1.5 sm:col-span-2">
+                  <Switch checked={enabled} onCheckedChange={setEnabled} id="ds-enabled" />
+                  <Label htmlFor="ds-enabled">启用</Label>
+                </div>
+                <div className="space-y-1.5 sm:col-span-4">
+                  <Label>最大并发数（0 不限）</Label>
+                  <Input
+                    type="number"
+                    min={0}
+                    value={maxConcurrency}
+                    onChange={e => setMaxConcurrency(Number(e.target.value) || 0)}
+                  />
+                </div>
+                <div className="space-y-1.5 sm:col-span-8">
+                  <Label>备注说明</Label>
+                  <Input value={description} onChange={e => setDescription(e.target.value)} />
+                </div>
+              </div>
+            </section>
+
+            <div className="border-t border-border" />
+
+            {/* Connection */}
+            <section className="space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">连接信息</h4>
+                {connectionType !== 'CUSTOM' && (
+                  <Button type="button" variant="ghost" size="sm" onClick={toggleRawJson}>
+                    {showRawJson ? '切换结构化表单' : '查看/编辑原始 JSON'}
+                  </Button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label>连接类型 *</Label>
+                  <NativeSelect
+                    value={connectionType}
+                    onChange={e => {
+                      const next = e.target.value as ConnectionType;
+                      setConnectionType(next);
+                      setTestResult(null);
+                      setJsonError('');
+                      if (next === 'CUSTOM' && !customPlugin && pluginOptions[0]) {
+                        setCustomPlugin(pluginOptions[0].name);
+                      }
+                    }}
+                  >
+                    <option value="JDBC">关系型数据库 (JDBC)</option>
+                    {kind === 'writer' && <option value="DORIS">Doris / StarRocks (JDBC)</option>}
+                    <option value="HDFS">HDFS / Hive</option>
+                    <option value="MONGODB">MongoDB</option>
+                    {kind === 'reader' && <option value="ELASTICSEARCH">Elasticsearch</option>}
+                    <option value="CUSTOM">其他 / 自定义插件</option>
+                  </NativeSelect>
+                </div>
+
+                {connectionType === 'CUSTOM' ? (
+                  <div className="space-y-1.5">
+                    <Label>自定义插件 *</Label>
+                    <NativeSelect value={customPlugin} onChange={e => setCustomPlugin(e.target.value)}>
+                      <option value="">请选择插件</option>
+                      {pluginOptions.map(p => (
+                        <option key={p.name} value={p.name}>
+                          {p.name} ({p.family})
+                        </option>
+                      ))}
+                    </NativeSelect>
+                  </div>
+                ) : effectivePlugin ? (
+                  <div className="flex flex-col justify-end gap-1 pb-1.5">
+                    <span className="text-xs text-muted-foreground">匹配插件</span>
+                    <Badge
+                      variant={detected?.supported === false ? 'warning' : 'success'}
+                      className="w-fit font-mono"
+                    >
+                      {detected?.dialect ? `${detected.dialect} · ` : ''}
+                      {effectivePlugin}
+                    </Badge>
+                  </div>
+                ) : null}
+              </div>
+
+              {detected?.note && (
+                <Alert variant={detected.supported ? 'info' : 'warning'}>{detected.note}</Alert>
+              )}
+
+              {showRawJson || connectionType === 'CUSTOM' ? (
+                <div className="space-y-1.5">
+                  <Label>插件 config (JSON)</Label>
+                  <Textarea
+                    rows={8}
+                    className="font-mono text-xs"
+                    value={rawJsonText}
+                    onChange={e => setRawJsonText(e.target.value)}
+                  />
+                  {jsonError && <p className="text-xs text-destructive">{jsonError}</p>}
+                </div>
+              ) : connectionType === 'JDBC' || connectionType === 'DORIS' ? (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5 sm:col-span-2">
+                    <Label>JDBC 连接地址 *</Label>
+                    <Input
+                      className="font-mono text-xs"
+                      value={jdbcUrl}
+                      onChange={e => setJdbcUrl(e.target.value)}
+                      placeholder={
+                        connectionType === 'DORIS'
+                          ? 'jdbc:mysql://fe-host:9030/db'
+                          : kind === 'writer'
+                            ? 'jdbc:postgresql://host:5432/db'
+                            : 'jdbc:mysql://host:3306/db'
+                      }
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>用户名</Label>
+                    <Input
+                      value={username}
+                      onChange={e => setUsername(e.target.value)}
+                      placeholder="SQLite 可留空"
+                      autoComplete="off"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>密码</Label>
+                    <div className="relative">
+                      <Input
+                        type={showPassword ? 'text' : 'password'}
+                        value={password}
+                        onChange={e => setPassword(e.target.value)}
+                        autoComplete="new-password"
+                        className="pr-9"
+                      />
+                      <button
+                        type="button"
+                        aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer text-muted-foreground hover:text-foreground"
+                        onClick={() => setShowPassword(v => !v)}
+                      >
+                        {showPassword ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+                      </button>
+                    </div>
+                  </div>
+                  {kind === 'reader' && (
+                    <div className="space-y-1.5">
+                      <Label>fetchSize（可选）</Label>
+                      <Input
+                        type="number"
+                        min={0}
+                        value={fetchSize}
+                        onChange={e => setFetchSize(Number(e.target.value) || 0)}
+                      />
+                    </div>
+                  )}
+                  <div className={`space-y-1.5 ${kind === 'reader' ? '' : 'sm:col-span-2'}`}>
+                    <Label>高级选项 JSON（可选）</Label>
+                    <Textarea
+                      rows={2}
+                      className="font-mono text-xs"
+                      value={extraOptionsText}
+                      onChange={e => setExtraOptionsText(e.target.value)}
+                      placeholder='{"session": ["SET time_zone = \"+00:00\""]}'
+                    />
+                  </div>
+                </div>
+              ) : connectionType === 'MONGODB' ? (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5 sm:col-span-2">
+                    <Label>MongoDB 地址 *</Label>
+                    <Input
+                      className="font-mono text-xs"
+                      value={mongoAddress}
+                      onChange={e => setMongoAddress(e.target.value)}
+                      placeholder="host1:27017,host2:27017"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>数据库 *</Label>
+                    <Input value={mongoDb} onChange={e => setMongoDb(e.target.value)} placeholder="orders" />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>认证库 authDb</Label>
+                    <Input value={mongoAuthDb} onChange={e => setMongoAuthDb(e.target.value)} placeholder="admin" />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>用户名</Label>
+                    <Input value={username} onChange={e => setUsername(e.target.value)} />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>密码</Label>
+                    <Input type="password" value={password} onChange={e => setPassword(e.target.value)} />
+                  </div>
+                </div>
+              ) : connectionType === 'ELASTICSEARCH' ? (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5 sm:col-span-2">
+                    <Label>Elasticsearch 地址 *</Label>
+                    <Input
+                      className="font-mono text-xs"
+                      value={esEndpoint}
+                      onChange={e => setEsEndpoint(e.target.value)}
+                      placeholder="http://es1:9200"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>用户名</Label>
+                    <Input value={username} onChange={e => setUsername(e.target.value)} />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>密码</Label>
+                    <Input type="password" value={password} onChange={e => setPassword(e.target.value)} />
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label>defaultFS *</Label>
+                    <Input
+                      className="font-mono text-xs"
+                      value={hdfsDefaultFS}
+                      onChange={e => setHdfsDefaultFS(e.target.value)}
+                      placeholder="hdfs://nameservice1 或 file:///"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>Hadoop 用户</Label>
+                    <Input value={username} onChange={e => setUsername(e.target.value)} placeholder="hdfs / hive" />
+                  </div>
+                  <div className="space-y-1.5 sm:col-span-2">
+                    <Label>基础路径</Label>
+                    <Input
+                      className="font-mono text-xs"
+                      value={hdfsPath}
+                      onChange={e => setHdfsPath(e.target.value)}
+                      placeholder="/user/hive/warehouse"
+                    />
+                  </div>
+                  {kind === 'writer' && (
+                    <>
+                      <div className="space-y-1.5">
+                        <Label>文件格式</Label>
+                        <NativeSelect value={hdfsFileType} onChange={e => setHdfsFileType(e.target.value)}>
+                          <option value="orc">orc</option>
+                          <option value="parquet">parquet</option>
+                          <option value="text">text</option>
+                        </NativeSelect>
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label>压缩方式</Label>
+                        <NativeSelect value={hdfsCompress} onChange={e => setHdfsCompress(e.target.value)}>
+                          <option value="snappy">snappy</option>
+                          <option value="gzip">gzip</option>
+                          <option value="zlib">zlib</option>
+                          <option value="none">none</option>
+                        </NativeSelect>
+                      </div>
+                    </>
+                  )}
+                  <div className="space-y-1.5">
+                    <Label>hdfs-site.xml 路径（HA 可选）</Label>
+                    <Input className="font-mono text-xs" value={hdfsSitePath} onChange={e => setHdfsSitePath(e.target.value)} />
+                  </div>
+                  <div className="flex items-end gap-2 pb-1.5">
+                    <Switch checked={haveKerberos} onCheckedChange={setHaveKerberos} id="ds-krb" />
+                    <Label htmlFor="ds-krb">启用 Kerberos 认证</Label>
+                  </div>
+                  {haveKerberos && (
+                    <>
+                      <div className="space-y-1.5">
+                        <Label>Principal</Label>
+                        <Input className="font-mono text-xs" value={krbPrincipal} onChange={e => setKrbPrincipal(e.target.value)} />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label>Keytab 路径</Label>
+                        <Input className="font-mono text-xs" value={krbKeytab} onChange={e => setKrbKeytab(e.target.value)} />
+                      </div>
+                      <div className="space-y-1.5 sm:col-span-2">
+                        <Label>krb5.conf 路径</Label>
+                        <Input className="font-mono text-xs" value={krbConf} onChange={e => setKrbConf(e.target.value)} />
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+            </section>
+
+            <div className="border-t border-border" />
+
+            {/* Worker Labels */}
+            <section className="space-y-2">
+              <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                Worker 调度路由（可选）
+              </h4>
+              <div className="flex flex-wrap gap-1.5">
+                {availableLabels.length === 0 ? (
+                  <span className="text-xs text-muted-foreground">当前在线 Worker 未声明标签</span>
+                ) : (
+                  availableLabels.map(lbl => {
+                    const active = selectedLabels.includes(lbl);
+                    return (
+                      <button
+                        key={lbl}
+                        type="button"
+                        onClick={() => toggleLabel(lbl)}
+                        className={`cursor-pointer rounded-md border px-2 py-1 font-mono text-xs transition-colors ${
+                          active
+                            ? 'border-primary bg-primary/12 text-primary'
+                            : 'border-border bg-card text-muted-foreground hover:bg-accent hover:text-foreground'
+                        }`}
+                      >
+                        {lbl}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+              <p className={`text-xs ${matchedWorkers.length > 0 ? 'text-muted-foreground' : 'text-warning'}`}>
+                {workers.length === 0
+                  ? '当前无在线 Worker'
+                  : selectedLabels.length === 0
+                    ? `未限制标签：可匹配全部 ${workers.length} 个在线 Worker（${workers.map(w => w.workerId).join(', ')}）`
+                    : matchedWorkers.length > 0
+                      ? `匹配 ${matchedWorkers.length} 个在线 Worker：${matchedWorkers.map(w => w.workerId).join(', ')}`
+                      : '警告：没有在线 Worker 同时满足所选标签'}
+              </p>
+            </section>
+
+            {testResult && (
+              <Alert variant={testResult.ok ? 'success' : 'destructive'}>{testResult.message}</Alert>
+            )}
+          </DialogBody>
+
+          <DialogFooter className="justify-between">
+            <Button
+              type="button"
+              variant="secondary"
+              disabled={!effectivePlugin || testing || saving}
+              onClick={() => void handleTest()}
+            >
+              {testing ? <Loader2 className="animate-spin" /> : <PlugZap />}
+              测试连通性
+            </Button>
+            <div className="flex items-center gap-2">
+              <Button type="button" variant="outline" disabled={saving} onClick={() => onOpenChange(false)}>
+                取消
+              </Button>
+              <Button type="submit" disabled={saving || !effectivePlugin}>
+                {saving ? '保存中…' : '保存'}
+              </Button>
+            </div>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}

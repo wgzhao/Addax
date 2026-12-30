@@ -1,35 +1,23 @@
 {
   "compilerOptions": {
-    "target": "ES2020",
+    "target": "ES2022",
     "useDefineForClassFields": true,
-    "jsx": "preserve",
-    "lib": ["DOM", "ES2024", "DOM.Iterable"],
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "module": "ESNext",
-    "moduleResolution": "Bundler",
+    "skipLibCheck": true,
+    "moduleResolution": "bundler",
     "allowImportingTsExtensions": true,
-    "allowSyntheticDefaultImports": true,
-    "resolveJsonModule": true,
     "isolatedModules": true,
-    "noImplicitAny": false,
+    "moduleDetection": "force",
+    "noEmit": true,
+    "jsx": "react-jsx",
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
     "paths": {
       "@/*": ["./src/*"]
-    },
-    "allowJs": false,
-    "noEmit": true,
-    "strict": true,
-    "strictNullChecks": false,
-    "noUnusedLocals": true,
-    "noFallthroughCasesInSwitch": true,
-    "skipDefaultLibCheck": true,
-    "types": ["vite/client", "vue-router/auto"],
-    "esModuleInterop": true,
-    "skipLibCheck": true
-  },
-  "include": ["src/**/*.ts", "src/**/*.vue"],
-  "exclude": ["dist", "node_modules"],
-  "references": [
-    {
-      "path": "./tsconfig.node.json"
     }
-  ]
+  },
+  "include": ["src"]
 }
