@@ -1,0 +1,128 @@
+export function formatTimestamp(value?: number | null): string {
+  if (!value) return '-';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '-';
+  return date.toLocaleString('zh-CN', { hour12: false });
+}
+
+export function formatDuration(startMs?: number | null, endMs?: number | null): string {
+  if (!startMs) return '-';
+  const end = endMs && endMs >= startMs ? endMs : Date.now();
+  const sec = Math.max(0, Math.floor((end - startMs) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  if (m < 60) return `${m}m ${s}s`;
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  return `${h}h ${rm}m`;
+}
+
+export function formatBytes(bytes?: number | null): string {
+  if (bytes == null || bytes < 0) return '-';
+  if (bytes === 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let val = bytes;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return `${val >= 10 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
+}
+
+export function formatNumber(value?: number | null): string {
+  if (value == null) return '-';
+  return value.toLocaleString('zh-CN');
+}
+
+export function formatUptime(sec?: number | null): string {
+  if (sec == null) return '-';
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (d > 0) return `${d}d ${h}h ${m}m`;
+  if (h > 0) return `${h}h ${m}m ${s}s`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+export function isTerminalStatus(status?: string | null): boolean {
+  const s = (status || '').toLowerCase();
+  return s === 'succeeded' || s === 'failed' || s === 'cancelled' || s === 'skipped';
+}
+
+export function statusLabel(status?: string | null): string {
+  switch ((status || '').toLowerCase()) {
+    case 'pending': return '等待中';
+    case 'dispatched': return '已派发';
+    case 'queued': return '排队中';
+    case 'running': return '运行中';
+    case 'succeeded': return '成功';
+    case 'failed': return '失败';
+    case 'cancelled': return '已取消';
+    case 'skipped': return '已跳过';
+    case 'completed': return '已完成';
+    case 'partial': return '部分失败';
+    case 'ready': return 'READY';
+    case 'warning': return 'WARNING';
+    case 'error': return 'ERROR';
+    default: return status || '-';
+  }
+}
+
+export function roleLabel(role?: string | null): string {
+  switch ((role || '').toLowerCase()) {
+    case 'admin': return '管理员';
+    case 'user': return '操作员';
+    default: return '访客';
+  }
+}
+
+export function calendarLabel(calendar?: string | null): string {
+  switch ((calendar || '').toUpperCase()) {
+    case 'WORK_DAY': return '工作日';
+    case 'TRADE_DAY': return '交易日';
+    default: return '自然日';
+  }
+}
+
+export function labelsToList(labels?: Record<string, string> | null): string[] {
+  if (!labels) return [];
+  return Object.entries(labels).map(([k, v]) => `${k}=${v}`);
+}
+
+export function parseLabelsList(items: string[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const item of items) {
+    const trimmed = item.trim();
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim();
+    const val = trimmed.slice(eq + 1).trim();
+    if (key) out[key] = val;
+  }
+  return out;
+}
+
+export function prettyJSON(value: unknown): string {
+  if (value == null) return '{}';
+  if (typeof value === 'string') return value;
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+export function resolveSafeRedirect(raw: string | null | undefined): string {
+  if (!raw || !raw.startsWith('/') || raw.startsWith('//')) return '/';
+  const pathname = raw.split(/[?#]/, 1)[0];
+  if (pathname === '/login') return '/';
+  return raw;
+}
+
+export function yesterdayISO(): string {
+  return new Date(Date.now() - 86400 * 1000).toISOString().slice(0, 10);
+}
