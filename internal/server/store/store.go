@@ -340,4 +340,7 @@ type Store interface {
 	ListPendingFillbackItems(ctx context.Context, limit int) ([]FillbackItem, error)
 	UpdateFillbackItem(ctx context.Context, item *FillbackItem) error
 	UpdateFillbackItemByExecution(ctx context.Context, execID, status, errMsg string, startedAt, finishedAt int64) error
+
+	// M3: Observability (failure facts), Alerting, RBAC & Audit
+	M3Store
 }

@@ -36,11 +36,15 @@ func (s *Server) handleListColumnMappings(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleSaveColumnMappings(w http.ResponseWriter, r *http.Request) {
 	colID := r.PathValue("id")
-	if _, err := s.store.GetCollection(r.Context(), colID); errors.Is(err, store.ErrNotFound) {
+	col, err := s.store.GetCollection(r.Context(), colID)
+	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "collection not found")
 		return
 	} else if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !s.requireSourceOperate(w, r, col.SourceID) {
 		return
 	}
 
@@ -121,11 +125,15 @@ func (s *Server) handleListPartitionBindings(w http.ResponseWriter, r *http.Requ
 
 func (s *Server) handleSavePartitionBindings(w http.ResponseWriter, r *http.Request) {
 	colID := r.PathValue("id")
-	if _, err := s.store.GetCollection(r.Context(), colID); errors.Is(err, store.ErrNotFound) {
+	col, err := s.store.GetCollection(r.Context(), colID)
+	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "collection not found")
 		return
 	} else if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !s.requireSourceOperate(w, r, col.SourceID) {
 		return
 	}
 
@@ -204,6 +212,9 @@ func (s *Server) handleRefreshCollectionSchema(w http.ResponseWriter, r *http.Re
 	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !s.requireSourceOperate(w, r, col.SourceID) {
 		return
 	}
 
@@ -340,6 +351,9 @@ func (s *Server) handleApplySchemaPlan(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !s.requireSourceOperate(w, r, col.SourceID) {
 		return
 	}
 	if strings.EqualFold(col.SchemaMode, store.SchemaModeExternal) {

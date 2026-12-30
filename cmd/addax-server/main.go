@@ -116,6 +116,12 @@ func runServer() int {
 		localWorkerLabels = flag.String("local-worker-labels", "local=true,zone=default", "comma-separated labels for built-in local worker")
 		addaxBin          = flag.String("addax-bin", "", "path to addax binary used by built-in local worker (auto-discovered if omitted)")
 		webDir            = flag.String("web-dir", "", "optional external directory serving frontend static files (overrides embedded UI)")
+		authEnabled       = flag.Bool("auth", false, "enable JWT authentication and RBAC enforcement (fallback: ADDAX_AUTH_ENABLED=true)")
+		jwtSecret         = flag.String("jwt-secret", "", "HS256 JWT signing secret (fallback: ADDAX_JWT_SECRET)")
+		secretKey         = flag.String("secret-key", "", "AES-256-GCM key for alert channel secrets (fallback: ADDAX_SECRET_KEY)")
+		prevSecretKey     = flag.String("previous-secret-key", "", "previous AES-256-GCM key for rotation (fallback: ADDAX_SECRET_KEY_PREVIOUS)")
+		adminUser         = flag.String("admin-user", "admin", "initial admin username when --auth is enabled and users table is empty (fallback: ADDAX_ADMIN_USER)")
+		adminPassword     = flag.String("admin-password", "", "initial admin password when --auth is enabled and users table is empty (fallback: ADDAX_ADMIN_PASSWORD, default admin123)")
 	)
 	flag.Parse()
 
@@ -146,10 +152,41 @@ func runServer() int {
 	sched := scheduler.New(st, effectiveToken, logger)
 	defer sched.Close()
 
+	effectiveAuth := *authEnabled || strings.EqualFold(strings.TrimSpace(os.Getenv("ADDAX_AUTH_ENABLED")), "true")
+	effectiveJWT := firstNonEmpty(*jwtSecret, os.Getenv("ADDAX_JWT_SECRET"))
+	effectiveSecret := firstNonEmpty(*secretKey, os.Getenv("ADDAX_SECRET_KEY"))
+	effectivePrevSecret := firstNonEmpty(*prevSecretKey, os.Getenv("ADDAX_SECRET_KEY_PREVIOUS"))
+
+	if effectiveAuth {
+		bootUser := firstNonEmpty(*adminUser, os.Getenv("ADDAX_ADMIN_USER"), "admin")
+		bootPass := firstNonEmpty(*adminPassword, os.Getenv("ADDAX_ADMIN_PASSWORD"))
+		usedDefaultPass := false
+		if bootPass == "" {
+			bootPass = "admin123"
+			usedDefaultPass = true
+		}
+		created, err := api.BootstrapAdmin(context.Background(), st, bootUser, bootPass)
+		if err != nil {
+			logger.Printf("ERROR: bootstrap admin account: %v", err)
+			return 1
+		}
+		if created {
+			if usedDefaultPass {
+				logger.Printf("WARN: bootstrapped default admin user %q with default password; change it immediately", bootUser)
+			} else {
+				logger.Printf("bootstrapped initial admin user %q", bootUser)
+			}
+		}
+	}
+
 	handler := api.NewServer(st, sched, api.Options{
-		Version:    version,
-		WebDir:     strings.TrimSpace(*webDir),
-		EmbeddedFS: web.StaticFS,
+		Version:           version,
+		WebDir:            strings.TrimSpace(*webDir),
+		EmbeddedFS:        web.StaticFS,
+		AuthEnabled:       effectiveAuth,
+		JWTSecret:         effectiveJWT,
+		SecretKey:         effectiveSecret,
+		PreviousSecretKey: effectivePrevSecret,
 	})
 
 	ln, err := net.Listen("tcp", *listenAddr)
@@ -167,6 +204,7 @@ func runServer() int {
 	defer stop()
 
 	sched.StartCron(ctx)
+	handler.StartBackground(ctx)
 
 	if *localWorker {
 		resolvedBin := resolveAddaxBinary(strings.TrimSpace(*addaxBin))
@@ -252,4 +290,13 @@ func buildLocalWSURL(addr net.Addr) string {
 		host = tcpAddr.IP.String()
 	}
 	return fmt.Sprintf("ws://%s/ws/worker", net.JoinHostPort(host, fmt.Sprintf("%d", tcpAddr.Port)))
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
 }
