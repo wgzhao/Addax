@@ -177,6 +177,8 @@ func runServer() int {
 			} else {
 				logger.Printf("bootstrapped initial admin user %q", bootUser)
 			}
+		} else if !usedDefaultPass {
+			logger.Printf("WARN: users table is already initialized; ignoring provided --admin-password / ADDAX_ADMIN_PASSWORD for %q", bootUser)
 		}
 	}
 

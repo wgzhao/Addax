@@ -43,7 +43,7 @@ func (s *Server) handleSetDataSourceEnabled(enabled bool) http.HandlerFunc {
 			action = "datasource.enable"
 		}
 		s.recordAudit(r, action, "datasource", ds.ID, ds.ID, store.AuditOutcomeSuccess, map[string]any{"name": ds.Name})
-		writeJSON(w, http.StatusOK, ds)
+		writeJSON(w, http.StatusOK, maskDataSource(*ds))
 	}
 }
 
