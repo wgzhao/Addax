@@ -450,7 +450,10 @@ func (s *Scheduler) TriggerCollection(
 		bizDate = time.Now().AddDate(0, 0, -1).Format("2006-01-02")
 	}
 
-	jobCfg, defSnap, err := RenderCollectionJob(col, src, dst, triggerType, bizDate, extraVars)
+	mappings, _ := s.store.ListColumnMappings(ctx, col.ID)
+	partitions, _ := s.store.ListPartitionBindings(ctx, col.ID)
+
+	jobCfg, defSnap, err := RenderCollectionJob(col, src, dst, mappings, partitions, triggerType, bizDate, extraVars)
 	if err != nil {
 		return nil, err
 	}

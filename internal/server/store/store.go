@@ -80,36 +80,37 @@ type DataSource struct {
 // Only one definition may exist per route across its entire lifecycle; retired
 // definitions are restored rather than recreated.
 type Collection struct {
-	ID              string            `json:"id"`
-	Name            string            `json:"name"`
-	Description     string            `json:"description,omitempty"`
-	SourceID        string            `json:"sourceId"`
-	SourceSchema    string            `json:"sourceSchema"`
-	SourceTable     string            `json:"sourceTable"`
-	TargetID        string            `json:"targetId"`
-	TargetSchema    string            `json:"targetSchema"`
-	TargetTable     string            `json:"targetTable"`
-	Paused          bool              `json:"paused"`
-	RetiredAt       int64             `json:"retiredAt,omitempty"`
-	RetiredBy       string            `json:"retiredBy,omitempty"`
-	WriteMode       string            `json:"writeMode,omitempty"`  // overwrite | append | nonConflict
-	SchemaMode      string            `json:"schemaMode,omitempty"` // MANAGED | EXTERNAL
-	SplitPK         string            `json:"splitPk,omitempty"`
-	Filter          string            `json:"filter,omitempty"`
-	Parallelism     int               `json:"parallelism,omitempty"`
-	ScheduleCron    string            `json:"scheduleCron,omitempty"` // overrides source schedule when non-empty
-	Calendar        string            `json:"calendar,omitempty"`     // overrides source calendar when non-empty
-	TimeoutSec      int               `json:"timeoutSec,omitempty"`
-	TargetOptions   json.RawMessage   `json:"targetOptions,omitempty"`
-	ReaderOverrides json.RawMessage   `json:"readerOverrides,omitempty"`
-	WriterOverrides json.RawMessage   `json:"writerOverrides,omitempty"`
-	WorkerLabels    map[string]string `json:"workerLabels,omitempty"`
-	LastStatus      string            `json:"lastStatus,omitempty"`
-	LastExecID      string            `json:"lastExecId,omitempty"`
-	LastBizDate     string            `json:"lastBizDate,omitempty"`
-	LastRunAt       int64             `json:"lastRunAt,omitempty"`
-	CreatedAt       int64             `json:"createdAt"`
-	UpdatedAt       int64             `json:"updatedAt"`
+	ID                      string            `json:"id"`
+	Name                    string            `json:"name"`
+	Description             string            `json:"description,omitempty"`
+	SourceID                string            `json:"sourceId"`
+	SourceSchema            string            `json:"sourceSchema"`
+	SourceTable             string            `json:"sourceTable"`
+	TargetID                string            `json:"targetId"`
+	TargetSchema            string            `json:"targetSchema"`
+	TargetTable             string            `json:"targetTable"`
+	Paused                  bool              `json:"paused"`
+	RetiredAt               int64             `json:"retiredAt,omitempty"`
+	RetiredBy               string            `json:"retiredBy,omitempty"`
+	WriteMode               string            `json:"writeMode,omitempty"`  // overwrite | append | nonConflict
+	SchemaMode              string            `json:"schemaMode,omitempty"` // MANAGED | EXTERNAL
+	TargetSchemaFingerprint string            `json:"targetSchemaFingerprint,omitempty"`
+	SplitPK                 string            `json:"splitPk,omitempty"`
+	Filter                  string            `json:"filter,omitempty"`
+	Parallelism             int               `json:"parallelism,omitempty"`
+	ScheduleCron            string            `json:"scheduleCron,omitempty"` // overrides source schedule when non-empty
+	Calendar                string            `json:"calendar,omitempty"`     // overrides source calendar when non-empty
+	TimeoutSec              int               `json:"timeoutSec,omitempty"`
+	TargetOptions           json.RawMessage   `json:"targetOptions,omitempty"`
+	ReaderOverrides         json.RawMessage   `json:"readerOverrides,omitempty"`
+	WriterOverrides         json.RawMessage   `json:"writerOverrides,omitempty"`
+	WorkerLabels            map[string]string `json:"workerLabels,omitempty"`
+	LastStatus              string            `json:"lastStatus,omitempty"`
+	LastExecID              string            `json:"lastExecId,omitempty"`
+	LastBizDate             string            `json:"lastBizDate,omitempty"`
+	LastRunAt               int64             `json:"lastRunAt,omitempty"`
+	CreatedAt               int64             `json:"createdAt"`
+	UpdatedAt               int64             `json:"updatedAt"`
 
 	// Enriched read-only fields populated on list/get queries.
 	SourceName    string `json:"sourceName,omitempty"`
@@ -216,6 +217,71 @@ type CollectedDate struct {
 	LastSuccessAt int64  `json:"lastSuccessAt"`
 }
 
+// Partition value types for runtime partition binding.
+const (
+	PartitionValueBizDate     = "BIZ_DATE"
+	PartitionValueNaturalDate = "NATURAL_DATE"
+	PartitionValueWorkDate    = "WORK_DATE"
+	PartitionValueTradeDate   = "TRADE_DATE"
+	PartitionValueConstant    = "CONSTANT"
+)
+
+// Schema change types recorded when source metadata drifts.
+const (
+	SchemaChangeAdded          = "ADDED"
+	SchemaChangeRemoved        = "REMOVED"
+	SchemaChangeTypeChanged    = "TYPE_CHANGED"
+	SchemaChangeCommentChanged = "COMMENT_CHANGED"
+)
+
+// ColumnMapping defines an explicit 1-to-1 ordered mapping between a source
+// column and its target column, governing both Reader output and Writer target.
+type ColumnMapping struct {
+	CollectionID  string `json:"collectionId,omitempty"`
+	OrdinalNo     int    `json:"ordinalNo"`
+	SourceColumn  string `json:"sourceColumn"`
+	TargetColumn  string `json:"targetColumn"`
+	SourceType    string `json:"sourceType,omitempty"`
+	CanonicalType string `json:"canonicalType,omitempty"`
+	TargetType    string `json:"targetType,omitempty"`
+	Nullable      bool   `json:"nullable"`
+	PrimaryKey    bool   `json:"primaryKey,omitempty"`
+	Length        int64  `json:"length,omitempty"`
+	Precision     int64  `json:"precision,omitempty"`
+	Scale         int64  `json:"scale,omitempty"`
+	Comment       string `json:"comment,omitempty"`
+	SourceActive  bool   `json:"sourceActive"`
+	UpdatedAt     int64  `json:"updatedAt,omitempty"`
+}
+
+// PartitionBinding binds a target partition column to a runtime date or fixed
+// constant value.
+type PartitionBinding struct {
+	CollectionID  string `json:"collectionId,omitempty"`
+	OrdinalNo     int    `json:"ordinalNo"`
+	PartitionName string `json:"partitionName"`
+	PartitionType string `json:"partitionType,omitempty"` // default "string"
+	ValueType     string `json:"valueType"`               // BIZ_DATE | NATURAL_DATE | WORK_DATE | TRADE_DATE | CONSTANT
+	ConstantValue string `json:"constantValue,omitempty"`
+	DateFormat    string `json:"dateFormat,omitempty"` // e.g. "yyyyMMdd" or "yyyy-MM-dd"
+	UpdatedAt     int64  `json:"updatedAt,omitempty"`
+}
+
+// SchemaChange records one detected column-level drift on a collection's source table.
+type SchemaChange struct {
+	ID            string `json:"id"`
+	CollectionID  string `json:"collectionId"`
+	SourceSchema  string `json:"sourceSchema,omitempty"`
+	SourceTable   string `json:"sourceTable"`
+	ColumnName    string `json:"columnName"`
+	ChangeType    string `json:"changeType"` // ADDED | REMOVED | TYPE_CHANGED | COMMENT_CHANGED
+	OldSourceType string `json:"oldSourceType,omitempty"`
+	NewSourceType string `json:"newSourceType,omitempty"`
+	OldComment    string `json:"oldComment,omitempty"`
+	NewComment    string `json:"newComment,omitempty"`
+	DetectedAt    int64  `json:"detectedAt"`
+}
+
 // Store is the database-agnostic persistence interface for addax-server.
 type Store interface {
 	Close() error
@@ -237,6 +303,15 @@ type Store interface {
 	SetCollectionRetired(ctx context.Context, id string, retiredAt int64, retiredBy string, updatedAt int64) error
 	SetCollectionPaused(ctx context.Context, id string, paused bool, updatedAt int64) error
 	UpdateCollectionLastRun(ctx context.Context, id, status, execID, bizDate string, runAt int64) error
+	UpdateCollectionSchemaFingerprint(ctx context.Context, id, fingerprint string, updatedAt int64) error
+
+	// Column Mappings, Partition Bindings & Schema Changes
+	ListColumnMappings(ctx context.Context, collectionID string) ([]ColumnMapping, error)
+	ReplaceColumnMappings(ctx context.Context, collectionID string, mappings []ColumnMapping) error
+	ListPartitionBindings(ctx context.Context, collectionID string) ([]PartitionBinding, error)
+	ReplacePartitionBindings(ctx context.Context, collectionID string, bindings []PartitionBinding) error
+	InsertSchemaChanges(ctx context.Context, changes []SchemaChange) error
+	ListSchemaChanges(ctx context.Context, collectionID, changeType string, limit int) ([]SchemaChange, error)
 
 	// Jobs
 	ListJobs(ctx context.Context) ([]Job, error)

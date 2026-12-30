@@ -89,6 +89,30 @@ func (i *Introspector) TestConnection(ctx context.Context, rawParam json.RawMess
 	return db.Close()
 }
 
+// ExecuteDDL executes one or more DDL statements sequentially against the
+// target database using the dialect's native driver and session configuration.
+func (i *Introspector) ExecuteDDL(ctx context.Context, rawParam json.RawMessage, statements []string) error {
+	if len(statements) == 0 {
+		return nil
+	}
+	db, _, err := i.openDB(ctx, rawParam)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	for _, stmt := range statements {
+		q := strings.TrimSpace(stmt)
+		if q == "" {
+			continue
+		}
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			return fmt.Errorf("%s execute ddl %q: %w", i.dialect.Name(), q, err)
+		}
+	}
+	return nil
+}
+
 func (i *Introspector) ListSchemas(ctx context.Context, rawParam json.RawMessage) ([]string, error) {
 	db, _, err := i.openDB(ctx, rawParam)
 	if err != nil {
@@ -313,6 +337,24 @@ func describeSQLiteTable(ctx context.Context, db *sql.DB, d Dialect, schema, tab
 	if schema == "" {
 		schema = "main"
 	}
+	meta, err := querySQLiteTableInfo(ctx, db, d, schema, table)
+	if err == nil && len(meta.Columns) > 0 {
+		return meta, nil
+	}
+	// SQLite only has "main" (and "temp") unless another database is ATTACHed;
+	// fall back to "main" when a logical route schema name is supplied.
+	if !strings.EqualFold(schema, "main") {
+		if mainMeta, mainErr := querySQLiteTableInfo(ctx, db, d, "main", table); mainErr == nil && len(mainMeta.Columns) > 0 {
+			return mainMeta, nil
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return nil, fmt.Errorf("sqlite table %q not found", table)
+}
+
+func querySQLiteTableInfo(ctx context.Context, db *sql.DB, d Dialect, schema, table string) (*spi.TableMetadata, error) {
 	q := fmt.Sprintf(`PRAGMA "%s".table_info("%s")`,
 		strings.ReplaceAll(schema, `"`, `""`),
 		strings.ReplaceAll(table, `"`, `""`))
@@ -352,9 +394,6 @@ func describeSQLiteTable(ctx context.Context, db *sql.DB, d Dialect, schema, tab
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
-	}
-	if len(meta.Columns) == 0 {
-		return nil, fmt.Errorf("sqlite table %q not found", table)
 	}
 	return meta, nil
 }
