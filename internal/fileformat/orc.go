@@ -214,9 +214,17 @@ func fillORCColumn(dst *orc.ColumnData, sc *orcColScratch, col *columnar.ColumnV
 			}
 			switch col.Type {
 			case columnar.TypeLong:
-				sc.ints[row] = int64(int8(col.Int64s[row]))
+				v := col.Int64s[row]
+				if v < math.MinInt8 || v > math.MaxInt8 {
+					return fmt.Errorf("value %d out of range for tinyint column at row %d", v, row)
+				}
+				sc.ints[row] = v
 			case columnar.TypeDouble:
-				sc.ints[row] = int64(int8(col.Float64s[row]))
+				f := col.Float64s[row]
+				if math.IsNaN(f) || math.IsInf(f, 0) || f < math.MinInt8 || f > math.MaxInt8 {
+					return fmt.Errorf("value %g out of range for tinyint column at row %d", f, row)
+				}
+				sc.ints[row] = int64(f)
 			case columnar.TypeBool:
 				if col.Bools[row] {
 					sc.ints[row] = 1
