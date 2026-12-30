@@ -142,14 +142,27 @@ export function extractMongoAddresses(config?: Record<string, any> | null): stri
   return '';
 }
 
+export function extractEsEndpoints(config?: Record<string, any> | null): string {
+  if (!config) return '';
+  if (Array.isArray(config.endpoints)) return config.endpoints.filter(Boolean).join(',');
+  if (typeof config.endpoints === 'string' && config.endpoints.trim()) return config.endpoints.trim();
+  if (typeof config.endpoint === 'string' && config.endpoint.trim()) return config.endpoint.trim();
+  if (typeof config.url === 'string' && config.url.trim()) return config.url.trim();
+  return '';
+}
+
 export function endpointSummary(config?: Record<string, any> | null, fallback?: string): string {
   const c = config || {};
   const jdbcUrl = extractJdbcUrl(c);
   if (jdbcUrl) return jdbcUrl;
   const mongoAddr = extractMongoAddresses(c);
   if (mongoAddr) return c.database ? `${mongoAddr}/${c.database}` : mongoAddr;
-  if (c.defaultFS) return c.path ? `${c.defaultFS}${c.path}` : String(c.defaultFS);
-  if (c.endpoint) return String(c.endpoint);
-  if (c.path) return String(c.path);
+  if (c.defaultFS) {
+    const p = c.path || c.hdfsPrefix || '';
+    return p ? `${c.defaultFS}${p}` : String(c.defaultFS);
+  }
+  const esEp = extractEsEndpoints(c);
+  if (esEp) return esEp;
+  if (c.path || c.hdfsPrefix) return String(c.path || c.hdfsPrefix);
   return fallback || '-';
 }

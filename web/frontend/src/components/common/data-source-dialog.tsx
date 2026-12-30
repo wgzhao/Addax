@@ -20,6 +20,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { labelsToList, parseLabelsList, prettyJSON } from '@/lib/format';
 import {
   detectJdbcPlugin,
+  extractEsEndpoints,
   extractJdbcUrl,
   extractMongoAddresses,
   inferConnectionTypeFromPlugin,
@@ -71,6 +72,7 @@ export function DataSourceDialog({
 
   // Structured connection state
   const [jdbcUrl, setJdbcUrl] = useState('');
+  const [dorisLoadUrl, setDorisLoadUrl] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [fetchSize, setFetchSize] = useState(1024);
@@ -96,10 +98,13 @@ export function DataSourceDialog({
     setExtraOptionsText('');
     if (type === 'JDBC' || type === 'DORIS') {
       setJdbcUrl(extractJdbcUrl(cfg));
+      setDorisLoadUrl(
+        Array.isArray(cfg.loadUrl) ? cfg.loadUrl.filter(Boolean).join(',') : String(cfg.loadUrl || '')
+      );
       setUsername(String(cfg.username || ''));
       setPassword(String(cfg.password || ''));
       setFetchSize(Number(cfg.fetchSize) || 1024);
-      const { connection, jdbcUrl: _u, username: _n, password: _p, fetchSize: _f, ...rest } = cfg;
+      const { connection, jdbcUrl: _u, loadUrl: _l, username: _n, password: _p, fetchSize: _f, ...rest } = cfg;
       setExtraOptionsText(Object.keys(rest).length ? prettyJSON(rest) : '');
     } else if (type === 'MONGODB') {
       setMongoAddress(extractMongoAddresses(cfg));
@@ -110,26 +115,28 @@ export function DataSourceDialog({
       const { address, database, authDb, username: _n, password: _p, connection, ...rest } = cfg;
       setExtraOptionsText(Object.keys(rest).length ? prettyJSON(rest) : '');
     } else if (type === 'ELASTICSEARCH') {
-      setEsEndpoint(String(cfg.endpoint || ''));
+      setEsEndpoint(extractEsEndpoints(cfg));
       setUsername(String(cfg.username || ''));
       setPassword(String(cfg.password || ''));
-      const { endpoint, username: _n, password: _p, ...rest } = cfg;
+      const { endpoint, endpoints: _eps, username: _n, password: _p, ...rest } = cfg;
       setExtraOptionsText(Object.keys(rest).length ? prettyJSON(rest) : '');
     } else if (type === 'HDFS') {
       setHdfsDefaultFS(String(cfg.defaultFS || ''));
-      setHdfsPath(String(cfg.path || ''));
+      setHdfsPath(String(cfg.path || cfg.hdfsPrefix || ''));
       setUsername(String(cfg.username || cfg.hadoopUser || ''));
-      setHdfsFileType(String(cfg.fileType || 'orc'));
-      setHdfsCompress(String(cfg.compress || 'snappy'));
+      setHdfsFileType(String(cfg.fileType || cfg.storageFormat || 'orc'));
+      setHdfsCompress(String(cfg.compress || cfg.compressFormat || 'snappy'));
       setHdfsDelimiter(String(cfg.fieldDelimiter || '\\t'));
       setHdfsSitePath(String(cfg.hdfsSitePath || ''));
-      setHaveKerberos(Boolean(cfg.haveKerberos));
+      setHaveKerberos(Boolean(cfg.haveKerberos ?? cfg.enableKerberos));
       setKrbPrincipal(String(cfg.kerberosPrincipal || ''));
       setKrbKeytab(String(cfg.kerberosKeytabFilePath || ''));
       setKrbConf(String(cfg.kerberosKrb5ConfPath || ''));
       const {
-        defaultFS, path, username: _n, hadoopUser, fileType, compress, fieldDelimiter,
-        hdfsSitePath: _s, haveKerberos: _hk, kerberosPrincipal, kerberosKeytabFilePath, kerberosKrb5ConfPath,
+        defaultFS, path, hdfsPrefix: _hp, username: _n, hadoopUser,
+        fileType, storageFormat: _sf, compress, compressFormat: _cf, fieldDelimiter,
+        hdfsSitePath: _s, haveKerberos: _hk, enableKerberos: _ek,
+        kerberosPrincipal, kerberosKeytabFilePath, kerberosKrb5ConfPath,
         ...rest
       } = cfg;
       setExtraOptionsText(Object.keys(rest).length ? prettyJSON(rest) : '');
@@ -167,6 +174,7 @@ export function DataSourceDialog({
       setConnectionType('JDBC');
       setCustomPlugin('');
       setJdbcUrl('');
+      setDorisLoadUrl('');
       setUsername('');
       setPassword('');
       setFetchSize(1024);
@@ -261,6 +269,9 @@ export function DataSourceDialog({
       };
       if (username.trim()) cfg.username = username.trim();
       if (password) cfg.password = password;
+      if (connectionType === 'DORIS' && dorisLoadUrl.trim()) {
+        cfg.loadUrl = dorisLoadUrl.split(',').map(s => s.trim()).filter(Boolean);
+      }
       if (kind === 'reader' && fetchSize > 0) cfg.fetchSize = Number(fetchSize);
       return cfg;
     }
@@ -278,24 +289,40 @@ export function DataSourceDialog({
     }
 
     if (connectionType === 'ELASTICSEARCH') {
-      const cfg: Record<string, any> = { ...extra, endpoint: esEndpoint.trim() };
+      const eps = esEndpoint.split(',').map(s => s.trim()).filter(Boolean);
+      const cfg: Record<string, any> = {
+        ...extra,
+        endpoints: eps,
+        endpoint: eps[0] || '',
+      };
       if (username.trim()) cfg.username = username.trim();
       if (password) cfg.password = password;
       return cfg;
     }
 
     if (connectionType === 'HDFS') {
+      const orig = item?.config || {};
+      const legacyHdfs =
+        'storageFormat' in orig || 'compressFormat' in orig || 'enableKerberos' in orig || 'hdfsPrefix' in orig;
       const cfg: Record<string, any> = { ...extra, defaultFS: hdfsDefaultFS.trim() };
-      if (hdfsPath.trim()) cfg.path = hdfsPath.trim();
+      if (hdfsPath.trim()) {
+        cfg[legacyHdfs && !('path' in orig) ? 'hdfsPrefix' : 'path'] = hdfsPath.trim();
+      }
       if (username.trim()) cfg.username = username.trim();
       if (kind === 'writer') {
-        cfg.fileType = hdfsFileType;
-        if (hdfsCompress !== 'none') cfg.compress = hdfsCompress;
+        cfg[legacyHdfs && !('fileType' in orig) ? 'storageFormat' : 'fileType'] = hdfsFileType;
+        if (hdfsCompress !== 'none') {
+          cfg[legacyHdfs && !('compress' in orig) ? 'compressFormat' : 'compress'] = hdfsCompress;
+        }
         if (hdfsDelimiter) cfg.fieldDelimiter = hdfsDelimiter;
       }
       if (hdfsSitePath.trim()) cfg.hdfsSitePath = hdfsSitePath.trim();
-      if (haveKerberos) {
+      if (legacyHdfs && !('haveKerberos' in orig)) {
+        cfg.enableKerberos = haveKerberos;
+      } else if (haveKerberos) {
         cfg.haveKerberos = true;
+      }
+      if (haveKerberos) {
         if (krbPrincipal.trim()) cfg.kerberosPrincipal = krbPrincipal.trim();
         if (krbKeytab.trim()) cfg.kerberosKeytabFilePath = krbKeytab.trim();
         if (krbConf.trim()) cfg.kerberosKrb5ConfPath = krbConf.trim();
@@ -588,6 +615,17 @@ export function DataSourceDialog({
                       </button>
                     </div>
                   </div>
+                  {connectionType === 'DORIS' && (
+                    <div className="space-y-1.5 sm:col-span-2">
+                      <Label>FE HTTP Load 地址 (loadUrl)</Label>
+                      <Input
+                        className="font-mono text-xs"
+                        value={dorisLoadUrl}
+                        onChange={e => setDorisLoadUrl(e.target.value)}
+                        placeholder="fe1:8030,fe2:8030"
+                      />
+                    </div>
+                  )}
                   {kind === 'reader' && (
                     <div className="space-y-1.5">
                       <Label>fetchSize（可选）</Label>
@@ -696,6 +734,7 @@ export function DataSourceDialog({
                         <Label>压缩方式</Label>
                         <NativeSelect value={hdfsCompress} onChange={e => setHdfsCompress(e.target.value)}>
                           <option value="snappy">snappy</option>
+                          <option value="lz4">lz4</option>
                           <option value="gzip">gzip</option>
                           <option value="zlib">zlib</option>
                           <option value="none">none</option>
