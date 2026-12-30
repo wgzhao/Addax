@@ -152,6 +152,7 @@ func (s *Server) handleListCollections(w http.ResponseWriter, r *http.Request) {
 		Scope:    q.Get("scope"),
 		SourceID: q.Get("sourceId"),
 		TargetID: q.Get("targetId"),
+		Status:   q.Get("status"),
 		Query:    q.Get("q"),
 	})
 	if err != nil {

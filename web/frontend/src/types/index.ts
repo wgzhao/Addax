@@ -167,6 +167,9 @@ export interface Collection {
   lastExecId?: string;
   lastBizDate?: string;
   lastRunAt?: number;
+  collectionStatus?: 'N' | 'W' | 'R' | 'Y' | 'E' | 'U' | 'X' | string;
+  retryCount?: number;
+  maxRetries?: number;
   createdAt: number;
   updatedAt: number;
   sourceName?: string;

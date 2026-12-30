@@ -155,6 +155,21 @@ func (s *Scheduler) RunDayCutRefresh(ctx context.Context, triggerType string, ro
 		return run, err
 	}
 
+	run.Stage = "RESET_FLAGS"
+	periodDate := s.calendar.BusinessPeriodDate(runCtx, roundNow)
+	dueCalendars := []string{CalendarNaturalDay}
+	for _, cal := range []string{CalendarWorkDay, CalendarTradeDay} {
+		if s.calendar.Evaluate(runCtx, cal, periodDate).Due {
+			dueCalendars = append(dueCalendars, cal)
+		}
+	}
+	if resetCount, err := s.store.ResetCollectionsForCalendars(runCtx, dueCalendars, time.Now().UnixMilli()); err != nil {
+		s.logger.Printf("day-cut: reset collection flags (%v): %v", dueCalendars, err)
+	} else {
+		s.logger.Printf("day-cut: reset %d collection(s) to N for due calendars=%v (periodDate=%s)",
+			resetCount, dueCalendars, periodDate.Format(dashDateLayout))
+	}
+
 	s.hookMu.RLock()
 	refreshFn := s.dayCutRefreshFn
 	s.hookMu.RUnlock()
@@ -224,12 +239,15 @@ func (s *Scheduler) RunDayCutRefresh(ctx context.Context, triggerType string, ro
 		case "changed":
 			run.TablesRefreshed++
 			run.TablesChanged++
+			_ = s.store.ClearCollectionWaitSchema(runCtx, col.ID, time.Now().UnixMilli())
 		case "unchanged":
 			run.TablesRefreshed++
+			_ = s.store.ClearCollectionWaitSchema(runCtx, col.ID, time.Now().UnixMilli())
 		case "skipped":
 			run.TablesSkipped++
 		case "failed":
 			run.TablesFailed++
+			_ = s.store.SetCollectionWaitSchema(runCtx, col.ID, time.Now().UnixMilli())
 		}
 		run.ContractErrors += res.ContractErrors
 		details = append(details, res)

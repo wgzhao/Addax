@@ -109,6 +109,9 @@ func (s *sqlStore) migrate() error {
 			last_exec_id TEXT NOT NULL DEFAULT '',
 			last_biz_date TEXT NOT NULL DEFAULT '',
 			last_run_at BIGINT NOT NULL DEFAULT 0,
+			collection_status TEXT NOT NULL DEFAULT 'N',
+			retry_count INTEGER NOT NULL DEFAULT 3,
+			max_retries INTEGER NOT NULL DEFAULT 3,
 			created_at BIGINT NOT NULL,
 			updated_at BIGINT NOT NULL,
 			UNIQUE(source_id, source_schema, source_table, target_id, target_schema)
@@ -253,6 +256,9 @@ func (s *sqlStore) migrate() error {
 		{"datasources", "calendar", "TEXT NOT NULL DEFAULT ''"},
 		{"datasources", "max_concurrency", "INTEGER NOT NULL DEFAULT 0"},
 		{"collections", "target_schema_fingerprint", "TEXT NOT NULL DEFAULT ''"},
+		{"collections", "collection_status", "TEXT NOT NULL DEFAULT 'N'"},
+		{"collections", "retry_count", "INTEGER NOT NULL DEFAULT 3"},
+		{"collections", "max_retries", "INTEGER NOT NULL DEFAULT 3"},
 		{"executions", "collection_id", "TEXT NOT NULL DEFAULT ''"},
 		{"executions", "trigger_type", "TEXT NOT NULL DEFAULT 'manual'"},
 		{"executions", "biz_date", "TEXT NOT NULL DEFAULT ''"},
@@ -410,7 +416,9 @@ const collectionSelectJoined = `
 	       c.write_mode, c.schema_mode, c.target_schema_fingerprint, c.split_pk, c.filter, c.parallelism,
 	       c.schedule_cron, c.calendar, c.timeout_sec,
 	       c.target_options_json, c.reader_overrides_json, c.writer_overrides_json, c.worker_labels_json,
-	       c.last_status, c.last_exec_id, c.last_biz_date, c.last_run_at, c.created_at, c.updated_at,
+	       c.last_status, c.last_exec_id, c.last_biz_date, c.last_run_at,
+	       c.collection_status, c.retry_count, c.max_retries,
+	       c.created_at, c.updated_at,
 	       COALESCE(src.name, ''), COALESCE(src.plugin, ''), COALESCE(src.enabled, 1),
 	       COALESCE(dst.name, ''), COALESCE(dst.plugin, ''), COALESCE(dst.target_family, ''), COALESCE(dst.enabled, 1)
 	FROM collections c
@@ -447,6 +455,16 @@ func (s *sqlStore) ListCollections(ctx context.Context, filter CollectionFilter)
 	if v := strings.TrimSpace(filter.TargetID); v != "" {
 		conds = append(conds, "c.target_id = ?")
 		args = append(args, v)
+	}
+	if st := strings.ToUpper(strings.TrimSpace(filter.Status)); st != "" {
+		switch st {
+		case CollectionStatusPaused:
+			conds = append(conds, "c.paused = 1")
+		case CollectionStatusNotCollected, CollectionStatusWaiting, CollectionStatusRunning,
+			CollectionStatusCollected, CollectionStatusFailed, CollectionStatusWaitSchema:
+			conds = append(conds, "c.paused = 0 AND c.collection_status = ?")
+			args = append(args, st)
+		}
 	}
 	if q := strings.ToLower(strings.TrimSpace(filter.Query)); q != "" {
 		like := "%" + q + "%"
@@ -529,6 +547,18 @@ func (s *sqlStore) CreateCollection(ctx context.Context, col *Collection) error 
 	if err != nil {
 		return err
 	}
+	colStatus := strings.ToUpper(strings.TrimSpace(col.CollectionStatus))
+	if colStatus == "" {
+		colStatus = CollectionStatusNotCollected
+	}
+	maxRetries := col.MaxRetries
+	if maxRetries <= 0 {
+		maxRetries = DefaultMaxRetries
+	}
+	retryCount := col.RetryCount
+	if retryCount == 0 && colStatus == CollectionStatusNotCollected {
+		retryCount = maxRetries
+	}
 	_, err = s.exec(ctx, `
 		INSERT INTO collections (
 			id, name, description, source_id, source_schema, source_table,
@@ -536,14 +566,18 @@ func (s *sqlStore) CreateCollection(ctx context.Context, col *Collection) error 
 			write_mode, schema_mode, split_pk, filter, parallelism,
 			schedule_cron, calendar, timeout_sec,
 			target_options_json, reader_overrides_json, writer_overrides_json, worker_labels_json,
-			last_status, last_exec_id, last_biz_date, last_run_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			last_status, last_exec_id, last_biz_date, last_run_at,
+			collection_status, retry_count, max_retries,
+			created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, col.ID, col.Name, col.Description, col.SourceID, col.SourceSchema, col.SourceTable,
 		col.TargetID, col.TargetSchema, col.TargetTable, boolToInt(col.Paused), col.RetiredAt, col.RetiredBy,
 		col.WriteMode, col.SchemaMode, col.SplitPK, col.Filter, col.Parallelism,
 		col.ScheduleCron, col.Calendar, col.TimeoutSec,
 		normalizeJSON(col.TargetOptions), normalizeJSON(col.ReaderOverrides), normalizeJSON(col.WriterOverrides), labelsJSON,
-		col.LastStatus, col.LastExecID, col.LastBizDate, col.LastRunAt, col.CreatedAt, col.UpdatedAt)
+		col.LastStatus, col.LastExecID, col.LastBizDate, col.LastRunAt,
+		colStatus, retryCount, maxRetries,
+		col.CreatedAt, col.UpdatedAt)
 	if err != nil && isUniqueViolation(err) {
 		return ErrRouteExists
 	}
@@ -616,6 +650,131 @@ func (s *sqlStore) UpdateCollectionLastRun(ctx context.Context, id, status, exec
 		SET last_status = ?, last_exec_id = ?, last_biz_date = ?, last_run_at = ?
 		WHERE id = ?
 	`, status, execID, bizDate, runAt, id)
+	return err
+}
+
+// ResetCollectionsForCalendars resets collection_status to 'N' and retry_count
+// to max_retries for active, non-paused, non-wait-schema collections whose
+// effective calendar (collection override or source default) is in calendars.
+// Rest-day calendars retain their last collection status (aligned with addax-admin).
+func (s *sqlStore) ResetCollectionsForCalendars(ctx context.Context, calendars []string, updatedAt int64) (int64, error) {
+	if len(calendars) == 0 {
+		return 0, nil
+	}
+	placeholders := make([]string, len(calendars))
+	args := make([]any, 0, len(calendars)+1)
+	args = append(args, updatedAt)
+	for i, c := range calendars {
+		placeholders[i] = "?"
+		args = append(args, strings.ToUpper(strings.TrimSpace(c)))
+	}
+	q := fmt.Sprintf(`
+		UPDATE collections
+		SET collection_status = 'N', retry_count = max_retries, updated_at = ?
+		WHERE retired_at = 0
+		  AND paused = 0
+		  AND collection_status <> 'U'
+		  AND UPPER(COALESCE(NULLIF(calendar, ''), NULLIF((SELECT s.calendar FROM datasources s WHERE s.id = collections.source_id), ''), 'NATURAL_DAY')) IN (%s)
+	`, strings.Join(placeholders, ","))
+	res, err := s.exec(ctx, q, args...)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// UpdateCollectionRunState updates last_* execution metadata and transitions
+// collection_status/retry_count atomically. Paused collections never have their
+// collection_status or retry_count mutated so manual/fillback runs cannot
+// silently resume automatic scheduling.
+func (s *sqlStore) UpdateCollectionRunState(ctx context.Context, id, execStatus, execID, bizDate string, runAt int64, isManual bool) error {
+	st := strings.ToLower(strings.TrimSpace(execStatus))
+	switch st {
+	case "pending", "dispatched":
+		_, err := s.exec(ctx, `
+			UPDATE collections
+			SET last_status = ?, last_exec_id = ?, last_biz_date = ?, last_run_at = ?,
+			    collection_status = CASE WHEN paused = 1 OR collection_status = 'U' THEN collection_status ELSE 'W' END
+			WHERE id = ?
+		`, execStatus, execID, bizDate, runAt, id)
+		return err
+	case "running":
+		_, err := s.exec(ctx, `
+			UPDATE collections
+			SET last_status = ?, last_exec_id = ?, last_biz_date = ?, last_run_at = ?,
+			    collection_status = CASE WHEN paused = 1 OR collection_status = 'U' THEN collection_status ELSE 'R' END
+			WHERE id = ?
+		`, execStatus, execID, bizDate, runAt, id)
+		return err
+	case "succeeded":
+		_, err := s.exec(ctx, `
+			UPDATE collections
+			SET last_status = ?, last_exec_id = ?, last_biz_date = ?, last_run_at = ?,
+			    collection_status = CASE WHEN paused = 1 THEN collection_status ELSE 'Y' END,
+			    retry_count = CASE WHEN paused = 1 THEN retry_count ELSE max_retries END
+			WHERE id = ?
+		`, execStatus, execID, bizDate, runAt, id)
+		return err
+	case "failed":
+		if isManual {
+			// Manual or fillback failures must not exhaust the auto-schedule retry budget
+			// or downgrade an already collected ('Y') definition.
+			_, err := s.exec(ctx, `
+				UPDATE collections
+				SET last_status = ?, last_exec_id = ?, last_biz_date = ?, last_run_at = ?,
+				    collection_status = CASE WHEN paused = 1 OR collection_status IN ('Y', 'U') THEN collection_status ELSE 'E' END
+				WHERE id = ?
+			`, execStatus, execID, bizDate, runAt, id)
+			return err
+		}
+		_, err := s.exec(ctx, `
+			UPDATE collections
+			SET last_status = ?, last_exec_id = ?, last_biz_date = ?, last_run_at = ?,
+			    collection_status = CASE WHEN paused = 1 OR collection_status IN ('Y', 'U') THEN collection_status ELSE 'E' END,
+			    retry_count = CASE
+			        WHEN paused = 1 OR collection_status IN ('Y', 'U') THEN retry_count
+			        WHEN retry_count > 0 THEN retry_count - 1
+			        ELSE 0
+			    END
+			WHERE id = ?
+		`, execStatus, execID, bizDate, runAt, id)
+		return err
+	case "cancelled":
+		_, err := s.exec(ctx, `
+			UPDATE collections
+			SET last_status = ?, last_exec_id = ?, last_biz_date = ?, last_run_at = ?,
+			    collection_status = CASE WHEN paused = 1 THEN collection_status
+			                             WHEN collection_status IN ('W', 'R') THEN 'N'
+			                             ELSE collection_status END
+			WHERE id = ?
+		`, execStatus, execID, bizDate, runAt, id)
+		return err
+	default:
+		return s.UpdateCollectionLastRun(ctx, id, execStatus, execID, bizDate, runAt)
+	}
+}
+
+// SetCollectionWaitSchema marks a non-paused collection as 'U' (waiting for
+// schema synchronization), blocking scheduled triggers until refresh succeeds.
+func (s *sqlStore) SetCollectionWaitSchema(ctx context.Context, id string, updatedAt int64) error {
+	_, err := s.exec(ctx, `
+		UPDATE collections
+		SET collection_status = CASE WHEN paused = 1 THEN collection_status ELSE 'U' END,
+		    updated_at = ?
+		WHERE id = ?
+	`, updatedAt, id)
+	return err
+}
+
+// ClearCollectionWaitSchema returns a 'U' collection back to 'N' after schema
+// refresh succeeds without touching other statuses or paused definitions.
+func (s *sqlStore) ClearCollectionWaitSchema(ctx context.Context, id string, updatedAt int64) error {
+	_, err := s.exec(ctx, `
+		UPDATE collections
+		SET collection_status = 'N', updated_at = ?
+		WHERE id = ? AND paused = 0 AND collection_status = 'U'
+	`, updatedAt, id)
 	return err
 }
 
@@ -1139,7 +1298,9 @@ func scanCollection(r rowScanner) (*Collection, error) {
 		&c.WriteMode, &c.SchemaMode, &c.TargetSchemaFingerprint, &c.SplitPK, &c.Filter, &c.Parallelism,
 		&c.ScheduleCron, &c.Calendar, &c.TimeoutSec,
 		&targetOptsText, &readerOvrText, &writerOvrText, &labelsText,
-		&c.LastStatus, &c.LastExecID, &c.LastBizDate, &c.LastRunAt, &c.CreatedAt, &c.UpdatedAt,
+		&c.LastStatus, &c.LastExecID, &c.LastBizDate, &c.LastRunAt,
+		&c.CollectionStatus, &c.RetryCount, &c.MaxRetries,
+		&c.CreatedAt, &c.UpdatedAt,
 		&c.SourceName, &c.SourcePlugin, &srcEnabledInt,
 		&c.TargetName, &c.TargetPlugin, &c.TargetFamily, &dstEnabledInt,
 	); err != nil {

@@ -4,7 +4,7 @@ import { ArrowLeft, Database, Play, Plus, RefreshCw, ShieldCheck, Trash2 } from 
 import { toast } from 'sonner';
 import { ConfirmDialog } from '@/components/common/confirm-dialog';
 import { PageHeader } from '@/components/common/page-header';
-import { StatusBadge } from '@/components/common/status-badge';
+import { CollectionStatusBadge, StatusBadge } from '@/components/common/status-badge';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -341,7 +341,7 @@ export function TableDetailPage() {
         <>
           <Card>
             <CardContent className="flex flex-wrap items-center gap-2 py-3 text-xs">
-              {col.retiredAt ? <Badge variant="secondary">已退役</Badge> : col.paused ? <Badge variant="warning">已停采</Badge> : <Badge variant="success">正常</Badge>}
+              <CollectionStatusBadge collection={col} />
               <Badge className="font-mono">{col.schemaMode || 'MANAGED'}</Badge>
               <Badge variant="outline" className="font-mono">{col.writeMode || 'overwrite'}</Badge>
               {col.targetFamily && <Badge variant="info">{col.targetFamily}</Badge>}

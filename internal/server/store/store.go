@@ -38,6 +38,21 @@ const (
 	ScopeAll     = "all"
 )
 
+// Collection daily status codes (aligned with addax-admin TableStatus).
+// Lifecycle pause/retire remain authoritative in Paused/RetiredAt so manual
+// runs or fillbacks can never silently clear a paused ('X') state.
+const (
+	CollectionStatusNotCollected = "N"
+	CollectionStatusWaiting      = "W"
+	CollectionStatusRunning      = "R"
+	CollectionStatusCollected    = "Y"
+	CollectionStatusFailed       = "E"
+	CollectionStatusWaitSchema   = "U"
+	CollectionStatusPaused       = "X"
+
+	DefaultMaxRetries = 3
+)
+
 // Execution trigger types.
 const (
 	TriggerManual   = "manual"
@@ -109,6 +124,9 @@ type Collection struct {
 	LastExecID              string            `json:"lastExecId,omitempty"`
 	LastBizDate             string            `json:"lastBizDate,omitempty"`
 	LastRunAt               int64             `json:"lastRunAt,omitempty"`
+	CollectionStatus        string            `json:"collectionStatus"`
+	RetryCount              int               `json:"retryCount"`
+	MaxRetries              int               `json:"maxRetries"`
 	CreatedAt               int64             `json:"createdAt"`
 	UpdatedAt               int64             `json:"updatedAt"`
 
@@ -127,6 +145,7 @@ type CollectionFilter struct {
 	Scope    string // active (default) | paused | retired | all
 	SourceID string
 	TargetID string
+	Status   string // N | W | R | Y | E | U | X
 	Query    string
 }
 
@@ -304,6 +323,10 @@ type Store interface {
 	SetCollectionPaused(ctx context.Context, id string, paused bool, updatedAt int64) error
 	UpdateCollectionLastRun(ctx context.Context, id, status, execID, bizDate string, runAt int64) error
 	UpdateCollectionSchemaFingerprint(ctx context.Context, id, fingerprint string, updatedAt int64) error
+	ResetCollectionsForCalendars(ctx context.Context, calendars []string, updatedAt int64) (int64, error)
+	UpdateCollectionRunState(ctx context.Context, id, execStatus, execID, bizDate string, runAt int64, isManual bool) error
+	SetCollectionWaitSchema(ctx context.Context, id string, updatedAt int64) error
+	ClearCollectionWaitSchema(ctx context.Context, id string, updatedAt int64) error
 
 	// Column Mappings, Partition Bindings & Schema Changes
 	ListColumnMappings(ctx context.Context, collectionID string) ([]ColumnMapping, error)

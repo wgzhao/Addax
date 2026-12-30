@@ -244,6 +244,7 @@ func (s *Server) handleRefreshCollectionSchema(w http.ResponseWriter, r *http.Re
 			return
 		}
 	}
+	_ = s.store.ClearCollectionWaitSchema(r.Context(), col.ID, now)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"collectionId": col.ID,
