@@ -379,6 +379,36 @@ export interface DayCutCalendarStatus {
   coverageWarning?: string;
 }
 
+export interface DayCutTableResult {
+  collectionId: string;
+  collectionName: string;
+  calendar: string;
+  bizDate: string;
+  status: string;
+  changes?: number;
+  contractOk: boolean;
+  contractErrors?: number;
+  error?: string;
+}
+
+export interface DayCutRun {
+  id: string;
+  bizDate: string;
+  triggerType: string;
+  status: string;
+  stage?: string;
+  tablesTotal: number;
+  tablesRefreshed: number;
+  tablesChanged: number;
+  tablesSkipped: number;
+  tablesFailed: number;
+  contractErrors: number;
+  errorMessage?: string;
+  details?: DayCutTableResult[];
+  startedAt: number;
+  finishedAt?: number;
+}
+
 export interface DayCutStatus {
   switchTime: string;
   timezone: string;
@@ -390,4 +420,34 @@ export interface DayCutStatus {
     WORK_DAY?: DayCutCalendarStatus;
     TRADE_DAY?: DayCutCalendarStatus;
   };
+  latestRun?: DayCutRun | null;
+}
+
+export interface SysDict {
+  code: number;
+  name: string;
+  classification?: string;
+  remark?: string;
+  updatedAt: number;
+}
+
+export interface SysItem {
+  dictCode: number;
+  itemKey: string;
+  itemValue: string;
+  remark?: string;
+  updatedAt: number;
+}
+
+export interface SettingsResponse {
+  settings: Record<string, string>;
+  items: SysItem[];
+}
+
+export interface CalendarDatesResponse {
+  calendar: string;
+  dictCode: number;
+  dates: string[];
+  maxCoveredDate?: string;
+  coverageWarning?: string;
 }

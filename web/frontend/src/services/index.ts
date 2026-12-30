@@ -1,12 +1,14 @@
 import { api, API_BASE } from '@/lib/api';
 import type {
   AuthMeResponse,
+  CalendarDatesResponse,
   CollectableTableView,
   Collection,
   CollectionPayload,
   ColumnMapping,
   DataSource,
   DataSourcePayload,
+  DayCutRun,
   DayCutStatus,
   DDLPlan,
   Execution,
@@ -21,6 +23,9 @@ import type {
   SchemaChange,
   SchemaPlanPreview,
   ServerUser,
+  SettingsResponse,
+  SysDict,
+  SysItem,
   TableMetadata,
   TargetContractReport,
   WorkerInfo,
@@ -164,4 +169,38 @@ export const taskService = {
 
 export const dayCutService = {
   status: () => api.get<DayCutStatus>('/day-cut/status'),
+  runs: async (limit = 30) =>
+    (await api.get<{ runs?: DayCutRun[] }>('/day-cut/runs', { limit })).runs || [],
+  trigger: () => api.post<DayCutRun>('/day-cut/run', {}, { timeoutMs: 120_000 }),
+};
+
+export const settingsService = {
+  get: () => api.get<SettingsResponse>('/settings'),
+  update: (settings: Record<string, string>) => api.put<SettingsResponse>('/settings', { settings }),
+  listDicts: async () => (await api.get<{ dicts?: SysDict[] }>('/dicts')).dicts || [],
+  listDictItems: async (dictCode: number) =>
+    (await api.get<{ items?: SysItem[] }>(`/dicts/${dictCode}/items`)).items || [],
+  upsertDictItem: (dictCode: number, key: string, payload: { itemValue: string; remark?: string }) =>
+    api.put<SysItem>(`/dicts/${dictCode}/items/${encodeURIComponent(key)}`, payload),
+  deleteDictItem: (dictCode: number, key: string) =>
+    api.delete<{ deleted: boolean }>(`/dicts/${dictCode}/items/${encodeURIComponent(key)}`),
+};
+
+export const calendarService = {
+  listDates: (calendar: 'TRADE_DAY' | 'WORK_DAY', year?: number) =>
+    api.get<CalendarDatesResponse>(`/calendars/${calendar}/dates`, year ? { year } : undefined),
+  generate: (calendar: 'TRADE_DAY' | 'WORK_DAY', year: number, includeWeekend = false) =>
+    api.post<{ calendar: string; year: number; added: number }>(`/calendars/${calendar}/generate`, {
+      year,
+      includeWeekend,
+    }),
+  addDate: (calendar: 'TRADE_DAY' | 'WORK_DAY', date: string, remark?: string) =>
+    api.post<{ calendar: string; date: string; added: boolean }>(`/calendars/${calendar}/dates`, {
+      date,
+      remark: remark || '',
+    }),
+  deleteDate: (calendar: 'TRADE_DAY' | 'WORK_DAY', date: string) =>
+    api.delete<{ calendar: string; date: string; deleted: boolean }>(
+      `/calendars/${calendar}/dates/${encodeURIComponent(date)}`
+    ),
 };

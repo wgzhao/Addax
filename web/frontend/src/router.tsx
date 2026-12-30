@@ -10,6 +10,7 @@ import { HomePage } from '@/pages/home';
 import { LoginPage } from '@/pages/login';
 import { LogsPage } from '@/pages/logs';
 import { SchemaChangesPage } from '@/pages/schema-changes';
+import { SettingsPage } from '@/pages/settings';
 import { StatusPage } from '@/pages/status';
 import { BatchAddPage } from '@/pages/table/batch-add';
 import { TableDetailPage } from '@/pages/table/detail';
@@ -73,6 +74,7 @@ export const router = createBrowserRouter([
       { path: 'task', element: <TaskPage /> },
       { path: 'logs', element: <LogsPage /> },
       { path: 'status', element: <StatusPage /> },
+      { path: 'settings', element: <SettingsPage /> },
       { path: 'forbidden', element: <ForbiddenPage /> },
       { path: '*', element: <NotFoundPage /> },
     ],
