@@ -343,4 +343,7 @@ type Store interface {
 
 	// M3: Observability (failure facts), Alerting, RBAC & Audit
 	M3Store
+
+	// System dictionaries, configuration, calendars, and day-cut runs
+	DictStore
 }

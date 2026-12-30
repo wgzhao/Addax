@@ -26,9 +26,9 @@ import {
   labelsToList,
   parseLabelsList,
   prettyJSON,
-  yesterdayISO,
+  resolveBizDate,
 } from '@/lib/format';
-import { collectionService } from '@/services';
+import { collectionService, dataSourceService, dayCutService } from '@/services';
 import type { Collection, ColumnMapping, DDLPlan, Execution, PartitionBinding, TargetContractReport } from '@/types';
 
 export function TableDetailPage() {
@@ -45,7 +45,7 @@ export function TableDetailPage() {
   const [contract, setContract] = useState<TargetContractReport | null>(null);
   const [ddlPlan, setDdlPlan] = useState<DDLPlan | null>(null);
   const [previewText, setPreviewText] = useState('');
-  const [previewBizDate, setPreviewBizDate] = useState(yesterdayISO);
+  const [previewBizDate, setPreviewBizDate] = useState('');
 
   const [savingBasic, setSavingBasic] = useState(false);
   const [savingMappings, setSavingMappings] = useState(false);
@@ -57,7 +57,7 @@ export function TableDetailPage() {
   const [applyOpen, setApplyOpen] = useState(false);
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [runOpen, setRunOpen] = useState(false);
-  const [runBizDate, setRunBizDate] = useState(yesterdayISO);
+  const [runBizDate, setRunBizDate] = useState('');
   const [running, setRunning] = useState(false);
 
   // Basic form state
@@ -100,17 +100,25 @@ export function TableDetailPage() {
     setLoading(true);
     setError('');
     try {
-      const [detail, maps, parts, execs] = await Promise.all([
+      const [detail, maps, parts, execs, dcStatus, src] = await Promise.all([
         collectionService.get(id),
         collectionService.listMappings(id),
         collectionService.listPartitions(id),
         collectionService.executions(id, 50),
+        dayCutService.status().catch(() => null),
+        dataSourceService.listAll().catch(() => []),
       ]);
       setCol(detail);
       syncBasic(detail);
       setMappings(maps);
       setPartitions(parts);
       setExecutions(execs);
+      const sourceCal = src.find(d => d.id === detail.sourceId)?.calendar;
+      const defaultDate = resolveBizDate(dcStatus, detail.calendar || sourceCal);
+      if (defaultDate) {
+        setPreviewBizDate(prev => prev || defaultDate);
+        setRunBizDate(prev => prev || defaultDate);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : '加载采集表详情失败');
     } finally {

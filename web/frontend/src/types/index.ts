@@ -369,3 +369,22 @@ export interface FillbackDetail {
   counts: FillbackCounts;
   items: FillbackItem[];
 }
+
+export interface DayCutCalendarStatus {
+  businessDate: string;
+  maxCoveredDate?: string;
+  coverageWarning?: string;
+}
+
+export interface DayCutStatus {
+  switchTime: string;
+  timezone: string;
+  localNow: string;
+  periodDate: string;
+  globalBizDate: string;
+  calendars: {
+    NATURAL_DAY?: DayCutCalendarStatus;
+    WORK_DAY?: DayCutCalendarStatus;
+    TRADE_DAY?: DayCutCalendarStatus;
+  };
+}

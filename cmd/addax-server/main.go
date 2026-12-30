@@ -90,9 +90,10 @@ func runMigrateFromAdmin(args []string) int {
 	}
 
 	fmt.Printf("Migration complete in %d ms -> %s\n", report.DurationMs, *targetDSN)
-	fmt.Printf("  Native tables: reader_datasources=%d writer_datasources=%d collections=%d column_mappings=%d partition_bindings=%d schema_changes=%d executions=%d execution_logs=%d\n",
+	fmt.Printf("  Native tables: reader_datasources=%d writer_datasources=%d collections=%d column_mappings=%d partition_bindings=%d schema_changes=%d executions=%d execution_logs=%d sys_dicts=%d sys_items=%d\n",
 		report.ReaderDataSources, report.WriterDataSources, report.Collections, report.ColumnMappings,
-		report.PartitionBindings, report.SchemaChanges, report.Executions, report.ExecutionLogs)
+		report.PartitionBindings, report.SchemaChanges, report.Executions, report.ExecutionLogs,
+		report.SysDicts, report.SysItems)
 	fmt.Printf("  Preserved legacy_* tables: %d\n", len(report.LegacyTables))
 	fmt.Printf("  Credentials: decrypted=%d undecrypted=%d (activeKeyFp=%s)\n",
 		report.DecryptedSecrets, report.UndecryptedSecrets, report.ActiveKeyFP)

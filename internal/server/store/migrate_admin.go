@@ -42,6 +42,8 @@ type AdminMigrateReport struct {
 	SchemaChanges      int64            `json:"schemaChanges"`
 	Executions         int64            `json:"executions"`
 	ExecutionLogs      int64            `json:"executionLogs"`
+	SysDicts           int64            `json:"sysDicts"`
+	SysItems           int64            `json:"sysItems"`
 	LegacyTables       map[string]int64 `json:"legacyTables"`
 	DecryptedSecrets   int              `json:"decryptedSecrets"`
 	UndecryptedSecrets int              `json:"undecryptedSecrets"`
@@ -244,12 +246,30 @@ func migrateFromAdminDB(
 		logger.Printf("migrated addax_log -> execution_logs=%d (historical stubs=%d)", nLogs, nStubs)
 	}
 
+	if hasTable["sys_dict"] {
+		n, err := migrateSysDicts(ctx, srcDB, dst, nowMs)
+		if err != nil {
+			return report, fmt.Errorf("migrate sys_dict: %w", err)
+		}
+		report.SysDicts = n
+		logger.Printf("migrated sys_dict -> sys_dicts: %d", n)
+	}
+
+	if hasTable["sys_item"] {
+		n, err := migrateSysItems(ctx, srcDB, dst, nowMs)
+		if err != nil {
+			return report, fmt.Errorf("migrate sys_item: %w", err)
+		}
+		report.SysItems = n
+		logger.Printf("migrated sys_item -> sys_items: %d", n)
+	}
+
 	// --- Layer B: Full-fidelity batched copy of ALL remaining tables ---
 	// Tables fully captured in native domain tables with 1:1 fidelity do not
 	// need duplication; every other table (including etl_statistic, etl_jour,
 	// etl_failure, etl_job, etl_reconcile, alert_*, audit_event, users,
-	// authorities, sys_dict, sys_item, risk_log, etc.) is copied in full to
-	// legacy_<table_name> so zero rows or columns are left behind.
+	// authorities, risk_log, etc.) is copied in full to legacy_<table_name> so
+	// zero rows or columns are left behind.
 	nativeOnly := map[string]bool{
 		"etl_source":         true,
 		"etl_target":         true,
@@ -259,6 +279,8 @@ func migrateFromAdminDB(
 		"schema_change_log":  true,
 		"etl_execution":      true,
 		"addax_log":          true,
+		"sys_dict":           true,
+		"sys_item":           true,
 	}
 
 	var legacyNames []string
@@ -284,6 +306,66 @@ func migrateFromAdminDB(
 }
 
 // --- Native Table Migrators ---
+
+func migrateSysDicts(ctx context.Context, srcDB *sql.DB, dst *sqlStore, nowMs int64) (int64, error) {
+	rows, err := srcDB.QueryContext(ctx, `SELECT * FROM sys_dict ORDER BY code`)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+
+	var count int64
+	for rows.Next() {
+		m, err := scanRowMap(rows)
+		if err != nil {
+			return count, err
+		}
+		d := &SysDict{
+			Code:           int(asInt64(m["code"])),
+			Name:           asString(m["name"]),
+			Classification: asString(m["classification"]),
+			Remark:         asString(m["remark"]),
+			UpdatedAt:      nowMs,
+		}
+		if err := dst.UpsertSysDict(ctx, d); err != nil {
+			return count, err
+		}
+		count++
+	}
+	return count, rows.Err()
+}
+
+func migrateSysItems(ctx context.Context, srcDB *sql.DB, dst *sqlStore, nowMs int64) (int64, error) {
+	rows, err := srcDB.QueryContext(ctx, `SELECT * FROM sys_item ORDER BY dict_code, item_key`)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+
+	var count int64
+	for rows.Next() {
+		m, err := scanRowMap(rows)
+		if err != nil {
+			return count, err
+		}
+		itemKey := strings.TrimSpace(asString(m["item_key"]))
+		if itemKey == "" {
+			continue
+		}
+		it := &SysItem{
+			DictCode:  int(asInt64(m["dict_code"])),
+			ItemKey:   itemKey,
+			ItemValue: asString(m["item_value"]),
+			Remark:    asString(m["remark"]),
+			UpdatedAt: nowMs,
+		}
+		if err := dst.UpsertSysItem(ctx, it); err != nil {
+			return count, err
+		}
+		count++
+	}
+	return count, rows.Err()
+}
 
 func migrateSources(ctx context.Context, srcDB *sql.DB, dst *sqlStore, cipher *AdminSecretCipher, report *AdminMigrateReport, nowMs int64) (int64, error) {
 	rows, err := srcDB.QueryContext(ctx, `SELECT * FROM etl_source ORDER BY id`)

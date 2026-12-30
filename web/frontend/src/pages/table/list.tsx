@@ -33,8 +33,8 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { NativeSelect } from '@/components/ui/native-select';
 import { useAuth } from '@/hooks/use-auth';
-import { formatTimestamp, yesterdayISO } from '@/lib/format';
-import { collectionService, dataSourceService } from '@/services';
+import { formatTimestamp, resolveBizDate } from '@/lib/format';
+import { collectionService, dataSourceService, dayCutService } from '@/services';
 import type { Collection } from '@/types';
 
 const SCOPES = [
@@ -62,10 +62,15 @@ export function TableListPage() {
   const [retireBusy, setRetireBusy] = useState(false);
 
   const [runTarget, setRunTarget] = useState<Collection | null>(null);
-  const [runBizDate, setRunBizDate] = useState(yesterdayISO);
+  const [runBizDate, setRunBizDate] = useState('');
   const [running, setRunning] = useState(false);
 
   const { data: sources = [] } = useQuery({ queryKey: ['datasources'], queryFn: dataSourceService.listAll });
+  const { data: dayCutStatus } = useQuery({
+    queryKey: ['day-cut-status'],
+    queryFn: dayCutService.status,
+    staleTime: 30_000,
+  });
   const { data: collections = [], isFetching, refetch } = useQuery({
     queryKey: ['collections', scope, sourceId, targetId, appliedQ],
     queryFn: () =>
@@ -236,7 +241,16 @@ export function TableListPage() {
               </Button>
               {canOp && !c.retiredAt && (
                 <>
-                  <Button variant="ghost" size="icon" title="手动运行" onClick={() => { setRunBizDate(yesterdayISO()); setRunTarget(c); }}>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    title="手动运行"
+                    onClick={() => {
+                      const src = sources.find(d => d.id === c.sourceId);
+                      setRunBizDate(resolveBizDate(dayCutStatus, c.calendar || src?.calendar));
+                      setRunTarget(c);
+                    }}
+                  >
                     <Play className="text-primary" />
                   </Button>
                   <Button variant="ghost" size="icon" title={c.paused ? '恢复采集' : '暂停采集'} onClick={() => void handleTogglePause(c)}>
@@ -257,7 +271,7 @@ export function TableListPage() {
         },
       },
     ],
-    [canOperateSource]
+    [canOperateSource, dayCutStatus, sources]
   );
 
   return (

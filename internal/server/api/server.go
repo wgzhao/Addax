@@ -63,6 +63,9 @@ func NewServer(st store.Store, sched *scheduler.Scheduler, opts Options) *Server
 	}
 	if sched != nil {
 		sched.SetOutcomeHook(alerts.RecordExecutionOutcome)
+		sched.SetDayCutRefreshFunc(s.refreshCollectionForDayCut)
+		sched.SetDayCutOutcomeHook(s.handleDayCutOutcome)
+		sched.SetCalendarAlertHook(s.handleCalendarExpiredAlert)
 	}
 	s.registerRoutes()
 	return s
@@ -194,6 +197,21 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/users/{id}/grants", s.handleListUserGrants)
 	s.mux.HandleFunc("PUT /api/v1/users/{id}/grants", s.handleReplaceUserGrants)
 	s.mux.HandleFunc("GET /api/v1/audit-events", s.handleListAuditEvents)
+
+	// System settings, dictionaries, calendars, and day-cut refresh.
+	s.mux.HandleFunc("GET /api/v1/settings", s.handleGetSettings)
+	s.mux.HandleFunc("PUT /api/v1/settings", s.handleUpdateSettings)
+	s.mux.HandleFunc("GET /api/v1/dicts", s.handleListDicts)
+	s.mux.HandleFunc("GET /api/v1/dicts/{code}/items", s.handleListDictItems)
+	s.mux.HandleFunc("PUT /api/v1/dicts/{code}/items/{key}", s.handleUpsertDictItem)
+	s.mux.HandleFunc("DELETE /api/v1/dicts/{code}/items/{key}", s.handleDeleteDictItem)
+	s.mux.HandleFunc("GET /api/v1/calendars/{calendar}/dates", s.handleListCalendarDates)
+	s.mux.HandleFunc("POST /api/v1/calendars/{calendar}/generate", s.handleGenerateCalendar)
+	s.mux.HandleFunc("POST /api/v1/calendars/{calendar}/dates", s.handleAddCalendarDate)
+	s.mux.HandleFunc("DELETE /api/v1/calendars/{calendar}/dates/{date}", s.handleDeleteCalendarDate)
+	s.mux.HandleFunc("GET /api/v1/day-cut/status", s.handleDayCutStatus)
+	s.mux.HandleFunc("GET /api/v1/day-cut/runs", s.handleListDayCutRuns)
+	s.mux.HandleFunc("POST /api/v1/day-cut/run", s.handleTriggerDayCut)
 
 	// Static frontend (external --web-dir overrides go:embed static assets).
 	s.mux.Handle("/", s.buildStaticHandler())
