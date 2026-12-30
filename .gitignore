@@ -33,3 +33,12 @@ e2e/perf/results/
 .claude/settings.local.json
 .claude/worktrees/
 .alma-snapshots/
+
+# Frontend dependencies, generated files & built static bundle
+web/frontend/node_modules/
+web/frontend/*.tsbuildinfo
+web/frontend/vite.config.js
+web/frontend/vite.config.d.ts
+web/frontend/src/types/components.d.ts
+web/frontend/src/types/vue-router.d.ts
+web/static/

@@ -155,9 +155,23 @@ func TestM3RBACSourceGrantsAndAuditE2E(t *testing.T) {
 		SecretKey:   "e2e-aes-secret",
 	})
 
-	// 1. Health is public; API endpoints require auth.
+	// 1. Health and auth/me probe are public; API endpoints require auth.
 	if rec := doJSONReq(t, srv, http.MethodGet, "/api/v1/health", "", nil); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 for health, got %d", rec.Code)
+	}
+	meRec := doJSONReq(t, srv, http.MethodGet, "/api/v1/auth/me", "", nil)
+	if meRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for unauthenticated auth/me probe, got %d", meRec.Code)
+	}
+	var meProbe struct {
+		AuthEnabled   bool `json:"authEnabled"`
+		Authenticated bool `json:"authenticated"`
+	}
+	if err := json.Unmarshal(meRec.Body.Bytes(), &meProbe); err != nil {
+		t.Fatalf("decode auth/me probe: %v", err)
+	}
+	if !meProbe.AuthEnabled || meProbe.Authenticated {
+		t.Fatalf("unexpected auth/me probe response: %+v", meProbe)
 	}
 	if rec := doJSONReq(t, srv, http.MethodGet, "/api/v1/datasources", "", nil); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for unauthenticated datasources, got %d", rec.Code)

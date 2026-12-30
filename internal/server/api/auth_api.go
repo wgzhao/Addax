@@ -32,7 +32,7 @@ func (s *Server) serveWithAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if r.URL.Path == "/api/v1/health" || r.URL.Path == "/api/v1/auth/login" {
+	if r.URL.Path == "/api/v1/health" || r.URL.Path == "/api/v1/auth/login" || r.URL.Path == "/api/v1/auth/me" {
 		s.mux.ServeHTTP(w, r)
 		return
 	}

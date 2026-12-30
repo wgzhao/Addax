@@ -1,9 +1,15 @@
+//go:build embed_web
+
 package web
 
-import "embed"
+import (
+	"embed"
+	"io/fs"
+)
 
-// StaticFS holds the embedded M1 MVP web console assets served by addax-server
-// when --web-dir is not specified.
-//
-//go:embed static/*
-var StaticFS embed.FS
+//go:embed all:static
+var staticFS embed.FS
+
+// StaticFS holds the embedded web console assets built from web/frontend into
+// web/static and served by addax-server when --web-dir is not specified.
+var StaticFS fs.FS = staticFS

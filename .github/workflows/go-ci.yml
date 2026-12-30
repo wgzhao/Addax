@@ -47,5 +47,58 @@ jobs:
       - name: Run unit tests
         run: go test -race -v ./...
 
+      - name: Verify cmd/addax has no web/server dependencies
+        run: |
+          if go list -deps ./cmd/addax | grep -Eq '^github\.com/wgzhao/addax/(web|internal/server)(/|$)'; then
+            echo "ERROR: cmd/addax must not depend on web or internal/server"
+            go list -deps ./cmd/addax | grep -E '^github\.com/wgzhao/addax/(web|internal/server)(/|$)'
+            exit 1
+          fi
+
       - name: Build static Linux binary
         run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/addax-linux ./cmd/addax
+
+  web-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: web/frontend
+        run: npm ci
+
+      - name: Type-check and build frontend
+        working-directory: web/frontend
+        run: npm run build
+
+      - name: Upload built static assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-static
+          path: web/static
+          retention-days: 1
+
+  server-build:
+    needs: web-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Download built static assets
+        uses: actions/download-artifact@v7
+        with:
+          name: web-static
+          path: web/static
+
+      - name: Build static addax-server with embedded UI
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags embed_web -o bin/addax-server-linux ./cmd/addax-server
