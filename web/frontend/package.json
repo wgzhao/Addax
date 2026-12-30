@@ -1,0 +1,35 @@
+{
+  "name": "addax-server-ui",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --force",
+    "build": "npm run build-only && npm run type-check",
+    "build-only": "vite build",
+    "preview": "vite preview",
+    "type-check": "vue-tsc --build --force"
+  },
+  "dependencies": {
+    "@mdi/font": "7.4.47",
+    "axios": "^1.23.0",
+    "pinia": "^4.1.1",
+    "vue": "^3.5.48",
+    "vue-router": "^5.7.6",
+    "vuetify": "^4.4.2"
+  },
+  "devDependencies": {
+    "@tsconfig/node22": "^22.0.8",
+    "@types/node": "^22.20.8",
+    "@vitejs/plugin-vue": "^6.1.2",
+    "sass-embedded": "^1.70.0",
+    "typescript": "~6.0.3",
+    "unplugin-vue-components": "^32.1.0",
+    "vite": "^8.4.5",
+    "vite-plugin-vuetify": "^2.1.3",
+    "vue-tsc": "^3.4.4"
+  },
+  "description": "Addax Server management console",
+  "author": "wgzhao <wgzhao@gmail.com>",
+  "license": "Apache-2.0"
+}

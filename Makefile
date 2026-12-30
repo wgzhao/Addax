@@ -2,6 +2,7 @@ GO        ?= $(shell command -v go 2>/dev/null || echo /usr/local/go/bin/go)
 GOFMT     ?= $(shell command -v gofmt 2>/dev/null || echo /usr/local/go/bin/gofmt)
 JAVAC     ?= javac
 JAR       ?= jar
+NPM       ?= npm
 
 GOOS      ?= $(shell $(GO) env GOOS)
 GOARCH    ?= $(shell $(GO) env GOARCH)
@@ -14,13 +15,14 @@ BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 PREFIX    ?= /opt/app/addax
 BIN_DIR   := bin
 DIST_DIR  := dist
+WEB_DIR   := web/frontend
 BRIDGE_DIR := bridge/jdbc-bridge
 BRIDGE_JAR := $(BRIDGE_DIR)/addax-jdbc-bridge.jar
 
 BIN_EXT   := $(if $(filter windows,$(GOOS)),.exe,)
 LDFLAGS   := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.buildDate=$(BUILD_DATE)
 
-.PHONY: all build build-server build-all build-linux build-bridge test check install dist dist-linux clean help
+.PHONY: all build build-web build-server build-server-full build-all build-linux build-bridge test check install dist dist-linux clean help
 
 all: build
 
@@ -29,10 +31,17 @@ build:
 	@mkdir -p $(BIN_DIR)
 	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/addax$(BIN_EXT) ./cmd/addax
 
-## build-server: Compile native addax-server binary into bin/addax-server
+## build-web: Build Vue frontend into web/static for embedding into addax-server
+build-web:
+	cd $(WEB_DIR) && $(NPM) run build
+
+## build-server: Compile native addax-server binary using embedded web/static assets
 build-server:
 	@mkdir -p $(BIN_DIR)
 	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/addax-server$(BIN_EXT) ./cmd/addax-server
+
+## build-server-full: Rebuild frontend assets and compile addax-server binary
+build-server-full: build-web build-server
 
 ## build-all: Compile both addax and addax-server binaries into bin/
 build-all: build build-server

@@ -47,5 +47,34 @@ jobs:
       - name: Run unit tests
         run: go test -race -v ./...
 
-      - name: Build static Linux binary
-        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/addax-linux ./cmd/addax
+      - name: Verify cmd/addax has no web/server dependencies
+        run: |
+          if go list -deps ./cmd/addax | grep -Eq '^github\.com/wgzhao/addax/(web|internal/server)(/|$)'; then
+            echo "ERROR: cmd/addax must not depend on web or internal/server"
+            go list -deps ./cmd/addax | grep -E '^github\.com/wgzhao/addax/(web|internal/server)(/|$)'
+            exit 1
+          fi
+
+      - name: Build static Linux binaries
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/addax-linux ./cmd/addax
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/addax-server-linux ./cmd/addax-server
+
+  web-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: web/frontend
+        run: npm ci
+
+      - name: Type-check and build frontend
+        working-directory: web/frontend
+        run: npm run build

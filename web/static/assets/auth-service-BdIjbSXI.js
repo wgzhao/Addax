@@ -1,0 +1,1 @@
+import{_ as e}from"./index-FLJ43h6O.js";import{t}from"./requests-mGqiqUcz.js";var n=e({authService:()=>r}),r=new class{login(e){return t.post(`/auth/login`,e)}me(){return t.get(`/auth/me`)}updateProfile(e){return t.put(`/auth/profile`,e)}changePassword(e){return t.post(`/auth/change-password`,e)}};export{n,r as t};
