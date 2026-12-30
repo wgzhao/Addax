@@ -1,0 +1,741 @@
+// Package api exposes the HTTP REST API, SSE real-time log stream, Worker
+// WebSocket endpoint, and embedded/external SPA frontend for addax-server.
+package api
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"os"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/wgzhao/addax/internal/server/scheduler"
+	"github.com/wgzhao/addax/internal/server/store"
+	"github.com/wgzhao/addax/internal/spi"
+	"github.com/wgzhao/addax/internal/workerproto"
+)
+
+// Options configures the HTTP API server handler.
+type Options struct {
+	Version    string
+	WebDir     string
+	EmbeddedFS fs.FS
+}
+
+// Server wires HTTP routes to the backing Store and Scheduler.
+type Server struct {
+	store     store.Store
+	scheduler *scheduler.Scheduler
+	opts      Options
+	startedAt time.Time
+	mux       *http.ServeMux
+}
+
+// NewServer builds an http.Handler serving the API, Worker WebSocket, and UI.
+func NewServer(st store.Store, sched *scheduler.Scheduler, opts Options) *Server {
+	s := &Server{
+		store:     st,
+		scheduler: sched,
+		opts:      opts,
+		startedAt: time.Now(),
+		mux:       http.NewServeMux(),
+	}
+	s.registerRoutes()
+	return s
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) registerRoutes() {
+	// Worker bidirectional WebSocket endpoint.
+	s.mux.HandleFunc("GET /ws/worker", s.scheduler.HandleWorkerWS)
+
+	// Health, plugins, and worker pool.
+	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/v1/plugins", s.handleListPlugins)
+	s.mux.HandleFunc("GET /api/v1/workers", s.handleListWorkers)
+
+	// Data sources.
+	s.mux.HandleFunc("GET /api/v1/datasources", s.handleListDataSources)
+	s.mux.HandleFunc("POST /api/v1/datasources", s.handleCreateDataSource)
+	s.mux.HandleFunc("GET /api/v1/datasources/{id}", s.handleGetDataSource)
+	s.mux.HandleFunc("PUT /api/v1/datasources/{id}", s.handleUpdateDataSource)
+	s.mux.HandleFunc("DELETE /api/v1/datasources/{id}", s.handleDeleteDataSource)
+
+	// Control-plane metadata introspection (local or remote worker proxy).
+	s.mux.HandleFunc("POST /api/v1/inspect/{action}", s.handleInspect)
+
+	// Jobs & job generator.
+	s.mux.HandleFunc("POST /api/v1/jobs/generate", s.handleGenerateJob)
+	s.mux.HandleFunc("GET /api/v1/jobs", s.handleListJobs)
+	s.mux.HandleFunc("POST /api/v1/jobs", s.handleCreateJob)
+	s.mux.HandleFunc("GET /api/v1/jobs/{id}", s.handleGetJob)
+	s.mux.HandleFunc("PUT /api/v1/jobs/{id}", s.handleUpdateJob)
+	s.mux.HandleFunc("DELETE /api/v1/jobs/{id}", s.handleDeleteJob)
+	s.mux.HandleFunc("POST /api/v1/jobs/{id}/run", s.handleRunJob)
+
+	// Executions, control, historical logs, and SSE live streaming.
+	s.mux.HandleFunc("GET /api/v1/executions", s.handleListExecutions)
+	s.mux.HandleFunc("GET /api/v1/executions/{id}", s.handleGetExecution)
+	s.mux.HandleFunc("POST /api/v1/executions/{id}/cancel", s.handleCancelExecution)
+	s.mux.HandleFunc("POST /api/v1/executions/{id}/rerun", s.handleRerunExecution)
+	s.mux.HandleFunc("GET /api/v1/executions/{id}/logs", s.handleListExecutionLogs)
+	s.mux.HandleFunc("GET /api/v1/executions/{id}/stream", s.handleStreamExecution)
+
+	// Static frontend (external --web-dir overrides go:embed static assets).
+	s.mux.Handle("/", s.buildStaticHandler())
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	workers := s.scheduler.ListWorkers()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":        "ok",
+		"version":       s.opts.Version,
+		"uptimeSec":     int64(time.Since(s.startedAt).Seconds()),
+		"workerCount":   len(workers),
+		"timestampUnix": time.Now().Unix(),
+	})
+}
+
+func (s *Server) handleListPlugins(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"plugins": spi.ListDescriptors(),
+	})
+}
+
+func (s *Server) handleListWorkers(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"workers": s.scheduler.ListWorkers(),
+	})
+}
+
+// --- DataSources ---
+
+func (s *Server) handleListDataSources(w http.ResponseWriter, r *http.Request) {
+	items, err := s.store.ListDataSources(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"datasources": items})
+}
+
+func (s *Server) handleGetDataSource(w http.ResponseWriter, r *http.Request) {
+	ds, err := s.store.GetDataSource(r.Context(), r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "datasource not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, ds)
+}
+
+func (s *Server) handleCreateDataSource(w http.ResponseWriter, r *http.Request) {
+	var req store.DataSource
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	req.Plugin = strings.ToLower(strings.TrimSpace(req.Plugin))
+	if req.Name == "" || req.Plugin == "" {
+		writeError(w, http.StatusBadRequest, "name and plugin are required")
+		return
+	}
+	if req.Kind == "" {
+		if desc, ok := spi.GetDescriptor(req.Plugin); ok {
+			req.Kind = desc.Kind
+		} else if strings.HasSuffix(req.Plugin, "writer") {
+			req.Kind = "writer"
+		} else {
+			req.Kind = "reader"
+		}
+	}
+	if len(req.Config) == 0 {
+		req.Config = json.RawMessage(`{}`)
+	}
+	if !json.Valid(req.Config) {
+		writeError(w, http.StatusBadRequest, "config must be valid JSON")
+		return
+	}
+	now := time.Now().UnixMilli()
+	req.ID = "ds-" + randomHex(6)
+	req.CreatedAt = now
+	req.UpdatedAt = now
+	if err := s.store.CreateDataSource(r.Context(), &req); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, req)
+}
+
+func (s *Server) handleUpdateDataSource(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	existing, err := s.store.GetDataSource(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "datasource not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	var req store.DataSource
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.ID = id
+	req.CreatedAt = existing.CreatedAt
+	req.UpdatedAt = time.Now().UnixMilli()
+	if strings.TrimSpace(req.Name) == "" {
+		req.Name = existing.Name
+	}
+	if strings.TrimSpace(req.Plugin) == "" {
+		req.Plugin = existing.Plugin
+	} else {
+		req.Plugin = strings.ToLower(strings.TrimSpace(req.Plugin))
+	}
+	if strings.TrimSpace(req.Kind) == "" {
+		req.Kind = existing.Kind
+	}
+	if len(req.Config) == 0 {
+		req.Config = existing.Config
+	}
+	if !json.Valid(req.Config) {
+		writeError(w, http.StatusBadRequest, "config must be valid JSON")
+		return
+	}
+	if err := s.store.UpdateDataSource(r.Context(), &req); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, req)
+}
+
+func (s *Server) handleDeleteDataSource(w http.ResponseWriter, r *http.Request) {
+	err := s.store.DeleteDataSource(r.Context(), r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "datasource not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+// --- Inspect ---
+
+func (s *Server) handleInspect(w http.ResponseWriter, r *http.Request) {
+	action := strings.ToLower(strings.TrimSpace(r.PathValue("action")))
+	var body struct {
+		DataSourceID string            `json:"datasourceId"`
+		Plugin       string            `json:"plugin"`
+		Param        json.RawMessage   `json:"param"`
+		Schema       string            `json:"schema"`
+		Table        string            `json:"table"`
+		WorkerLabels map[string]string `json:"workerLabels"`
+		TimeoutSec   int               `json:"timeoutSec"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	pluginName := body.Plugin
+	param := body.Param
+	labels := body.WorkerLabels
+
+	if strings.TrimSpace(body.DataSourceID) != "" {
+		ds, err := s.store.GetDataSource(r.Context(), body.DataSourceID)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "datasource not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if pluginName == "" {
+			pluginName = ds.Plugin
+		}
+		if len(param) == 0 {
+			param = ds.Config
+		}
+		if len(labels) == 0 {
+			labels = ds.WorkerLabels
+		}
+	}
+
+	res := s.scheduler.Inspect(r.Context(), workerproto.InspectRequestPayload{
+		Action:     action,
+		Plugin:     pluginName,
+		Param:      param,
+		Schema:     body.Schema,
+		Table:      body.Table,
+		TimeoutSec: body.TimeoutSec,
+	}, labels)
+
+	if !res.OK {
+		writeError(w, http.StatusBadRequest, res.Error)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(res.Data)
+}
+
+// --- Jobs ---
+
+func (s *Server) handleGenerateJob(w http.ResponseWriter, r *http.Request) {
+	var req generateJobRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	readerDS, err := s.store.GetDataSource(r.Context(), req.ReaderSourceID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "reader datasource not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	var writerDS *store.DataSource
+	if strings.TrimSpace(req.WriterSourceID) != "" {
+		writerDS, err = s.store.GetDataSource(r.Context(), req.WriterSourceID)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "writer datasource not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+
+	cfg, err := buildGeneratedJobConfig(readerDS, writerDS, req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		tbl := strings.TrimSpace(req.Table)
+		if tbl == "" {
+			tbl = "job"
+		}
+		name = fmt.Sprintf("%s_%s", readerDS.Name, tbl)
+	}
+	writerPlugin := "streamwriter"
+	if writerDS != nil {
+		writerPlugin = writerDS.Plugin
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"name":           name,
+		"readerSourceId": readerDS.ID,
+		"writerSourceId": req.WriterSourceID,
+		"readerPlugin":   readerDS.Plugin,
+		"writerPlugin":   writerPlugin,
+		"workerLabels":   readerDS.WorkerLabels,
+		"config":         cfg,
+	})
+}
+
+func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
+	items, err := s.store.ListJobs(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": items})
+}
+
+func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
+	job, err := s.store.GetJob(r.Context(), r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "job not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
+	var req store.Job
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Name == "" {
+		writeError(w, http.StatusBadRequest, "name is required")
+		return
+	}
+	if len(req.Config) == 0 || !json.Valid(req.Config) {
+		writeError(w, http.StatusBadRequest, "config must be valid JSON")
+		return
+	}
+	fillPluginsFromJobConfig(&req)
+	now := time.Now().UnixMilli()
+	req.ID = "job-" + randomHex(6)
+	req.CreatedAt = now
+	req.UpdatedAt = now
+	if err := s.store.CreateJob(r.Context(), &req); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, req)
+}
+
+func (s *Server) handleUpdateJob(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	existing, err := s.store.GetJob(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "job not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var req store.Job
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.ID = id
+	req.CreatedAt = existing.CreatedAt
+	req.UpdatedAt = time.Now().UnixMilli()
+	if strings.TrimSpace(req.Name) == "" {
+		req.Name = existing.Name
+	}
+	if len(req.Config) == 0 {
+		req.Config = existing.Config
+	}
+	if !json.Valid(req.Config) {
+		writeError(w, http.StatusBadRequest, "config must be valid JSON")
+		return
+	}
+	fillPluginsFromJobConfig(&req)
+	if err := s.store.UpdateJob(r.Context(), &req); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, req)
+}
+
+func (s *Server) handleDeleteJob(w http.ResponseWriter, r *http.Request) {
+	err := s.store.DeleteJob(r.Context(), r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "job not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Server) handleRunJob(w http.ResponseWriter, r *http.Request) {
+	job, err := s.store.GetJob(r.Context(), r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "job not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	var body struct {
+		Vars map[string]string `json:"vars"`
+	}
+	if r.Body != nil && r.ContentLength > 0 {
+		_ = decodeJSON(r, &body)
+	}
+
+	ex, err := s.scheduler.TriggerJob(r.Context(), job, body.Vars)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, ex)
+}
+
+// --- Executions & SSE ---
+
+func (s *Server) handleListExecutions(w http.ResponseWriter, r *http.Request) {
+	jobID := strings.TrimSpace(r.URL.Query().Get("jobId"))
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	items, err := s.store.ListExecutions(r.Context(), jobID, limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"executions": items})
+}
+
+func (s *Server) handleGetExecution(w http.ResponseWriter, r *http.Request) {
+	ex, err := s.store.GetExecution(r.Context(), r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "execution not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, ex)
+}
+
+func (s *Server) handleCancelExecution(w http.ResponseWriter, r *http.Request) {
+	ex, err := s.scheduler.CancelExecution(r.Context(), r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "execution not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, ex)
+}
+
+func (s *Server) handleRerunExecution(w http.ResponseWriter, r *http.Request) {
+	ex, err := s.scheduler.RerunExecution(r.Context(), r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "execution not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, ex)
+}
+
+func (s *Server) handleListExecutionLogs(w http.ResponseWriter, r *http.Request) {
+	execID := r.PathValue("id")
+	afterSeq, _ := strconv.ParseInt(r.URL.Query().Get("afterSeq"), 10, 64)
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	logs, err := s.store.ListLogs(r.Context(), execID, afterSeq, limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"logs": logs})
+}
+
+func (s *Server) handleStreamExecution(w http.ResponseWriter, r *http.Request) {
+	execID := r.PathValue("id")
+	ex, err := s.store.GetExecution(r.Context(), execID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "execution not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	// Subscribe BEFORE loading historical logs so no chunks are dropped between
+	// history query and live tail.
+	subCh, unsub := s.scheduler.Subscribe(execID)
+	defer unsub()
+
+	sendSSE := func(eventName string, v any) bool {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return false
+		}
+		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventName, b); err != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
+
+	afterSeq, _ := strconv.ParseInt(r.URL.Query().Get("afterSeq"), 10, 64)
+	lastSentSeq := afterSeq
+
+	if !sendSSE("status", ex) {
+		return
+	}
+
+	history, err := s.store.ListLogs(r.Context(), execID, afterSeq, 5000)
+	if err == nil {
+		for _, entry := range history {
+			if !sendSSE("log", entry) {
+				return
+			}
+			if entry.Seq > lastSentSeq {
+				lastSentSeq = entry.Seq
+			}
+		}
+	}
+
+	if workerproto.IsTerminalStatus(ex.Status) {
+		return
+	}
+
+	keepalive := time.NewTicker(15 * time.Second)
+	defer keepalive.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-keepalive.C:
+			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		case ev := <-subCh:
+			switch ev.Type {
+			case "log":
+				if ev.Log != nil && ev.Log.Seq > lastSentSeq {
+					if !sendSSE("log", ev.Log) {
+						return
+					}
+					lastSentSeq = ev.Log.Seq
+				}
+			case "status":
+				if ev.Execution != nil {
+					if !sendSSE("status", ev.Execution) {
+						return
+					}
+					if workerproto.IsTerminalStatus(ev.Execution.Status) {
+						return
+					}
+				}
+			}
+		}
+	}
+}
+
+// --- Static UI hosting ---
+
+func (s *Server) buildStaticHandler() http.Handler {
+	var root fs.FS
+	if dir := strings.TrimSpace(s.opts.WebDir); dir != "" {
+		root = os.DirFS(dir)
+	} else if s.opts.EmbeddedFS != nil {
+		if sub, err := fs.Sub(s.opts.EmbeddedFS, "static"); err == nil {
+			root = sub
+		} else {
+			root = s.opts.EmbeddedFS
+		}
+	}
+	if root == nil {
+		return http.NotFoundHandler()
+	}
+
+	fileServer := http.FileServer(http.FS(root))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/ws/") {
+			http.NotFound(w, r)
+			return
+		}
+		cleanPath := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+		if cleanPath == "" || cleanPath == "." {
+			cleanPath = "index.html"
+		}
+		if f, err := root.Open(cleanPath); err == nil {
+			_ = f.Close()
+			fileServer.ServeHTTP(w, r)
+			return
+		}
+		// SPA fallback: serve index.html for client-side routes.
+		if data, err := fs.ReadFile(root, "index.html"); err == nil {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+			return
+		}
+		http.NotFound(w, r)
+	})
+}
+
+// --- Helpers ---
+
+func fillPluginsFromJobConfig(job *store.Job) {
+	var parsed struct {
+		Job struct {
+			Content []struct {
+				Reader struct {
+					Name string `json:"name"`
+				} `json:"reader"`
+				Writer struct {
+					Name string `json:"name"`
+				} `json:"writer"`
+			} `json:"content"`
+		} `json:"job"`
+	}
+	if err := json.Unmarshal(job.Config, &parsed); err == nil && len(parsed.Job.Content) > 0 {
+		if job.ReaderPlugin == "" {
+			job.ReaderPlugin = parsed.Job.Content[0].Reader.Name
+		}
+		if job.WriterPlugin == "" {
+			job.WriterPlugin = parsed.Job.Content[0].Writer.Name
+		}
+	}
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 8<<20))
+	return dec.Decode(dst)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{"error": msg})
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b)
+}

@@ -1,6 +1,6 @@
 //go:build bigquery
 
-package main
+package builtin
 
 import (
 	// Register optional BigQuery plugin when built with -tags bigquery.

@@ -20,19 +20,28 @@ BRIDGE_JAR := $(BRIDGE_DIR)/addax-jdbc-bridge.jar
 BIN_EXT   := $(if $(filter windows,$(GOOS)),.exe,)
 LDFLAGS   := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.buildDate=$(BUILD_DATE)
 
-.PHONY: all build build-linux build-bridge test check install dist dist-linux clean help
+.PHONY: all build build-server build-all build-linux build-bridge test check install dist dist-linux clean help
 
 all: build
 
-## build: Compile native binary into bin/addax
+## build: Compile native addax binary into bin/addax
 build:
 	@mkdir -p $(BIN_DIR)
 	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/addax$(BIN_EXT) ./cmd/addax
 
-## build-linux: Cross-compile static Linux amd64 binary into bin/addax-linux
+## build-server: Compile native addax-server binary into bin/addax-server
+build-server:
+	@mkdir -p $(BIN_DIR)
+	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/addax-server$(BIN_EXT) ./cmd/addax-server
+
+## build-all: Compile both addax and addax-server binaries into bin/
+build-all: build build-server
+
+## build-linux: Cross-compile static Linux amd64 binaries into bin/
 build-linux:
 	@mkdir -p $(BIN_DIR)
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/addax-linux ./cmd/addax
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/addax-server-linux ./cmd/addax-server
 
 ## build-bridge: Compile Java 8-compatible addax-jdbc-bridge.jar (requires JDK 9+ for --release 8)
 build-bridge:
@@ -48,7 +57,7 @@ test:
 
 ## check: Run gofmt check, go vet, and race-enabled unit tests
 check:
-	@unformatted=$$($(GOFMT) -l cmd internal); \
+	@unformatted=$$($(GOFMT) -l cmd internal web); \
 	if [ -n "$$unformatted" ]; then \
 		echo "Files not formatted with gofmt:"; \
 		echo "$$unformatted"; \

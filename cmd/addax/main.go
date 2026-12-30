@@ -16,12 +16,8 @@ import (
 	"github.com/wgzhao/addax/internal/engine"
 	"github.com/wgzhao/addax/internal/spi"
 
-	// Register built-in plugins.
-	_ "github.com/wgzhao/addax/internal/plugins/mysql"
-	_ "github.com/wgzhao/addax/internal/plugins/postgresql"
-	_ "github.com/wgzhao/addax/internal/plugins/streamreader"
-	_ "github.com/wgzhao/addax/internal/plugins/streamwriter"
-	_ "github.com/wgzhao/addax/internal/plugins/txtfilewriter"
+	// Register all built-in plugins via shared registration package.
+	_ "github.com/wgzhao/addax/internal/plugins/builtin"
 )
 
 // Build metadata injected via -ldflags.
@@ -44,8 +40,13 @@ func main() {
 }
 
 func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
-	if len(rawArgs) > 0 && rawArgs[0] == "inspect" {
-		return runInspectCLI(rawArgs[1:], stdout, stderr)
+	if len(rawArgs) > 0 {
+		switch rawArgs[0] {
+		case "inspect":
+			return runInspectCLI(rawArgs[1:], stdout, stderr)
+		case "worker":
+			return runWorkerCLI(rawArgs[1:], stdout, stderr)
+		}
 	}
 
 	fs := flag.NewFlagSet("addax", flag.ContinueOnError)
@@ -81,7 +82,7 @@ func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
 	fs.Var(&defines, "D", "define a job variable as key=value (repeatable)")
 
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "Usage: addax [flags] <job.(json|jsonc|yaml|yml)>\n       addax inspect <test-conn|schemas|tables|describe|plugin-schema> [flags]\n\nFlags:\n")
+		fmt.Fprintf(stderr, "Usage: addax [flags] <job.(json|jsonc|yaml|yml)>\n       addax inspect <test-conn|schemas|tables|describe|plugin-schema> [flags]\n       addax worker --server <url> [flags]\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
 
