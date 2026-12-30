@@ -1,5 +1,11 @@
 import { api, API_BASE } from '@/lib/api';
 import type {
+  AlertChannel,
+  AlertDelivery,
+  AlertEvent,
+  AlertRule,
+  AlertSilence,
+  AuditEvent,
   AuthMeResponse,
   CalendarDatesResponse,
   CollectableTableView,
@@ -12,6 +18,8 @@ import type {
   DayCutStatus,
   DDLPlan,
   Execution,
+  FailureAggregate,
+  FailureFact,
   FillbackBatch,
   FillbackDetail,
   FillbackRequest,
@@ -24,6 +32,7 @@ import type {
   SchemaPlanPreview,
   ServerUser,
   SettingsResponse,
+  SourceGrant,
   SysDict,
   SysItem,
   TableMetadata,
@@ -203,4 +212,109 @@ export const calendarService = {
     api.delete<{ calendar: string; date: string; deleted: boolean }>(
       `/calendars/${calendar}/dates/${encodeURIComponent(date)}`
     ),
+};
+
+export interface FailureQuery {
+  sourceId?: string;
+  collectionId?: string;
+  stage?: string;
+  category?: string;
+  fingerprint?: string;
+  q?: string;
+  sinceMs?: number;
+  untilMs?: number;
+  limit?: number;
+}
+
+export const failureService = {
+  list: async (params: FailureQuery = {}) =>
+    (await api.get<{ failures?: FailureFact[] }>('/failures', params as Record<string, string | number | undefined>))
+      .failures || [],
+  aggregate: async (params: FailureQuery = {}) =>
+    (
+      await api.get<{ aggregates?: FailureAggregate[] }>(
+        '/failures/aggregate',
+        params as Record<string, string | number | undefined>
+      )
+    ).aggregates || [],
+  get: (id: string) => api.get<FailureFact>(`/failures/${encodeURIComponent(id)}`),
+};
+
+export const alertService = {
+  listChannels: async () => (await api.get<{ channels?: AlertChannel[] }>('/alerts/channels')).channels || [],
+  createChannel: (payload: { name: string; channelType: string; config: Record<string, any>; description?: string }) =>
+    api.post<AlertChannel>('/alerts/channels', payload),
+  updateChannel: (
+    id: string,
+    payload: { name?: string; channelType?: string; config?: Record<string, any>; description?: string }
+  ) => api.put<AlertChannel>(`/alerts/channels/${encodeURIComponent(id)}`, payload),
+  deleteChannel: (id: string) => api.delete<{ deleted: boolean }>(`/alerts/channels/${encodeURIComponent(id)}`),
+  testChannel: (id: string) =>
+    api.post<{ ok: boolean; error?: string; channel: AlertChannel }>(`/alerts/channels/${encodeURIComponent(id)}/test`),
+  enableChannel: (id: string) => api.post<AlertChannel>(`/alerts/channels/${encodeURIComponent(id)}/enable`),
+  disableChannel: (id: string) => api.post<AlertChannel>(`/alerts/channels/${encodeURIComponent(id)}/disable`),
+
+  listRules: async () => (await api.get<{ rules?: AlertRule[] }>('/alerts/rules')).rules || [],
+  createRule: (payload: Partial<AlertRule>) => api.post<AlertRule>('/alerts/rules', payload),
+  updateRule: (id: string, payload: Partial<AlertRule>) =>
+    api.put<AlertRule>(`/alerts/rules/${encodeURIComponent(id)}`, payload),
+  deleteRule: (id: string) => api.delete<{ deleted: boolean }>(`/alerts/rules/${encodeURIComponent(id)}`),
+
+  listSilences: async (activeOnly = false) =>
+    (await api.get<{ silences?: AlertSilence[] }>('/alerts/silences', activeOnly ? { activeOnly: 'true' } : undefined))
+      .silences || [],
+  createSilence: (payload: {
+    name: string;
+    eventType: string;
+    scopeType: string;
+    scopeId?: string;
+    startsAt: number;
+    endsAt: number;
+    reason?: string;
+  }) => api.post<AlertSilence>('/alerts/silences', payload),
+  deleteSilence: (id: string) => api.delete<{ deleted: boolean }>(`/alerts/silences/${encodeURIComponent(id)}`),
+
+  listEvents: async (params: { status?: string; eventType?: string; limit?: number } = {}) =>
+    (await api.get<{ events?: AlertEvent[] }>('/alerts/events', params)).events || [],
+  resolveEvent: (id: string) => api.post<AlertEvent>(`/alerts/events/${encodeURIComponent(id)}/resolve`),
+
+  listDeliveries: async (params: { eventId?: string; status?: string; limit?: number } = {}) =>
+    (await api.get<{ deliveries?: AlertDelivery[] }>('/alerts/deliveries', params)).deliveries || [],
+  retryDelivery: (id: string) => api.post<AlertDelivery>(`/alerts/deliveries/${encodeURIComponent(id)}/retry`),
+};
+
+export const userService = {
+  list: async () => (await api.get<{ users?: ServerUser[] }>('/users')).users || [],
+  get: (id: string) => api.get<{ user: ServerUser; grants: SourceGrant[] }>(`/users/${encodeURIComponent(id)}`),
+  create: (payload: {
+    username: string;
+    password: string;
+    role: string;
+    displayName?: string;
+    email?: string;
+    remark?: string;
+    enabled?: boolean;
+  }) => api.post<ServerUser>('/users', payload),
+  update: (
+    id: string,
+    payload: { role?: string; displayName?: string; email?: string; remark?: string; enabled?: boolean }
+  ) => api.put<ServerUser>(`/users/${encodeURIComponent(id)}`, payload),
+  remove: (id: string) => api.delete<{ deleted: boolean }>(`/users/${encodeURIComponent(id)}`),
+  resetPassword: (id: string, newPassword: string) =>
+    api.post<{ reset: boolean }>(`/users/${encodeURIComponent(id)}/reset-password`, { newPassword }),
+  listGrants: async (id: string) =>
+    (await api.get<{ grants?: SourceGrant[] }>(`/users/${encodeURIComponent(id)}/grants`)).grants || [],
+  replaceGrants: async (id: string, sourceIds: string[]) =>
+    (await api.put<{ grants?: SourceGrant[] }>(`/users/${encodeURIComponent(id)}/grants`, { sourceIds })).grants || [],
+};
+
+export const auditService = {
+  list: async (params: {
+    actor?: string;
+    action?: string;
+    resourceType?: string;
+    outcome?: string;
+    sinceMs?: number;
+    limit?: number;
+  } = {}) => (await api.get<{ auditEvents?: AuditEvent[] }>('/audit-events', params)).auditEvents || [],
 };

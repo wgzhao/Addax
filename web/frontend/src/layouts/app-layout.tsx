@@ -1,9 +1,12 @@
 import { useState } from 'react';
 import { Link, NavLink, Outlet, useNavigate } from 'react-router-dom';
 import {
+  AlertTriangle,
+  Bell,
   ChevronDown,
   Database,
   DatabaseBackup,
+  FileSearch,
   FileText,
   GitCompare,
   LayoutDashboard,
@@ -17,6 +20,7 @@ import {
   Sun,
   Table2,
   UserCircle,
+  Users,
   X,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -36,33 +40,42 @@ const NAV_GROUPS = [
   {
     label: '采集配置',
     items: [
-      { to: '/source', label: '采集源', icon: Database },
-      { to: '/target', label: '目标端', icon: DatabaseBackup },
-      { to: '/table', label: '采集表', icon: Table2 },
-      { to: '/schema-changes', label: '字段变更', icon: GitCompare },
+      { to: '/source', label: '采集源', icon: Database, adminOnly: false },
+      { to: '/target', label: '目标端', icon: DatabaseBackup, adminOnly: false },
+      { to: '/table', label: '采集表', icon: Table2, adminOnly: false },
+      { to: '/schema-changes', label: '字段变更', icon: GitCompare, adminOnly: false },
     ],
   },
   {
     label: '运行监控',
     items: [
-      { to: '/task', label: '任务与补数', icon: PlaySquare },
-      { to: '/logs', label: '实时日志', icon: FileText },
-      { to: '/status', label: '系统状态', icon: Server },
+      { to: '/task', label: '任务与补数', icon: PlaySquare, adminOnly: false },
+      { to: '/logs', label: '实时日志', icon: FileText, adminOnly: false },
+      { to: '/failures', label: '错误中心', icon: AlertTriangle, adminOnly: false },
+      { to: '/status', label: '系统状态', icon: Server, adminOnly: false },
     ],
   },
   {
     label: '系统管理',
     items: [
-      { to: '/settings', label: '系统配置', icon: Settings },
+      { to: '/alert-config', label: '告警配置', icon: Bell, adminOnly: false },
+      { to: '/accounts', label: '账号权限', icon: Users, adminOnly: true },
+      { to: '/audit', label: '审计日志', icon: FileSearch, adminOnly: true },
+      { to: '/settings', label: '系统配置', icon: Settings, adminOnly: false },
     ],
   },
 ];
 
 export function AppLayout() {
-  const { authEnabled, authChecked, isLoggedIn, user, logout } = useAuth();
+  const { authEnabled, authChecked, isLoggedIn, isAdmin, user, logout } = useAuth();
   const { resolvedTheme, toggleTheme } = useTheme();
   const navigate = useNavigate();
   const [mobileOpen, setMobileOpen] = useState(false);
+
+  const visibleGroups = NAV_GROUPS.map(g => ({
+    ...g,
+    items: g.items.filter(it => !it.adminOnly || isAdmin),
+  })).filter(g => g.items.length > 0);
 
   const handleLogout = () => {
     logout();
@@ -109,7 +122,7 @@ export function AppLayout() {
                 概览
               </NavLink>
 
-              {NAV_GROUPS.map(group => (
+              {visibleGroups.map(group => (
                 <DropdownMenu key={group.label}>
                   <DropdownMenuTrigger asChild>
                     <button
@@ -205,7 +218,7 @@ export function AppLayout() {
                 <LayoutDashboard className="size-4" />
                 概览
               </Link>
-              {NAV_GROUPS.map(group => (
+              {visibleGroups.map(group => (
                 <div key={group.label}>
                   <div className="mb-1 px-2 text-xs font-medium text-muted-foreground">{group.label}</div>
                   <div className="space-y-0.5">
