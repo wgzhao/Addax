@@ -72,6 +72,8 @@ export interface WorkerInfo {
   arch: string;
   labels: Record<string, string>;
   maxSlots: number;
+  effectiveSlots?: number;
+  weight?: number;
   activeSlots: number;
   connectedAt: number;
   lastHeartbeat: number;

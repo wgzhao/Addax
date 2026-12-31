@@ -26,17 +26,19 @@ import (
 
 // WorkerInfo is the read-only snapshot of a connected worker exposed via API.
 type WorkerInfo struct {
-	WorkerID      string            `json:"workerId"`
-	Hostname      string            `json:"hostname"`
-	Version       string            `json:"version"`
-	OS            string            `json:"os"`
-	Arch          string            `json:"arch"`
-	Labels        map[string]string `json:"labels"`
-	MaxSlots      int               `json:"maxSlots"`
-	ActiveSlots   int               `json:"activeSlots"`
-	ConnectedAt   int64             `json:"connectedAt"`
-	LastHeartbeat int64             `json:"lastHeartbeat"`
-	MemAllocMB    float64           `json:"memAllocMB"`
+	WorkerID       string            `json:"workerId"`
+	Hostname       string            `json:"hostname"`
+	Version        string            `json:"version"`
+	OS             string            `json:"os"`
+	Arch           string            `json:"arch"`
+	Labels         map[string]string `json:"labels"`
+	MaxSlots       int               `json:"maxSlots"`
+	EffectiveSlots int               `json:"effectiveSlots"`
+	Weight         float64           `json:"weight"`
+	ActiveSlots    int               `json:"activeSlots"`
+	ConnectedAt    int64             `json:"connectedAt"`
+	LastHeartbeat  int64             `json:"lastHeartbeat"`
+	MemAllocMB     float64           `json:"memAllocMB"`
 }
 
 // StreamEvent is pushed to SSE subscribers watching an execution.
@@ -80,6 +82,11 @@ type Scheduler struct {
 	logPurgeLastDate     string
 	failureRetentionDays int
 	failurePurgeLastDate string
+
+	concMu       sync.RWMutex
+	concLoadedAt time.Time
+	concLimit    int
+	nodeWeights  map[string]float64
 
 	hookMu          sync.RWMutex
 	dayCutRefreshFn DayCutRefreshTableFunc
@@ -157,11 +164,14 @@ func (s *Scheduler) Close() {
 
 // ListWorkers returns all currently connected workers sorted by workerId.
 func (s *Scheduler) ListWorkers() []WorkerInfo {
+	globalLimit, weights := s.loadConcurrencyConfig(context.Background())
+
 	s.mu.RLock()
 	out := make([]WorkerInfo, 0, len(s.workers))
 	for _, wc := range s.workers {
 		cp := wc.info
 		cp.Labels = cloneLabels(wc.info.Labels)
+		cp.Weight, cp.EffectiveSlots = effectiveSlotsForWorker(cp, weights, globalLimit)
 		out = append(out, cp)
 	}
 	s.mu.RUnlock()
@@ -852,18 +862,25 @@ func (s *Scheduler) publish(execID string, ev StreamEvent) {
 }
 
 func (s *Scheduler) selectWorker(required map[string]string, requireFreeSlot bool) (*workerConn, error) {
+	globalLimit, weights := s.loadConcurrencyConfig(context.Background())
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	var candidates []*workerConn
+	type scoredCandidate struct {
+		wc  *workerConn
+		eff int
+	}
+	var candidates []scoredCandidate
 	for _, wc := range s.workers {
 		if !workerproto.MatchLabels(wc.info.Labels, required) {
 			continue
 		}
-		if requireFreeSlot && wc.info.MaxSlots > 0 && wc.info.ActiveSlots >= wc.info.MaxSlots {
+		_, eff := effectiveSlotsForWorker(wc.info, weights, globalLimit)
+		if requireFreeSlot && eff > 0 && wc.info.ActiveSlots >= eff {
 			continue
 		}
-		candidates = append(candidates, wc)
+		candidates = append(candidates, scoredCandidate{wc: wc, eff: eff})
 	}
 	if len(candidates) == 0 {
 		if len(s.workers) == 0 {
@@ -875,13 +892,24 @@ func (s *Scheduler) selectWorker(required map[string]string, requireFreeSlot boo
 		return nil, errors.New("all connected workers are currently at full capacity")
 	}
 
+	// Prefer the least-loaded worker relative to its effective slot capacity so
+	// higher-weight workers naturally absorb proportionally more work.
 	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].info.ActiveSlots != candidates[j].info.ActiveSlots {
-			return candidates[i].info.ActiveSlots < candidates[j].info.ActiveSlots
+		ci, cj := candidates[i], candidates[j]
+		ai, aj := ci.wc.info.ActiveSlots, cj.wc.info.ActiveSlots
+		if ci.eff > 0 && cj.eff > 0 {
+			lhs := int64(ai) * int64(cj.eff)
+			rhs := int64(aj) * int64(ci.eff)
+			if lhs != rhs {
+				return lhs < rhs
+			}
 		}
-		return candidates[i].info.WorkerID < candidates[j].info.WorkerID
+		if ai != aj {
+			return ai < aj
+		}
+		return ci.wc.info.WorkerID < cj.wc.info.WorkerID
 	})
-	return candidates[0], nil
+	return candidates[0].wc, nil
 }
 
 func (s *Scheduler) sendEnvelope(c *workerproto.Conn, msgType, reqID string, payload any) error {

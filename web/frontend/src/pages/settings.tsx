@@ -46,8 +46,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import { useAuth } from '@/hooks/use-auth';
 import { formatDuration, formatTimestamp } from '@/lib/format';
-import { calendarService, dayCutService, settingsService, typeMappingService } from '@/services';
-import type { DayCutRun, SysItem, TradeCalendarRefreshResult, TypeMapping } from '@/types';
+import { calendarService, dayCutService, settingsService, systemService, typeMappingService } from '@/services';
+import type { DayCutRun, SysItem, TradeCalendarRefreshResult, TypeMapping, WorkerInfo } from '@/types';
 
 const COMMON_TIMEZONES = [
   'Asia/Shanghai',
@@ -62,7 +62,25 @@ const CORE_SETTING_KEYS = new Set([
   'TIMEZONE',
   'SCHEMA_REFRESH_TIMEOUT',
   'CONCURRENT_LIMIT',
+  'NODE_WEIGHTS',
 ]);
+
+function parseNodeWeightsInput(raw?: string): Record<string, string> {
+  if (!raw || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      const host = k.trim();
+      if (!host || typeof v !== 'number' || !Number.isFinite(v)) continue;
+      out[host] = String(v);
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
 
 const TRIGGER_LABELS: Record<string, string> = {
   schedule: '定时',
@@ -131,16 +149,42 @@ function GeneralSettingsTab({ isAdmin }: { isAdmin: boolean }) {
     queryFn: settingsService.get,
   });
 
+  const { data: workers = [] } = useQuery({
+    queryKey: ['workers'],
+    queryFn: systemService.workers,
+  });
+
   const [form, setForm] = useState<Record<string, string>>({});
+  const [nodeWeights, setNodeWeights] = useState<Record<string, string>>({});
+  const [newWeightHost, setNewWeightHost] = useState('');
   const [customTz, setCustomTz] = useState('');
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     if (!data?.settings) return;
     setForm({ ...data.settings });
+    setNodeWeights(parseNodeWeightsInput(data.settings.NODE_WEIGHTS));
     const tz = data.settings.TIMEZONE || 'Asia/Shanghai';
     setCustomTz(COMMON_TIMEZONES.includes(tz) ? '' : tz);
   }, [data]);
+
+  const nodeWeightRows = useMemo(() => {
+    const byHost = new Map<string, WorkerInfo[]>();
+    for (const wk of workers) {
+      const key = (wk.hostname || wk.workerId || '').trim();
+      if (!key) continue;
+      const list = byHost.get(key) || [];
+      list.push(wk);
+      byHost.set(key, list);
+    }
+    const hosts = new Set<string>([...Object.keys(nodeWeights), ...byHost.keys()]);
+    return Array.from(hosts)
+      .sort((a, b) => a.localeCompare(b))
+      .map(host => {
+        const list = byHost.get(host) || [];
+        return { host, onlineWorkers: list };
+      });
+  }, [workers, nodeWeights]);
 
   const extraItems = useMemo(
     () => (data?.items || []).filter(it => !CORE_SETTING_KEYS.has(it.itemKey)),
@@ -153,18 +197,39 @@ function GeneralSettingsTab({ isAdmin }: { isAdmin: boolean }) {
       ? form.TIMEZONE
       : '__custom__';
 
+  const handleAddWeightHost = () => {
+    const host = newWeightHost.trim();
+    if (!host) return;
+    setNodeWeights(prev => (host in prev ? prev : { ...prev, [host]: '1' }));
+    setNewWeightHost('');
+  };
+
   const handleSave = async () => {
+    const serializedWeights: Record<string, number> = {};
+    for (const [host, rawVal] of Object.entries(nodeWeights)) {
+      const trimmed = rawVal.trim();
+      if (trimmed === '') continue;
+      const num = Number(trimmed);
+      if (!Number.isFinite(num) || num < 0 || num > 1) {
+        toast.warning(`节点「${host}」的权重必须在 0 到 1 之间`);
+        return;
+      }
+      serializedWeights[host.trim()] = num;
+    }
+
     setSaving(true);
     try {
       const payload: Record<string, string> = {
         ...form,
         TIMEZONE: selectedTz === '__custom__' ? customTz.trim() || form.TIMEZONE || '' : selectedTz,
+        NODE_WEIGHTS: JSON.stringify(serializedWeights),
       };
       await settingsService.update(payload);
       toast.success('系统配置已保存');
       await Promise.all([
         qc.invalidateQueries({ queryKey: ['settings'] }),
         qc.invalidateQueries({ queryKey: ['day-cut-status'] }),
+        qc.invalidateQueries({ queryKey: ['workers'] }),
       ]);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '保存失败');
@@ -261,6 +326,103 @@ function GeneralSettingsTab({ isAdmin }: { isAdmin: boolean }) {
               onChange={e => setForm(prev => ({ ...prev, CONCURRENT_LIMIT: e.target.value }))}
             />
           </div>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader className="border-b border-border py-3">
+          <CardTitle className="text-sm">节点并发权重（NODE_WEIGHTS）</CardTitle>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            按 Worker 主机名（或 Worker ID）设置权重（0.0 ~ 1.0），实际有效槽位 = max(1, floor(原始槽位 × 权重))；
+            调度时按负载率优先分配。留空则默认 1.0，保存后实时生效，无需重启。
+          </p>
+        </CardHeader>
+        <CardContent className="space-y-3 py-4">
+          {nodeWeightRows.length === 0 ? (
+            <div className="text-xs text-muted-foreground">暂无在线节点，且尚未配置任何节点权重。</div>
+          ) : (
+            <div className="divide-y divide-border rounded-md border border-border">
+              {nodeWeightRows.map(row => {
+                const rawVal = nodeWeights[row.host] ?? '';
+                const parsed = rawVal.trim() === '' ? 1 : Number(rawVal);
+                const validWeight = Number.isFinite(parsed) && parsed >= 0 && parsed <= 1;
+                const online = row.onlineWorkers.length > 0;
+                const firstWk = row.onlineWorkers[0];
+                const baseSlots = firstWk?.maxSlots || Number(form.CONCURRENT_LIMIT || '20');
+                const previewSlots = validWeight && baseSlots > 0 ? Math.max(1, Math.floor(baseSlots * parsed)) : '-';
+                return (
+                  <div key={row.host} className="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-xs font-medium">{row.host}</span>
+                        <Badge variant={online ? 'success' : 'secondary'}>
+                          {online ? `在线 (${row.onlineWorkers.length})` : '未上线'}
+                        </Badge>
+                      </div>
+                      <div className="mt-0.5 text-xs text-muted-foreground tabular-nums">
+                        {online
+                          ? `原始槽位 ${firstWk.maxSlots} · 生效并发 ${previewSlots}`
+                          : `预设权重 · 参考并发 ${previewSlots}`}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Input
+                        type="number"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        disabled={!isAdmin}
+                        placeholder="默认 1.0"
+                        className="w-28 font-mono text-xs"
+                        aria-label={`${row.host} 节点权重`}
+                        value={rawVal}
+                        onChange={e =>
+                          setNodeWeights(prev => ({ ...prev, [row.host]: e.target.value }))
+                        }
+                      />
+                      {isAdmin && !online && (
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          title="移除预设"
+                          onClick={() =>
+                            setNodeWeights(prev => {
+                              const next = { ...prev };
+                              delete next[row.host];
+                              return next;
+                            })
+                          }
+                        >
+                          <Trash2 className="text-destructive" />
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {isAdmin && (
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <Input
+                value={newWeightHost}
+                onChange={e => setNewWeightHost(e.target.value)}
+                placeholder="预设未上线主机名或 Worker ID"
+                className="w-64 font-mono text-xs"
+                onKeyDown={e => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleAddWeightHost();
+                  }
+                }}
+              />
+              <Button variant="outline" size="sm" onClick={handleAddWeightHost} disabled={!newWeightHost.trim()}>
+                <Plus />
+                添加节点
+              </Button>
+            </div>
+          )}
         </CardContent>
       </Card>
 

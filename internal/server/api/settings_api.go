@@ -233,6 +233,9 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	if _, ok := values[store.SettingSchemaRefreshTimeout]; !ok {
 		values[store.SettingSchemaRefreshTimeout] = strconv.Itoa(store.DefaultSchemaRefreshTimeout)
 	}
+	if _, ok := values[store.SettingNodeWeights]; !ok {
+		values[store.SettingNodeWeights] = "{}"
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"settings": values,
 		"items":    items,
@@ -292,6 +295,13 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			val = strconv.Itoa(n)
+		case store.SettingNodeWeights:
+			canon, _, err := scheduler.NormalizeNodeWeights(val)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			val = canon
 		}
 		normalized[key] = val
 	}
@@ -315,6 +325,13 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.scheduler.Calendar().Invalidate()
+	if _, touchedLimit := normalized[store.SettingConcurrentLimit]; touchedLimit {
+		s.scheduler.InvalidateConcurrencyConfig()
+	}
+	if nw, touchedWeights := normalized[store.SettingNodeWeights]; touchedWeights {
+		s.scheduler.InvalidateConcurrencyConfig()
+		s.logf("INFO: updated %s=%s", store.SettingNodeWeights, nw)
+	}
 	s.recordAudit(r, "settings.update", "dict", strconv.Itoa(store.DictCodeSystemConfig), "", store.AuditOutcomeSuccess, map[string]any{"keys": sortedKeys(normalized)})
 	s.handleGetSettings(w, r)
 }
@@ -387,6 +404,22 @@ func (s *Server) handleUpsertDictItem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if code == store.DictCodeSystemConfig && key == store.SettingNodeWeights {
+		canon, _, err := scheduler.NormalizeNodeWeights(req.ItemValue)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		req.ItemValue = canon
+	}
+	if code == store.DictCodeSystemConfig && key == store.SettingConcurrentLimit {
+		n, err := strconv.Atoi(strings.TrimSpace(req.ItemValue))
+		if err != nil || n <= 0 {
+			writeError(w, http.StatusBadRequest, "CONCURRENT_LIMIT must be a positive integer")
+			return
+		}
+		req.ItemValue = strconv.Itoa(n)
+	}
 
 	item := &store.SysItem{
 		DictCode:  code,
@@ -401,6 +434,10 @@ func (s *Server) handleUpsertDictItem(w http.ResponseWriter, r *http.Request) {
 	}
 	if code == store.DictCodeSystemConfig || code == store.DictCodeTradeDay || code == store.DictCodeWorkDay {
 		s.scheduler.Calendar().Invalidate()
+	}
+	if code == store.DictCodeSystemConfig && (key == store.SettingNodeWeights || key == store.SettingConcurrentLimit) {
+		s.scheduler.InvalidateConcurrencyConfig()
+		s.logf("INFO: updated dict %d key=%s value=%s", code, key, req.ItemValue)
 	}
 	if code == store.DictCodeHiveTypeMap {
 		s.invalidateHiveTypeMapping()
@@ -425,6 +462,10 @@ func (s *Server) handleDeleteDictItem(w http.ResponseWriter, r *http.Request) {
 	}
 	if code == store.DictCodeSystemConfig || code == store.DictCodeTradeDay || code == store.DictCodeWorkDay {
 		s.scheduler.Calendar().Invalidate()
+	}
+	if code == store.DictCodeSystemConfig && (key == store.SettingNodeWeights || key == store.SettingConcurrentLimit) {
+		s.scheduler.InvalidateConcurrencyConfig()
+		s.logf("INFO: deleted dict %d key=%s", code, key)
 	}
 	if code == store.DictCodeHiveTypeMap {
 		s.invalidateHiveTypeMapping()
