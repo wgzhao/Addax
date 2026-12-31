@@ -12,23 +12,24 @@ import (
 // CollectionRuntimeSnapshot is the immutable domain context frozen into
 // Execution.DefinitionSnapshot when a collection run starts.
 type CollectionRuntimeSnapshot struct {
-	SnapshotVersion     int                      `json:"snapshotVersion"`
-	FrozenAt            int64                    `json:"frozenAt"`
-	TriggerType         string                   `json:"triggerType"`
-	BizDate             string                   `json:"bizDate"`
-	DateContext         *RunDateContext          `json:"dateContext,omitempty"`
-	Vars                map[string]string        `json:"vars,omitempty"`
-	Collection          store.Collection         `json:"collection"`
-	Source              SourceSummary            `json:"source"`
-	Target              *SourceSummary           `json:"target,omitempty"`
-	ColumnMappings      []store.ColumnMapping    `json:"columnMappings,omitempty"`
-	PartitionBindings   []store.PartitionBinding `json:"partitionBindings,omitempty"`
-	ResolvedPartitions  map[string]string        `json:"resolvedPartitions,omitempty"`
-	IncrementalFilter   string                   `json:"incrementalFilter,omitempty"`
-	IncrementalColumn   string                   `json:"incrementalColumn,omitempty"`
-	IncrementalResolved string                   `json:"incrementalResolved,omitempty"`
-	IncrementalFallback bool                     `json:"incrementalFallback,omitempty"`
-	IncrementalWarning  string                   `json:"incrementalWarning,omitempty"`
+	SnapshotVersion       int                      `json:"snapshotVersion"`
+	FrozenAt              int64                    `json:"frozenAt"`
+	TriggerType           string                   `json:"triggerType"`
+	BizDate               string                   `json:"bizDate"`
+	DateContext           *RunDateContext          `json:"dateContext,omitempty"`
+	Vars                  map[string]string        `json:"vars,omitempty"`
+	Collection            store.Collection         `json:"collection"`
+	Source                SourceSummary            `json:"source"`
+	Target                *SourceSummary           `json:"target,omitempty"`
+	ColumnMappings        []store.ColumnMapping    `json:"columnMappings,omitempty"`
+	PartitionBindings     []store.PartitionBinding `json:"partitionBindings,omitempty"`
+	ResolvedPartitions    map[string]string        `json:"resolvedPartitions,omitempty"`
+	PartitionCreationMode string                   `json:"partitionCreationMode,omitempty"`
+	IncrementalFilter     string                   `json:"incrementalFilter,omitempty"`
+	IncrementalColumn     string                   `json:"incrementalColumn,omitempty"`
+	IncrementalResolved   string                   `json:"incrementalResolved,omitempty"`
+	IncrementalFallback   bool                     `json:"incrementalFallback,omitempty"`
+	IncrementalWarning    string                   `json:"incrementalWarning,omitempty"`
 }
 
 // RenderOptions carries optional runtime values resolved outside the pure
@@ -339,6 +340,23 @@ func RenderCollectionJobWithOptions(
 		}
 
 		// Apply explicit target column contract.
+		var bizDateCol string
+		if !isHDFSWriter(dst.Plugin, dst.TargetFamily) {
+			rdbmsOpts := store.ParseRDBMSTableOptions(col.TargetOptions)
+			if rdbmsOpts.BusinessDateColumn != "" {
+				alreadyMapped := false
+				for _, m := range activeMappings {
+					if strings.EqualFold(strings.TrimSpace(m.TargetColumn), rdbmsOpts.BusinessDateColumn) ||
+						strings.EqualFold(strings.TrimSpace(m.SourceColumn), rdbmsOpts.BusinessDateColumn) {
+						alreadyMapped = true
+						break
+					}
+				}
+				if !alreadyMapped {
+					bizDateCol = rdbmsOpts.BusinessDateColumn
+				}
+			}
+		}
 		if len(activeMappings) > 0 {
 			if isHDFSWriter(dst.Plugin, dst.TargetFamily) {
 				hdfsCols := make([]map[string]string, len(activeMappings))
@@ -357,6 +375,12 @@ func RenderCollectionJobWithOptions(
 				dstCols := make([]string, len(activeMappings))
 				for i, m := range activeMappings {
 					dstCols[i] = m.TargetColumn
+				}
+				if bizDateCol != "" {
+					dstCols = append(dstCols, bizDateCol)
+					if srcCols, ok := readerParam["column"].([]string); ok {
+						readerParam["column"] = append(srcCols, fmt.Sprintf("'%s'", vars["biz_date_short"]))
+					}
 				}
 				writerParam["column"] = dstCols
 			}
@@ -433,6 +457,11 @@ func RenderCollectionJobWithOptions(
 			Kind:         dst.Kind,
 			TargetFamily: dst.TargetFamily,
 			Enabled:      dst.Enabled,
+		}
+		if isHDFSWriter(dst.Plugin, dst.TargetFamily) {
+			if hdfsOpts, err := store.ParseHDFSTableOptions(col.TargetOptions); err == nil {
+				snap.PartitionCreationMode = hdfsOpts.PartitionCreationMode
+			}
 		}
 	}
 	snapBytes, err := json.Marshal(snap)
