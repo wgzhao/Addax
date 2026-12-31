@@ -362,27 +362,10 @@ func RenderCollectionJobWithOptions(
 			}
 		}
 
-		// Apply resolved partition segments for HDFS/Hive writers.
-		if len(orderedParts) > 0 && isHDFSWriter(dst.Plugin, dst.TargetFamily) {
-			basePath, _ := writerParam["path"].(string)
-			basePath = strings.TrimRight(expandVars(strings.TrimSpace(basePath), vars), "/")
-			if basePath == "" {
-				if col.TargetSchema != "" {
-					basePath = fmt.Sprintf("/user/hive/warehouse/%s.db/%s", col.TargetSchema, targetTable)
-				} else {
-					basePath = fmt.Sprintf("/user/hive/warehouse/%s", targetTable)
-				}
-			}
-			for _, kv := range orderedParts {
-				seg := fmt.Sprintf("%s=%s", kv.Name, kv.Value)
-				if !strings.Contains(basePath, "/"+seg) {
-					basePath += "/" + seg
-				}
-			}
-			writerParam["path"] = basePath
-			if fn, _ := writerParam["fileName"].(string); strings.TrimSpace(fn) == "" {
-				writerParam["fileName"] = targetTable
-			}
+		// Apply target-scoped HDFS/Hive settings and path contract aligned with
+		// addax-admin ADR-0006 and HdfsTargetAdapter.buildWriterJobForDate.
+		if isHDFSWriter(dst.Plugin, dst.TargetFamily) {
+			applyHDFSTargetSettings(writerParam, dst.Config, col.WriterOverrides, col.TargetSchema, targetTable, orderedParts, vars)
 		}
 	}
 
@@ -466,6 +449,154 @@ func isHDFSWriter(plugin, targetFamily string) bool {
 	}
 	p := strings.ToLower(strings.TrimSpace(plugin))
 	return strings.Contains(p, "hdfs") || strings.Contains(p, "hive")
+}
+
+const (
+	defaultHDFSPrefix   = "/ods"
+	defaultHDFSFileType = "orc"
+	defaultHDFSCompress = "snappy"
+)
+
+// applyHDFSTargetSettings enforces addax-admin's ADR-0006 and HdfsTargetAdapter
+// contract on hdfswriter.parameter:
+//   - Maps target-scoped config fields (enableKerberos -> haveKerberos,
+//     storageFormat -> fileType with textfile -> text, compressFormat -> compress).
+//   - Strips target-management/HiveServer2 keys so credentials never leak into job JSON.
+//   - Builds path from <hdfsPrefix>/<targetSchema>/<targetTable> (default /ods)
+//     for both partitioned and non-partitioned tables, appending /<k>=<v> partitions.
+//   - Preserves explicit path overrides when provided in config or WriterOverrides.
+func applyHDFSTargetSettings(
+	writerParam map[string]any,
+	targetConfig json.RawMessage,
+	writerOverrides json.RawMessage,
+	targetSchema string,
+	targetTable string,
+	orderedParts []struct{ Name, Value string },
+	vars map[string]string,
+) {
+	cfg := cloneJSONMap(targetConfig)
+	ovr := cloneJSONMap(writerOverrides)
+
+	// Extract hdfsPrefix (allowing table-level override if supplied) before stripping.
+	hdfsPrefix, _ := cfg["hdfsPrefix"].(string)
+	if v, ok := ovr["hdfsPrefix"].(string); ok && strings.TrimSpace(v) != "" {
+		hdfsPrefix = v
+	}
+	hdfsPrefix = normalizeHDFSPrefix(hdfsPrefix)
+
+	// Authoritative target-endpoint fields (ADR-0006).
+	if dfs, ok := cfg["defaultFS"].(string); ok && strings.TrimSpace(dfs) != "" {
+		writerParam["defaultFS"] = strings.TrimSpace(dfs)
+	}
+	if site, ok := cfg["hdfsSitePath"].(string); ok && strings.TrimSpace(site) != "" {
+		writerParam["hdfsSitePath"] = strings.TrimSpace(site)
+	}
+	if hk, ok := cfg["enableKerberos"].(bool); ok {
+		writerParam["haveKerberos"] = hk
+	} else if hk, ok := cfg["haveKerberos"].(bool); ok {
+		writerParam["haveKerberos"] = hk
+	}
+	if hc, ok := cfg["hadoopConfig"].(map[string]any); ok {
+		writerParam["hadoopConfig"] = hc
+	}
+
+	// storageFormat -> fileType (textfile -> text).
+	fileType, _ := writerParam["fileType"].(string)
+	if strings.TrimSpace(fileType) == "" {
+		if sf, ok := cfg["storageFormat"].(string); ok && strings.TrimSpace(sf) != "" {
+			fileType = sf
+		}
+	}
+	if sf, ok := ovr["storageFormat"].(string); ok && strings.TrimSpace(sf) != "" {
+		fileType = sf
+	}
+	if ft, ok := ovr["fileType"].(string); ok && strings.TrimSpace(ft) != "" {
+		fileType = ft
+	}
+	writerParam["fileType"] = hdfsWriterFileType(fileType)
+
+	// compressFormat -> compress.
+	compress, _ := writerParam["compress"].(string)
+	if strings.TrimSpace(compress) == "" {
+		if cf, ok := cfg["compressFormat"].(string); ok && strings.TrimSpace(cf) != "" {
+			compress = cf
+		}
+	}
+	if cf, ok := ovr["compressFormat"].(string); ok && strings.TrimSpace(cf) != "" {
+		compress = cf
+	}
+	if c, ok := ovr["compress"].(string); ok && strings.TrimSpace(c) != "" {
+		compress = c
+	}
+	if strings.TrimSpace(compress) == "" {
+		compress = defaultHDFSCompress
+	}
+	writerParam["compress"] = strings.ToLower(strings.TrimSpace(compress))
+
+	// Table-level kerberos override if explicitly provided as enableKerberos.
+	if hk, ok := ovr["enableKerberos"].(bool); ok {
+		writerParam["haveKerberos"] = hk
+	}
+
+	// Remove target-management / HiveServer2 connection keys from writer JSON.
+	for _, key := range []string{
+		"url", "jdbcUrl", "username", "password",
+		"driverClassName", "driverPath",
+		"hdfsPrefix", "storageFormat", "compressFormat", "enableKerberos",
+	} {
+		delete(writerParam, key)
+	}
+
+	// Build HDFS target path for both partitioned and non-partitioned tables.
+	basePath, _ := writerParam["path"].(string)
+	basePath = strings.TrimRight(expandVars(strings.TrimSpace(basePath), vars), "/")
+	if basePath == "" {
+		schema := strings.TrimSpace(targetSchema)
+		if schema != "" {
+			basePath = fmt.Sprintf("%s/%s/%s", hdfsPrefix, schema, targetTable)
+		} else {
+			basePath = fmt.Sprintf("%s/%s", hdfsPrefix, targetTable)
+		}
+	}
+	for _, kv := range orderedParts {
+		seg := fmt.Sprintf("%s=%s", kv.Name, kv.Value)
+		if !strings.Contains(basePath, "/"+seg) {
+			basePath += "/" + seg
+		}
+	}
+	writerParam["path"] = basePath
+	if fn, _ := writerParam["fileName"].(string); strings.TrimSpace(fn) == "" {
+		writerParam["fileName"] = targetTable
+	}
+}
+
+// normalizeHDFSPrefix mirrors HdfsTargetSettings.normalizePrefix: trims whitespace,
+// defaults to /ods when empty, ensures a leading slash, and removes trailing slashes.
+func normalizeHDFSPrefix(prefix string) string {
+	v := strings.TrimSpace(prefix)
+	if v == "" {
+		return defaultHDFSPrefix
+	}
+	if !strings.HasPrefix(v, "/") {
+		v = "/" + v
+	}
+	for len(v) > 1 && strings.HasSuffix(v, "/") {
+		v = strings.TrimSuffix(v, "/")
+	}
+	return v
+}
+
+// hdfsWriterFileType mirrors HdfsTargetAdapter.writerFileType: lowercases storageFormat,
+// defaults to orc, and translates Hive's textfile to hdfswriter's text.
+func hdfsWriterFileType(storageFormat string) string {
+	v := strings.ToLower(strings.TrimSpace(storageFormat))
+	if v == "" {
+		return defaultHDFSFileType
+	}
+	if v == "textfile" {
+		return "text"
+	}
+	return v
 }
 
 func buildTemplateVars(rdc RunDateContext, now time.Time, extra map[string]string) map[string]string {
