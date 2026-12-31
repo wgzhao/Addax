@@ -29,7 +29,7 @@ import { toast } from 'sonner';
 import { ConfirmDialog } from '@/components/common/confirm-dialog';
 import { DataTable } from '@/components/common/data-table';
 import { PageHeader } from '@/components/common/page-header';
-import { CollectionStatusBadge, StatusBadge } from '@/components/common/status-badge';
+import { CollectionStatusBadge } from '@/components/common/status-badge';
 import { BatchUpdateDialog } from '@/components/table/list/batch-update-dialog';
 import { FailureDrawer } from '@/components/table/list/failure-drawer';
 import { FillbackDialog } from '@/components/table/list/fillback-dialog';
@@ -658,12 +658,9 @@ export function TableListPage() {
           const c = row.original;
           const isGroupStart = groupStartIds.has(c.id);
           return (
-            <div>
-              <div className={`text-sm ${isGroupStart ? 'font-semibold text-foreground' : ''}`}>
-                {c.sourceName || c.sourceId}
-              </div>
-              <div className="font-mono text-xs text-muted-foreground">{c.sourcePlugin || '-'}</div>
-            </div>
+            <span className={`block max-w-[180px] truncate text-sm ${isGroupStart ? 'font-semibold text-foreground' : ''}`} title={c.sourceName || c.sourceId}>
+              {c.sourceName || c.sourceId}
+            </span>
           );
         },
       },
@@ -671,21 +668,34 @@ export function TableListPage() {
         id: 'targetTable',
         header: '目标端 / 目标表',
         enableSorting: true,
-        cell: ({ row }) => (
-          <div className="min-w-0">
-            <div className="flex items-center gap-1.5 text-sm">
-              {row.original.targetFamily && (
-                <Badge variant="outline" className="text-[10px]">{row.original.targetFamily}</Badge>
-              )}
-              <span className="truncate" title={row.original.targetName || row.original.targetId || '未绑定'}>
-                {row.original.targetName || row.original.targetId || '未绑定'}
-              </span>
+        cell: ({ row }) => {
+          const c = row.original;
+          const fullTarget = fmtRoute(c.targetSchema, c.targetTable);
+          return (
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                {c.targetFamily && (
+                  <Badge variant="outline" className="px-1.5 py-0 text-[10px] font-normal">
+                    {c.targetFamily}
+                  </Badge>
+                )}
+                <span className="truncate" title={c.targetName || c.targetId || '未绑定'}>
+                  {c.targetName || c.targetId || '未绑定'}
+                </span>
+              </div>
+              <div className="truncate font-mono text-xs" title={fullTarget}>
+                {c.targetSchema ? (
+                  <>
+                    <span className="text-muted-foreground">{c.targetSchema}.</span>
+                    <span className="text-foreground">{c.targetTable}</span>
+                  </>
+                ) : (
+                  <span className="text-foreground">{c.targetTable || '-'}</span>
+                )}
+              </div>
             </div>
-            <div className="truncate font-mono text-xs text-muted-foreground" title={fmtRoute(row.original.targetSchema, row.original.targetTable)}>
-              → {fmtRoute(row.original.targetSchema, row.original.targetTable)}
-            </div>
-          </div>
-        ),
+          );
+        },
       }
     );
 
@@ -750,13 +760,17 @@ export function TableListPage() {
             {hasIssue && (
               <button
                 type="button"
-                title="查看最近失败详情与历史"
-                aria-label={`查看 ${c.name} 失败详情`}
+                title="查看失败原因与日志"
+                aria-label={`查看 ${c.name} 失败原因与日志`}
                 onClick={e => {
                   e.stopPropagation();
                   setFailureDrawer({ open: true, col: c });
                 }}
-                className="cursor-pointer rounded-sm p-0.5 text-warning hover:bg-warning/10"
+                className={`cursor-pointer rounded-sm p-0.5 ${
+                  c.collectionStatus === 'U'
+                    ? 'text-warning hover:bg-warning/10'
+                    : 'text-destructive hover:bg-destructive/10'
+                }`}
               >
                 <AlertCircle className="size-3.5" />
               </button>
@@ -786,25 +800,11 @@ export function TableListPage() {
         header: '完成时间',
         enableSorting: true,
         cell: ({ row }) => {
-          const c = row.original;
-          const ts = c.lastFinishedAt || c.lastRunAt;
+          const ts = row.original.lastFinishedAt || row.original.lastRunAt;
           return (
-            <div className="space-y-0.5 text-xs">
-              <div className="flex items-center gap-1.5 whitespace-nowrap">
-                {c.lastStatus ? <StatusBadge status={c.lastStatus} /> : <span className="text-muted-foreground">-</span>}
-                {c.lastExecId && (
-                  <Link
-                    to={`/logs?executionId=${encodeURIComponent(c.lastExecId)}`}
-                    className="text-primary hover:underline"
-                  >
-                    日志
-                  </Link>
-                )}
-              </div>
-              <div className="whitespace-nowrap text-muted-foreground tabular-nums">
-                {c.lastBizDate || '-'} · {formatTimestamp(ts)}
-              </div>
-            </div>
+            <span className="whitespace-nowrap font-mono text-xs tabular-nums text-muted-foreground">
+              {formatTimestamp(ts)}
+            </span>
           );
         },
       });
@@ -1330,6 +1330,7 @@ export function TableListPage() {
         open={failureDrawer.open}
         onOpenChange={open => setFailureDrawer(prev => ({ ...prev, open }))}
         collectionId={failureDrawer.col?.id || null}
+        fallbackExecutionId={failureDrawer.col?.lastExecId}
         collectionLabel={
           failureDrawer.col
             ? `${fmtRoute(failureDrawer.col.sourceSchema, failureDrawer.col.sourceTable)} (${failureDrawer.col.id})`
