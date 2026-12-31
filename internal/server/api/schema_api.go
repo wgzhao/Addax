@@ -221,7 +221,7 @@ func (s *Server) refreshOneCollectionSchema(ctx context.Context, colID string) (
 	}
 	now := time.Now().UnixMilli()
 	targetDialect := ResolveTargetDialect(dst)
-	updatedMappings, changes := DiffSourceSchema(col, prevMappings, sourceMeta, targetDialect, now)
+	updatedMappings, changes := DiffSourceSchemaWithDict(col, prevMappings, sourceMeta, targetDialect, s.getHiveTypeMapping(ctx), now)
 
 	if err := s.store.ReplaceColumnMappings(ctx, col.ID, updatedMappings); err != nil {
 		return nil, nil, nil, err
@@ -425,7 +425,7 @@ func (s *Server) handlePreviewSchemaPlan(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("describe source table: %v", err))
 			return
 		}
-		mappings, _ = DiffSourceSchema(col, nil, sourceMeta, targetDialect, time.Now().UnixMilli())
+		mappings, _ = DiffSourceSchemaWithDict(col, nil, sourceMeta, targetDialect, s.getHiveTypeMapping(r.Context()), time.Now().UnixMilli())
 	}
 
 	var targetMeta *spi.TableMetadata
@@ -485,7 +485,7 @@ func (s *Server) handleApplySchemaPlan(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("describe source table: %v", err))
 			return
 		}
-		mappings, _ = DiffSourceSchema(col, nil, sourceMeta, targetDialect, time.Now().UnixMilli())
+		mappings, _ = DiffSourceSchemaWithDict(col, nil, sourceMeta, targetDialect, s.getHiveTypeMapping(r.Context()), time.Now().UnixMilli())
 		if err := s.store.ReplaceColumnMappings(r.Context(), col.ID, mappings); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return

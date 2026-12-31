@@ -23,7 +23,35 @@ func TestDictDefaultsAndLegacyBackfill(t *testing.T) {
 	if err != nil || r2h.ItemValue == "" {
 		t.Fatalf("expected seeded R2H template, got %+v (err=%v)", r2h, err)
 	}
+	// Fresh install seeds all 39 default HDFS/Hive type mappings (dict 2011).
+	seededMappings, err := st.ListSysItems(ctx, DictCodeHiveTypeMap)
+	if err != nil || len(seededMappings) != 39 {
+		t.Fatalf("expected 39 seeded dict 2011 mappings, got %d (err=%v)", len(seededMappings), err)
+	}
+	// Deleting a seeded mapping must survive reopen without being resurrected.
+	if err := st.DeleteSysItem(ctx, DictCodeHiveTypeMap, "tinyint"); err != nil {
+		t.Fatalf("delete tinyint mapping: %v", err)
+	}
 	_ = st.Close()
+
+	stReopen, err := OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("reopen sqlite after delete: %v", err)
+	}
+	if _, err := stReopen.GetSysItem(ctx, DictCodeHiveTypeMap, "tinyint"); err == nil {
+		t.Fatalf("deleted dict 2011 mapping tinyint must not be resurrected on restart")
+	}
+	// Migration replacement overwrites dict 2011 atomically so source deletions stay deleted.
+	if err := stReopen.replaceSysItemsForDict(ctx, DictCodeHiveTypeMap, []SysItem{
+		{DictCode: DictCodeHiveTypeMap, ItemKey: "int", ItemValue: "string", Remark: "from-source"},
+	}); err != nil {
+		t.Fatalf("replace dict 2011: %v", err)
+	}
+	afterReplace, err := stReopen.ListSysItems(ctx, DictCodeHiveTypeMap)
+	if err != nil || len(afterReplace) != 1 || afterReplace[0].ItemKey != "int" || afterReplace[0].ItemValue != "string" {
+		t.Fatalf("expected replaced dict 2011 to contain only int->string, got %+v (err=%v)", afterReplace, err)
+	}
+	_ = stReopen.Close()
 
 	// Simulate an already-migrated DB containing legacy_sys_dict/legacy_sys_item
 	// before upgrading: delete native rows, populate legacy tables, re-open.

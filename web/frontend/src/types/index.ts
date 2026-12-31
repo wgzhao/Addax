@@ -655,7 +655,6 @@ export interface DayCutStatus {
 export interface SysDict {
   code: number;
   name: string;
-  classification?: string;
   remark?: string;
   updatedAt: number;
 }
@@ -689,6 +688,12 @@ export interface TradeCalendarRefreshResult {
   removed: number;
   removedDates: string[];
   warning?: string;
+}
+
+export interface TypeMapping {
+  sourceType: string;
+  targetType: string;
+  remark?: string;
 }
 
 // --- M3: Failure Facts, Alerting, RBAC & Audit ---

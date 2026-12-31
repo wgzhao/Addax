@@ -55,6 +55,7 @@ import type {
   TableMetadata,
   TargetContractReport,
   TradeCalendarRefreshResult,
+  TypeMapping,
   WorkerInfo,
 } from '@/types';
 
@@ -310,6 +311,15 @@ export const calendarService = {
     api.post<TradeCalendarRefreshResult>(`/calendars/TRADE_DAY/refresh-trade/${year}`, undefined, {
       timeoutMs: 30000,
     }),
+};
+
+export const typeMappingService = {
+  list: async () => (await api.get<{ mappings?: TypeMapping[] }>('/type-mappings')).mappings || [],
+  create: (payload: TypeMapping) => api.post<TypeMapping>('/type-mappings', payload),
+  update: (sourceType: string, payload: { targetType: string; remark?: string }) =>
+    api.put<TypeMapping>(`/type-mappings/${encodeURIComponent(sourceType)}`, payload),
+  remove: (sourceType: string) =>
+    api.delete<{ deleted: boolean }>(`/type-mappings/${encodeURIComponent(sourceType)}`),
 };
 
 export interface FailureQuery {

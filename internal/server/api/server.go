@@ -45,20 +45,23 @@ type Options struct {
 
 // Server wires HTTP routes to the backing Store and Scheduler.
 type Server struct {
-	store           store.Store
-	scheduler       *scheduler.Scheduler
-	opts            Options
-	logger          *log.Logger
-	startedAt       time.Time
-	mux             *http.ServeMux
-	jwt             *JWTManager
-	secrets         *SecretBox
-	alerts          *AlertEngine
-	tradeCalClient  *http.Client
-	revokedMu       sync.RWMutex
-	revokedTokens   map[string]int64
-	deniedAuditMu   sync.Mutex
-	deniedAuditLast map[string]int64
+	store               store.Store
+	scheduler           *scheduler.Scheduler
+	opts                Options
+	logger              *log.Logger
+	startedAt           time.Time
+	mux                 *http.ServeMux
+	jwt                 *JWTManager
+	secrets             *SecretBox
+	alerts              *AlertEngine
+	tradeCalClient      *http.Client
+	typeMapMu           sync.RWMutex
+	hiveTypeMap         map[string]string
+	hiveTypeMapLoadedAt time.Time
+	revokedMu           sync.RWMutex
+	revokedTokens       map[string]int64
+	deniedAuditMu       sync.Mutex
+	deniedAuditLast     map[string]int64
 }
 
 // NewServer builds an http.Handler serving the API, Worker WebSocket, and UI.
@@ -308,6 +311,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/dicts/{code}/items", s.handleListDictItems)
 	s.mux.HandleFunc("PUT /api/v1/dicts/{code}/items/{key}", s.handleUpsertDictItem)
 	s.mux.HandleFunc("DELETE /api/v1/dicts/{code}/items/{key}", s.handleDeleteDictItem)
+	s.mux.HandleFunc("GET /api/v1/type-mappings", s.handleListTypeMappings)
+	s.mux.HandleFunc("POST /api/v1/type-mappings", s.handleCreateTypeMapping)
+	s.mux.HandleFunc("PUT /api/v1/type-mappings/{sourceType}", s.handleUpdateTypeMapping)
+	s.mux.HandleFunc("DELETE /api/v1/type-mappings/{sourceType}", s.handleDeleteTypeMapping)
 	s.mux.HandleFunc("GET /api/v1/calendars/{calendar}/dates", s.handleListCalendarDates)
 	s.mux.HandleFunc("POST /api/v1/calendars/{calendar}/generate", s.handleGenerateCalendar)
 	s.mux.HandleFunc("POST /api/v1/calendars/{calendar}/refresh-trade/{year}", s.handleRefreshTradeCalendar)
