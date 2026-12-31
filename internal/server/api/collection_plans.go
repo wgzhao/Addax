@@ -229,13 +229,18 @@ func (s *Server) handlePreviewCollectionPlans(w http.ResponseWriter, r *http.Req
 		}
 	}
 
+	targetDialect := ResolveTargetDialect(dst)
+	s.logf("INFO: collection.plan.preview summary: source=%s.%s target=%s(%s/%s).%s total=%d ready=%d warning=%d error=%d canCommit=%d",
+		src.Name, req.SourceSchema, dst.Name, dst.TargetFamily, targetDialect, req.TargetSchema,
+		len(items), readyCount, warningCount, errorCount, canCommitCount)
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"sourceId":       req.SourceID,
 		"sourceSchema":   req.SourceSchema,
 		"targetId":       req.TargetID,
 		"targetSchema":   req.TargetSchema,
 		"targetFamily":   dst.TargetFamily,
-		"targetDialect":  ResolveTargetDialect(dst),
+		"targetDialect":  targetDialect,
 		"total":          len(items),
 		"readyCount":     readyCount,
 		"warningCount":   warningCount,
@@ -294,6 +299,7 @@ func (s *Server) handleCommitCollectionPlans(w http.ResponseWriter, r *http.Requ
 			resItem.Status = "FAILED"
 			resItem.Error = err.Error()
 			failedCount++
+			s.logf("ERROR: collection.plan.commit create failed: %s.%s -> %s.%s: %v", req.SourceSchema, col.SourceTable, req.TargetSchema, col.TargetTable, err)
 			s.recordAudit(r, "collection.plan.commit", "collection", col.ID, req.SourceID, store.AuditOutcomeFailed, map[string]any{
 				"sourceTable": col.SourceTable,
 				"targetTable": col.TargetTable,
@@ -316,6 +322,7 @@ func (s *Server) handleCommitCollectionPlans(w http.ResponseWriter, r *http.Requ
 			resItem.CollectionStatus = col.CollectionStatus
 			resItem.Error = fmt.Sprintf("save column mappings: %v", err)
 			failedCount++
+			s.logf("ERROR: collection.plan.commit mappings failed: %s.%s -> %s.%s (col=%s): %v", req.SourceSchema, col.SourceTable, req.TargetSchema, col.TargetTable, col.ID, err)
 			s.recordAudit(r, "collection.plan.commit", "collection", col.ID, req.SourceID, store.AuditOutcomeFailed, map[string]any{
 				"sourceTable": col.SourceTable,
 				"targetTable": col.TargetTable,
@@ -337,6 +344,7 @@ func (s *Server) handleCommitCollectionPlans(w http.ResponseWriter, r *http.Requ
 				resItem.CollectionStatus = col.CollectionStatus
 				resItem.Error = fmt.Sprintf("save partition bindings: %v", err)
 				failedCount++
+				s.logf("ERROR: collection.plan.commit partitions failed: %s.%s -> %s.%s (col=%s): %v", req.SourceSchema, col.SourceTable, req.TargetSchema, col.TargetTable, col.ID, err)
 				s.recordAudit(r, "collection.plan.commit", "collection", col.ID, req.SourceID, store.AuditOutcomeFailed, map[string]any{
 					"sourceTable": col.SourceTable,
 					"targetTable": col.TargetTable,
@@ -369,12 +377,19 @@ func (s *Server) handleCommitCollectionPlans(w http.ResponseWriter, r *http.Requ
 			}
 
 			doneAt := time.Now().UnixMilli()
-			afterMeta, _ := s.describeTable(r.Context(), dst, col.TargetSchema, col.TargetTable)
+			afterMeta, afterErr := s.describeTable(r.Context(), dst, col.TargetSchema, col.TargetTable)
+			if afterErr != nil {
+				s.logf("WARN: collection.plan.commit post-DDL describe failed: col=%s target=%s.%s err=%v", col.ID, col.TargetSchema, col.TargetTable, afterErr)
+			}
 			fp := ComputeSchemaFingerprint(afterMeta)
 			if fp != "" {
-				_ = s.store.UpdateCollectionSchemaFingerprint(r.Context(), col.ID, fp, doneAt)
+				if err := s.store.UpdateCollectionSchemaFingerprint(r.Context(), col.ID, fp, doneAt); err != nil {
+					s.logf("WARN: collection.plan.commit fingerprint update failed: col=%s err=%v", col.ID, err)
+				}
 			}
-			_ = s.store.ClearCollectionWaitSchema(r.Context(), col.ID, doneAt)
+			if err := s.store.ClearCollectionWaitSchema(r.Context(), col.ID, doneAt); err != nil {
+				s.logf("WARN: collection.plan.commit clear wait-schema failed: col=%s err=%v", col.ID, err)
+			}
 
 			resItem.Status = "CREATED"
 			resItem.CollectionID = col.ID
@@ -398,7 +413,9 @@ func (s *Server) handleCommitCollectionPlans(w http.ResponseWriter, r *http.Requ
 			fp = ev.contract.Fingerprint
 		}
 		if fp != "" {
-			_ = s.store.UpdateCollectionSchemaFingerprint(r.Context(), col.ID, fp, now)
+			if err := s.store.UpdateCollectionSchemaFingerprint(r.Context(), col.ID, fp, now); err != nil {
+				s.logf("WARN: collection.plan.commit fingerprint update failed: col=%s err=%v", col.ID, err)
+			}
 		}
 
 		resItem.Status = "CREATED"
@@ -447,7 +464,9 @@ func (s *Server) evaluateCollectionPlanItems(
 			Scope:    store.ScopeAll,
 			SourceID: req.SourceID,
 			TargetID: req.TargetID,
-		}); err == nil {
+		}); err != nil {
+			s.logf("WARN: collection.plan preload routes failed: sourceId=%s targetId=%s err=%v", req.SourceID, req.TargetID, err)
+		} else {
 			for _, c := range allCols {
 				if c.SourceSchema == req.SourceSchema && strings.EqualFold(c.TargetSchema, req.TargetSchema) {
 					existingRoutes[c.SourceTable] = c
@@ -455,7 +474,9 @@ func (s *Server) evaluateCollectionPlanItems(
 			}
 		}
 	} else {
-		if cols, err := s.store.ListCollectionsByRoutePrefix(ctx, req.SourceID, req.SourceSchema, req.TargetID, req.TargetSchema); err == nil {
+		if cols, err := s.store.ListCollectionsByRoutePrefix(ctx, req.SourceID, req.SourceSchema, req.TargetID, req.TargetSchema); err != nil {
+			s.logf("WARN: collection.plan preload routes failed: source=%s.%s target=%s.%s err=%v", req.SourceID, req.SourceSchema, req.TargetID, req.TargetSchema, err)
+		} else {
 			for _, c := range cols {
 				existingRoutes[c.SourceTable] = c
 			}
@@ -754,11 +775,20 @@ func (s *Server) evaluateSinglePlanItem(
 			ev.targetMeta = targetMeta
 			ev.preview.TargetExists = true
 			ev.preview.TargetTableMeta = targetMeta
+			if len(targetMeta.Partitions) > 0 {
+				s.logf("INFO: collection.plan target partitions detected: %s.%s partitions=%d", req.TargetSchema, dstTable, len(targetMeta.Partitions))
+			}
 		}
 	}
 
 	// Build or validate 1-to-1 active source column mappings.
 	if sourceMeta != nil && len(sourceMeta.Columns) > 0 {
+		// Propagate discovered source table comment when no explicit description was provided
+		// so generated CREATE TABLE DDL and persisted collection metadata retain it.
+		if strings.TrimSpace(col.Description) == "" && strings.TrimSpace(sourceMeta.Comment) != "" {
+			col.Description = strings.TrimSpace(sourceMeta.Comment)
+			ev.col.Description = col.Description
+		}
 		mappings, mapFindings := buildOrValidatePlanMappings(sourceMeta, targetMeta, itemReq.ColumnMappings, targetDialect, schemaMode)
 		findings = append(findings, mapFindings...)
 		ev.mappings = mappings
@@ -814,6 +844,15 @@ func (s *Server) evaluateSinglePlanItem(
 	ev.preview.Findings = findings
 	ev.preview.Status = summarizeFindings(findings)
 	ev.preview.CanCommit = ev.preview.Status != "ERROR"
+	if ev.preview.Status == "ERROR" {
+		phase := "preview"
+		if isCommit {
+			phase = "commit"
+		}
+		code, msg := firstErrorCodeAndMessage(findings)
+		s.logf("WARN: collection.plan.%s blocked: %s.%s -> %s.%s mode=%s code=%s msg=%s",
+			phase, req.SourceSchema, srcTable, req.TargetSchema, dstTable, schemaMode, code, msg)
+	}
 	return ev
 }
 
@@ -1023,6 +1062,15 @@ func buildOrValidatePlanMappings(
 	}
 
 	return cleaned, findings
+}
+
+func firstErrorCodeAndMessage(findings []ContractFinding) (string, string) {
+	for _, f := range findings {
+		if f.Severity == "ERROR" {
+			return f.Code, f.Message
+		}
+	}
+	return "", ""
 }
 
 func firstErrorMessage(findings []ContractFinding, fallback string) string {

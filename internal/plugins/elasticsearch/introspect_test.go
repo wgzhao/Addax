@@ -81,6 +81,12 @@ func TestIntrospector(t *testing.T) {
 	if len(tables) != 2 || tables[0].Name != "events" || tables[1].Name != "orders_2026" {
 		t.Fatalf("unexpected indices (system indices must be filtered): %+v", tables)
 	}
+	if tables[0].ApproxRowCount == nil || *tables[0].ApproxRowCount != 10 {
+		t.Fatalf("expected events approxRowCount=10, got %+v", tables[0].ApproxRowCount)
+	}
+	if tables[1].ApproxRowCount == nil || *tables[1].ApproxRowCount != 42 {
+		t.Fatalf("expected orders_2026 approxRowCount=42, got %+v", tables[1].ApproxRowCount)
+	}
 
 	meta, err := intro.DescribeTable(ctx, rawCfg, "", "orders_2026")
 	if err != nil {

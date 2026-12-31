@@ -210,16 +210,25 @@ func (i *Introspector) ListTables(ctx context.Context, rawParam json.RawMessage,
 
 		var tables []spi.TableBrief
 		for rows.Next() {
-			var sch, name, typ, comment sql.NullString
-			if err := rows.Scan(&sch, &name, &typ, &comment); err != nil {
+			var (
+				sch, name, typ, comment sql.NullString
+				approxRows              sql.NullInt64
+			)
+			if err := rows.Scan(&sch, &name, &typ, &comment, &approxRows); err != nil {
 				return nil, fmt.Errorf("%s scan table: %w", i.dialect.Name(), err)
 			}
-			tables = append(tables, spi.TableBrief{
+			normType := normalizeTableType(typ.String)
+			brief := spi.TableBrief{
 				Schema:  strings.TrimSpace(sch.String),
 				Name:    strings.TrimSpace(name.String),
-				Type:    normalizeTableType(typ.String),
+				Type:    normType,
 				Comment: strings.TrimSpace(comment.String),
-			})
+			}
+			if approxRows.Valid && approxRows.Int64 >= 0 && normType != "VIEW" {
+				rc := approxRows.Int64
+				brief.ApproxRowCount = &rc
+			}
+			tables = append(tables, brief)
 		}
 		if err := rows.Err(); err != nil {
 			return nil, fmt.Errorf("%s list tables rows: %w", i.dialect.Name(), err)
@@ -271,11 +280,11 @@ func (i *Introspector) DescribeTable(ctx context.Context, rawParam json.RawMessa
 		}
 		for rows.Next() {
 			var (
-				colName, rawType, dataType, nullableStr, comment sql.NullString
-				isPK                                             sql.NullBool
-				length, precision, scale                         sql.NullInt64
+				colName, rawType, dataType, nullableStr, defaultVal, comment sql.NullString
+				isPK, isAutoInc                                              sql.NullBool
+				length, precision, scale                                     sql.NullInt64
 			)
-			if err := rows.Scan(&colName, &rawType, &dataType, &nullableStr, &isPK, &length, &precision, &scale, &comment); err != nil {
+			if err := rows.Scan(&colName, &rawType, &dataType, &nullableStr, &isPK, &isAutoInc, &defaultVal, &length, &precision, &scale, &comment); err != nil {
 				return nil, fmt.Errorf("%s scan column for %s: %w", i.dialect.Name(), table, err)
 			}
 			rt := strings.TrimSpace(rawType.String)
@@ -292,6 +301,8 @@ func (i *Introspector) DescribeTable(ctx context.Context, rawParam json.RawMessa
 				CanonicalType: i.dialect.MapSQLType(mapSrc).String(),
 				Nullable:      isNullableString(nullableStr.String),
 				PrimaryKey:    isPK.Bool,
+				AutoIncrement: isAutoInc.Bool,
+				DefaultValue:  strings.TrimSpace(defaultVal.String),
 				Length:        length.Int64,
 				Precision:     precision.Int64,
 				Scale:         scale.Int64,
@@ -307,6 +318,9 @@ func (i *Introspector) DescribeTable(ctx context.Context, rawParam json.RawMessa
 		}
 		if len(meta.Columns) == 0 {
 			return nil, fmt.Errorf("%s table %q not found or has no columns", i.dialect.Name(), table)
+		}
+		if comment := queryTableComment(ctx, db, i.dialect.Name(), schema, table, p.Username); comment != "" {
+			meta.Comment = comment
 		}
 		return meta, nil
 	}
@@ -431,6 +445,7 @@ func querySQLiteTableInfo(ctx context.Context, db *sql.DB, d Dialect, schema, ta
 			CanonicalType: d.MapSQLType(ctyp).String(),
 			Nullable:      notNull == 0,
 			PrimaryKey:    pk > 0,
+			DefaultValue:  strings.TrimSpace(dflt.String),
 		}
 		meta.Columns = append(meta.Columns, col)
 		if col.PrimaryKey {
@@ -463,6 +478,66 @@ func listHiveTables(ctx context.Context, db *sql.DB, d Dialect, schema string) (
 	return out, nil
 }
 
+type hiveDescribeRow struct {
+	name     string
+	dataType string
+	comment  string
+}
+
+func parseHiveDescribeMetadata(d Dialect, schema, table string, entries []hiveDescribeRow) *spi.TableMetadata {
+	meta := &spi.TableMetadata{
+		Schema: schema,
+		Name:   table,
+		Type:   "TABLE",
+	}
+	inPartitions := false
+	seenPart := make(map[string]bool)
+	for _, entry := range entries {
+		n := strings.TrimSpace(entry.name)
+		if n == "" {
+			// Blank row after partition entries terminates the partition block in
+			// DESCRIBE FORMATTED / EXTENDED output.
+			if inPartitions && len(meta.Partitions) > 0 {
+				break
+			}
+			continue
+		}
+		if strings.HasPrefix(n, "#") {
+			header := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(n, "#")))
+			if strings.HasPrefix(header, "partition information") {
+				inPartitions = true
+				continue
+			}
+			if inPartitions && strings.HasPrefix(header, "col_name") {
+				continue
+			}
+			if len(meta.Columns) > 0 || inPartitions {
+				// Stop before unrelated trailing sections (e.g. "# Detailed Table Information").
+				break
+			}
+			continue
+		}
+		dt := strings.TrimSpace(entry.dataType)
+		col := spi.ColumnMetadata{
+			Name:          n,
+			RawType:       dt,
+			CanonicalType: d.MapSQLType(dt).String(),
+			Nullable:      true,
+			Comment:       strings.TrimSpace(entry.comment),
+		}
+		if inPartitions {
+			key := strings.ToLower(n)
+			if !seenPart[key] {
+				seenPart[key] = true
+				meta.Partitions = append(meta.Partitions, col)
+			}
+			continue
+		}
+		meta.Columns = append(meta.Columns, col)
+	}
+	return meta
+}
+
 func describeHiveTable(ctx context.Context, db *sql.DB, d Dialect, schema, table string) (*spi.TableMetadata, error) {
 	target := d.QuoteIdent(table)
 	if schema != "" {
@@ -474,37 +549,22 @@ func describeHiveTable(ctx context.Context, db *sql.DB, d Dialect, schema, table
 	}
 	defer rows.Close()
 
-	meta := &spi.TableMetadata{
-		Schema: schema,
-		Name:   table,
-		Type:   "TABLE",
-	}
+	var entries []hiveDescribeRow
 	for rows.Next() {
 		var name, dataType, comment sql.NullString
 		if err := rows.Scan(&name, &dataType, &comment); err != nil {
 			return nil, fmt.Errorf("hive scan describe %s: %w", target, err)
 		}
-		n := strings.TrimSpace(name.String)
-		// Hive DESCRIBE separates regular columns from partition metadata with an
-		// empty row or a "# Partition Information" header.
-		if n == "" || strings.HasPrefix(n, "#") {
-			if len(meta.Columns) > 0 {
-				break
-			}
-			continue
-		}
-		dt := strings.TrimSpace(dataType.String)
-		meta.Columns = append(meta.Columns, spi.ColumnMetadata{
-			Name:          n,
-			RawType:       dt,
-			CanonicalType: d.MapSQLType(dt).String(),
-			Nullable:      true,
-			Comment:       strings.TrimSpace(comment.String),
+		entries = append(entries, hiveDescribeRow{
+			name:     name.String,
+			dataType: dataType.String,
+			comment:  comment.String,
 		})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	meta := parseHiveDescribeMetadata(d, schema, table, entries)
 	if len(meta.Columns) == 0 {
 		return nil, fmt.Errorf("hive table %q not found or has no columns", table)
 	}
@@ -547,7 +607,7 @@ func buildListTablesSQL(dialectName, schema, username string) string {
 		if schema != "" {
 			schemaExpr = "'" + escSchema + "'"
 		}
-		return fmt.Sprintf(`SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, COALESCE(TABLE_COMMENT, '')
+		return fmt.Sprintf(`SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, COALESCE(TABLE_COMMENT, ''), TABLE_ROWS
 FROM information_schema.TABLES
 WHERE TABLE_SCHEMA = %s
 ORDER BY TABLE_NAME`, schemaExpr)
@@ -559,7 +619,8 @@ ORDER BY TABLE_NAME`, schemaExpr)
 		}
 		return fmt.Sprintf(`SELECT n.nspname, c.relname,
        CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'VIEW' ELSE 'TABLE' END,
-       COALESCE(obj_description(c.oid, 'pg_class'), '')
+       COALESCE(obj_description(c.oid, 'pg_class'), ''),
+       CASE WHEN c.relkind IN ('r', 'p') AND c.reltuples >= 0 THEN c.reltuples::bigint ELSE NULL END
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = %s
@@ -573,8 +634,10 @@ ORDER BY c.relname`, schemaExpr)
 		} else if strings.TrimSpace(username) != "" {
 			ownerExpr = fmt.Sprintf("UPPER('%s')", escapeSQLLiteral(strings.TrimSpace(username)))
 		}
-		return fmt.Sprintf(`SELECT t.OWNER, t.TABLE_NAME, t.TABLE_TYPE, COALESCE(t.COMMENTS, '')
+		return fmt.Sprintf(`SELECT t.OWNER, t.TABLE_NAME, t.TABLE_TYPE, COALESCE(t.COMMENTS, ''), tb.NUM_ROWS
 FROM ALL_TAB_COMMENTS t
+LEFT JOIN ALL_TABLES tb
+  ON tb.OWNER = t.OWNER AND tb.TABLE_NAME = t.TABLE_NAME
 WHERE t.OWNER = %s
   AND t.TABLE_TYPE IN ('TABLE', 'VIEW')
 ORDER BY t.TABLE_NAME`, ownerExpr)
@@ -584,10 +647,17 @@ ORDER BY t.TABLE_NAME`, ownerExpr)
 		if schema != "" {
 			schemaExpr = "'" + escSchema + "'"
 		}
-		return fmt.Sprintf(`SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, ''
-FROM INFORMATION_SCHEMA.TABLES
-WHERE TABLE_SCHEMA = %s
-ORDER BY TABLE_NAME`, schemaExpr)
+		return fmt.Sprintf(`SELECT t.TABLE_SCHEMA, t.TABLE_NAME, t.TABLE_TYPE, '', ps.row_count
+FROM INFORMATION_SCHEMA.TABLES t
+LEFT JOIN (
+    SELECT s.name AS schema_name, tb.name AS table_name, SUM(p.rows) AS row_count
+    FROM sys.tables tb
+    JOIN sys.schemas s ON s.schema_id = tb.schema_id
+    JOIN sys.partitions p ON p.object_id = tb.object_id AND p.index_id IN (0, 1)
+    GROUP BY s.name, tb.name
+) ps ON ps.schema_name = t.TABLE_SCHEMA AND ps.table_name = t.TABLE_NAME
+WHERE t.TABLE_SCHEMA = %s
+ORDER BY t.TABLE_NAME`, schemaExpr)
 
 	case "clickhouse":
 		dbExpr := "currentDatabase()"
@@ -596,7 +666,8 @@ ORDER BY TABLE_NAME`, schemaExpr)
 		}
 		return fmt.Sprintf(`SELECT database, name,
        CASE WHEN engine LIKE '%%View%%' THEN 'VIEW' ELSE 'TABLE' END,
-       comment
+       comment,
+       total_rows
 FROM system.tables
 WHERE database = %s
 ORDER BY name`, dbExpr)
@@ -604,6 +675,90 @@ ORDER BY name`, dbExpr)
 	default:
 		return ""
 	}
+}
+
+func buildTableCommentSQL(dialectName, schema, table, username string) string {
+	escSchema := escapeSQLLiteral(schema)
+	escTable := escapeSQLLiteral(table)
+
+	switch strings.ToLower(strings.TrimSpace(dialectName)) {
+	case "mysql", "doris", "starrocks":
+		schemaExpr := "DATABASE()"
+		if schema != "" {
+			schemaExpr = "'" + escSchema + "'"
+		}
+		return fmt.Sprintf(`SELECT COALESCE(TABLE_COMMENT, '')
+FROM information_schema.TABLES
+WHERE TABLE_SCHEMA = %s
+  AND TABLE_NAME = '%s'
+LIMIT 1`, schemaExpr, escTable)
+
+	case "postgresql", "greenplum":
+		schemaExpr := "current_schema()"
+		if schema != "" {
+			schemaExpr = "'" + escSchema + "'"
+		}
+		return fmt.Sprintf(`SELECT COALESCE(obj_description(c.oid, 'pg_class'), '')
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = %s
+  AND c.relname = '%s'
+LIMIT 1`, schemaExpr, escTable)
+
+	case "oracle":
+		ownerExpr := "USER"
+		if schema != "" {
+			ownerExpr = fmt.Sprintf("UPPER('%s')", escSchema)
+		} else if strings.TrimSpace(username) != "" {
+			ownerExpr = fmt.Sprintf("UPPER('%s')", escapeSQLLiteral(strings.TrimSpace(username)))
+		}
+		return fmt.Sprintf(`SELECT COALESCE(COMMENTS, '')
+FROM ALL_TAB_COMMENTS
+WHERE OWNER = %s
+  AND (TABLE_NAME = '%s' OR TABLE_NAME = UPPER('%s'))
+  AND ROWNUM = 1`, ownerExpr, escTable, escTable)
+
+	case "sqlserver":
+		schemaExpr := "SCHEMA_NAME()"
+		if schema != "" {
+			schemaExpr = "'" + escSchema + "'"
+		}
+		return fmt.Sprintf(`SELECT TOP 1 CAST(ep.value AS NVARCHAR(4000))
+FROM sys.extended_properties ep
+JOIN sys.objects o ON o.object_id = ep.major_id
+JOIN sys.schemas s ON s.schema_id = o.schema_id
+WHERE ep.minor_id = 0
+  AND ep.name = 'MS_Description'
+  AND s.name = %s
+  AND o.name = '%s'`, schemaExpr, escTable)
+
+	case "clickhouse":
+		dbExpr := "currentDatabase()"
+		if schema != "" {
+			dbExpr = "'" + escSchema + "'"
+		}
+		return fmt.Sprintf(`SELECT comment
+FROM system.tables
+WHERE database = %s
+  AND name = '%s'
+LIMIT 1`, dbExpr, escTable)
+
+	default:
+		return ""
+	}
+}
+
+func queryTableComment(ctx context.Context, db *sql.DB, dialectName, schema, table, username string) string {
+	q := buildTableCommentSQL(dialectName, schema, table, username)
+	if q == "" {
+		return ""
+	}
+	var comment sql.NullString
+	if err := db.QueryRowContext(ctx, q).Scan(&comment); err != nil {
+		// Table comment discovery is best-effort so restricted catalog views never fail DescribeTable.
+		return ""
+	}
+	return strings.TrimSpace(comment.String)
 }
 
 func buildDescribeTableSQL(dialectName, schema, table, username string) string {
@@ -618,6 +773,8 @@ func buildDescribeTableSQL(dialectName, schema, table, username string) string {
 		}
 		return fmt.Sprintf(`SELECT COLUMN_NAME, COLUMN_TYPE, DATA_TYPE, IS_NULLABLE,
        CASE WHEN COLUMN_KEY = 'PRI' THEN 1 ELSE 0 END,
+       CASE WHEN LOWER(COALESCE(EXTRA, '')) LIKE '%%auto_increment%%' THEN 1 ELSE 0 END,
+       COALESCE(COLUMN_DEFAULT, ''),
        COALESCE(CHARACTER_MAXIMUM_LENGTH, 0),
        COALESCE(NUMERIC_PRECISION, 0),
        COALESCE(NUMERIC_SCALE, 0),
@@ -631,6 +788,11 @@ ORDER BY ORDINAL_POSITION`, schemaExpr, escTable)
 		schemaExpr := "current_schema()"
 		if schema != "" {
 			schemaExpr = "'" + escSchema + "'"
+		}
+		// Greenplum 6 (PG 9.4-based) lacks information_schema.columns.is_identity.
+		autoIncExpr := `(COALESCE(c.is_identity, 'NO') = 'YES' OR COALESCE(c.column_default, '') LIKE 'nextval(%%')`
+		if strings.EqualFold(strings.TrimSpace(dialectName), "greenplum") {
+			autoIncExpr = `(COALESCE(c.column_default, '') LIKE 'nextval(%%')`
 		}
 		return fmt.Sprintf(`SELECT c.column_name,
        c.udt_name,
@@ -647,6 +809,8 @@ ORDER BY ORDINAL_POSITION`, schemaExpr, escTable)
              AND cls.relname = c.table_name
              AND a.attname = c.column_name
        ),
+       %s,
+       COALESCE(c.column_default, ''),
        COALESCE(c.character_maximum_length, 0),
        COALESCE(c.numeric_precision, 0),
        COALESCE(c.numeric_scale, 0),
@@ -656,7 +820,7 @@ JOIN pg_catalog.pg_namespace ns ON ns.nspname = c.table_schema
 JOIN pg_catalog.pg_class cls ON cls.relnamespace = ns.oid AND cls.relname = c.table_name
 WHERE c.table_schema = %s
   AND c.table_name = '%s'
-ORDER BY c.ordinal_position`, schemaExpr, escTable)
+ORDER BY c.ordinal_position`, autoIncExpr, schemaExpr, escTable)
 
 	case "oracle":
 		ownerExpr := "USER"
@@ -665,8 +829,12 @@ ORDER BY c.ordinal_position`, schemaExpr, escTable)
 		} else if strings.TrimSpace(username) != "" {
 			ownerExpr = fmt.Sprintf("UPPER('%s')", escapeSQLLiteral(strings.TrimSpace(username)))
 		}
+		// DATA_DEFAULT is LONG in Oracle (incompatible with COALESCE), and
+		// IDENTITY_COLUMN requires 12c+; keep placeholders for broad version support.
 		return fmt.Sprintf(`SELECT c.COLUMN_NAME, c.DATA_TYPE, c.DATA_TYPE, c.NULLABLE,
        CASE WHEN pk.COLUMN_NAME IS NOT NULL THEN 1 ELSE 0 END,
+       0,
+       '',
        COALESCE(c.DATA_LENGTH, 0),
        COALESCE(c.DATA_PRECISION, 0),
        COALESCE(c.DATA_SCALE, 0),
@@ -693,6 +861,8 @@ ORDER BY c.COLUMN_ID`, ownerExpr, escTable, escTable)
 		}
 		return fmt.Sprintf(`SELECT c.COLUMN_NAME, c.DATA_TYPE, c.DATA_TYPE, c.IS_NULLABLE,
        CASE WHEN pk.COLUMN_NAME IS NOT NULL THEN 1 ELSE 0 END,
+       CASE WHEN COALESCE(COLUMNPROPERTY(OBJECT_ID(QUOTENAME(c.TABLE_SCHEMA) + '.' + QUOTENAME(c.TABLE_NAME)), c.COLUMN_NAME, 'IsIdentity'), 0) = 1 THEN 1 ELSE 0 END,
+       COALESCE(c.COLUMN_DEFAULT, ''),
        COALESCE(c.CHARACTER_MAXIMUM_LENGTH, 0),
        COALESCE(c.NUMERIC_PRECISION, 0),
        COALESCE(c.NUMERIC_SCALE, 0),
@@ -718,6 +888,8 @@ ORDER BY c.ORDINAL_POSITION`, schemaExpr, escTable)
 		return fmt.Sprintf(`SELECT name, type, type,
        CASE WHEN startsWith(type, 'Nullable(') THEN 'YES' ELSE 'NO' END,
        is_in_primary_key,
+       0,
+       default_expression,
        0, 0, 0,
        comment
 FROM system.columns

@@ -143,3 +143,83 @@ func TestBuildEvolutionDDL_RDBMSBusinessDateAndCreatePK(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildEvolutionDDL_TableComments(t *testing.T) {
+	mappings := []store.ColumnMapping{
+		{SourceColumn: "id", TargetColumn: "id", TargetType: "BIGINT", Nullable: false, PrimaryKey: true, SourceActive: true},
+	}
+
+	// MySQL: ENGINE=InnoDB COMMENT='...' with backslash/quote escaping and newline collapse.
+	mysqlCol := &store.Collection{
+		TargetSchema: "ods",
+		TargetTable:  "orders",
+		Description:  "user's orders\npath\\v1",
+		SchemaMode:   store.SchemaModeManaged,
+	}
+	mysqlPlan := BuildEvolutionDDL(mysqlCol, mappings, nil, nil, "mysql", store.TargetFamilyRDBMS)
+	if len(mysqlPlan.Statements) != 1 || !strings.Contains(mysqlPlan.Statements[0], `ENGINE=InnoDB COMMENT='user\'s orders path\\v1'`) {
+		t.Fatalf("unexpected MySQL DDL comment: %+v", mysqlPlan.Statements)
+	}
+
+	// Hive: COMMENT before PARTITIONED BY / STORED AS.
+	hiveCol := &store.Collection{
+		TargetSchema: "ods",
+		TargetTable:  "orders",
+		Description:  "Orders' fact table",
+		SchemaMode:   store.SchemaModeManaged,
+	}
+	hiveParts := []store.PartitionBinding{{PartitionName: "dt", PartitionType: "string"}}
+	hivePlan := BuildEvolutionDDL(hiveCol, mappings, hiveParts, nil, "hive", store.TargetFamilyHDFS)
+	hiveDDL := hivePlan.Statements[0]
+	if !strings.Contains(hiveDDL, `COMMENT 'Orders\' fact table'`) {
+		t.Fatalf("expected Hive table comment in DDL:\n%s", hiveDDL)
+	}
+	if strings.Index(hiveDDL, "COMMENT '") > strings.Index(hiveDDL, "PARTITIONED BY") {
+		t.Fatalf("expected Hive COMMENT before PARTITIONED BY:\n%s", hiveDDL)
+	}
+
+	// Doris: COMMENT after KEY (...) and before DISTRIBUTED BY.
+	dorisCol := &store.Collection{
+		TargetSchema:  "ods",
+		TargetTable:   "orders",
+		Description:   "Doris orders table",
+		SchemaMode:    store.SchemaModeManaged,
+		TargetOptions: json.RawMessage(`{"doris":{"keyModel":"UNIQUE","keyColumns":["id"]}}`),
+	}
+	dorisPlan := BuildEvolutionDDL(dorisCol, mappings, nil, nil, "doris", store.TargetFamilyRDBMS)
+	dorisDDL := dorisPlan.Statements[0]
+	if !strings.Contains(dorisDDL, "COMMENT 'Doris orders table'") {
+		t.Fatalf("expected Doris table comment in DDL:\n%s", dorisDDL)
+	}
+	if !(strings.Index(dorisDDL, "UNIQUE KEY") < strings.Index(dorisDDL, "COMMENT '") && strings.Index(dorisDDL, "COMMENT '") < strings.Index(dorisDDL, "DISTRIBUTED BY")) {
+		t.Fatalf("expected Doris COMMENT between UNIQUE KEY and DISTRIBUTED BY:\n%s", dorisDDL)
+	}
+
+	// PostgreSQL & Oracle: separate COMMENT ON TABLE statement.
+	pgCol := &store.Collection{
+		TargetSchema: "public",
+		TargetTable:  "orders",
+		Description:  "PG's orders",
+		SchemaMode:   store.SchemaModeManaged,
+	}
+	pgPlan := BuildEvolutionDDL(pgCol, mappings, nil, nil, "postgresql", store.TargetFamilyRDBMS)
+	if len(pgPlan.Statements) != 2 || pgPlan.Statements[1] != `COMMENT ON TABLE "public"."orders" IS 'PG''s orders'` {
+		t.Fatalf("unexpected PostgreSQL DDL statements: %+v", pgPlan.Statements)
+	}
+	oraPlan := BuildEvolutionDDL(pgCol, mappings, nil, nil, "oracle", store.TargetFamilyRDBMS)
+	if len(oraPlan.Statements) != 2 || oraPlan.Statements[1] != `COMMENT ON TABLE "public"."orders" IS 'PG''s orders'` {
+		t.Fatalf("unexpected Oracle DDL statements: %+v", oraPlan.Statements)
+	}
+
+	// ClickHouse: trailing COMMENT '...'.
+	chPlan := BuildEvolutionDDL(dorisCol, mappings, nil, nil, "clickhouse", store.TargetFamilyRDBMS)
+	if len(chPlan.Statements) != 1 || !strings.Contains(chPlan.Statements[0], "COMMENT 'Doris orders table'") {
+		t.Fatalf("unexpected ClickHouse DDL statements: %+v", chPlan.Statements)
+	}
+
+	// SQLite: omit COMMENT clause.
+	sqlitePlan := BuildEvolutionDDL(mysqlCol, mappings, nil, nil, "sqlite", store.TargetFamilyRDBMS)
+	if len(sqlitePlan.Statements) != 1 || strings.Contains(sqlitePlan.Statements[0], "COMMENT") {
+		t.Fatalf("expected SQLite DDL to omit table COMMENT, got: %+v", sqlitePlan.Statements)
+	}
+}

@@ -641,11 +641,11 @@ func BuildEvolutionDDL(
 				Statements: []string{stmt},
 			}
 		}
-		stmt := buildCreateTableDDL(d, isHive, qualified, col, active, partitions, rawDstCfg)
+		stmts := buildCreateTableDDL(d, isHive, qualified, col, active, partitions, rawDstCfg)
 		return DDLPlan{
 			Action:     "CREATE_TABLE",
 			Summary:    fmt.Sprintf("create target table %s with %d columns", qualified, len(active)),
-			Statements: []string{stmt},
+			Statements: stmts,
 		}
 	}
 
@@ -880,6 +880,10 @@ func buildDorisCreateTableDDL(
 		fmt.Fprintf(&b, "\n%s KEY (%s)", model, strings.Join(quotedKeys, ", "))
 	}
 
+	if tableComment := formatDDLTableComment(col); tableComment != "" {
+		fmt.Fprintf(&b, "\nCOMMENT '%s'", escapeHiveLiteral(tableComment))
+	}
+
 	if opts.PartitionMode == store.DorisPartitionDynamic {
 		fmt.Fprintf(&b, "\nPARTITION BY RANGE (%s) ()", quoteIdentForDialect("doris", partColName))
 	}
@@ -934,7 +938,7 @@ func buildCreateTableDDL(
 	mappings []store.ColumnMapping,
 	partitions []store.PartitionBinding,
 	dstConfig json.RawMessage,
-) string {
+) []string {
 	rdbmsOpts := store.ParseRDBMSTableOptions(col.TargetOptions)
 	bizCol := ""
 	if !isHive {
@@ -970,6 +974,8 @@ func buildCreateTableDDL(
 		colDefs = append(colDefs, fmt.Sprintf("  PRIMARY KEY (%s)", strings.Join(pks, ", ")))
 	}
 
+	tableComment := formatDDLTableComment(col)
+
 	var b strings.Builder
 	switch {
 	case isHive:
@@ -980,7 +986,11 @@ func buildCreateTableDDL(
 		fmt.Fprintf(&b, "CREATE TABLE IF NOT EXISTS %s (\n%s\n)", qualified, strings.Join(colDefs, ",\n"))
 	}
 
+	var extraStmts []string
 	if isHive {
+		if tableComment != "" {
+			fmt.Fprintf(&b, "\nCOMMENT '%s'", escapeHiveLiteral(tableComment))
+		}
 		if len(partitions) > 0 {
 			pdefs := make([]string, 0, len(partitions))
 			for _, p := range partitions {
@@ -1001,10 +1011,43 @@ func buildCreateTableDDL(
 		} else {
 			fmt.Fprintf(&b, "\nTBLPROPERTIES ('external.table.purge'='true', 'orc.compress'='%s', 'snappy.compress'='%s')", compEsc, compEsc)
 		}
-	} else if dialect == "mysql" {
-		fmt.Fprintf(&b, " ENGINE=InnoDB")
+	} else {
+		switch dialect {
+		case "mysql":
+			fmt.Fprintf(&b, " ENGINE=InnoDB")
+			if tableComment != "" {
+				fmt.Fprintf(&b, " COMMENT='%s'", escapeHiveLiteral(tableComment))
+			}
+		case "clickhouse":
+			if tableComment != "" {
+				fmt.Fprintf(&b, " COMMENT '%s'", escapeHiveLiteral(tableComment))
+			}
+		case "postgresql", "oracle":
+			if tableComment != "" {
+				extraStmts = append(extraStmts, fmt.Sprintf("COMMENT ON TABLE %s IS '%s'", qualified, escapeSingleQuote(tableComment)))
+			}
+		}
 	}
-	return b.String()
+
+	stmts := make([]string, 0, 1+len(extraStmts))
+	stmts = append(stmts, b.String())
+	stmts = append(stmts, extraStmts...)
+	return stmts
+}
+
+func formatDDLTableComment(col *store.Collection) string {
+	if col == nil {
+		return ""
+	}
+	c := strings.TrimSpace(col.Description)
+	if c == "" {
+		return ""
+	}
+	// Collapse embedded newlines so generated single-line COMMENT clauses stay valid and readable.
+	c = strings.ReplaceAll(c, "\r\n", " ")
+	c = strings.ReplaceAll(c, "\n", " ")
+	c = strings.ReplaceAll(c, "\r", " ")
+	return strings.TrimSpace(c)
 }
 
 func resolveHiveDDLOptions(col *store.Collection, dstConfig json.RawMessage) (storageFormat, compressFormat string) {
