@@ -293,6 +293,7 @@ func (s *sqlStore) migrate() error {
 	postIndexes := []string{
 		`CREATE INDEX IF NOT EXISTS idx_executions_collection_created ON executions(collection_id, created_at DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_executions_collection_bizdate ON executions(collection_id, biz_date, status);`,
+		`CREATE INDEX IF NOT EXISTS idx_executions_bizdate_stats ON executions(biz_date, collection_id, finished_at DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_execution_logs_timestamp ON execution_logs(timestamp);`,
 	}
 	for _, stmt := range postIndexes {
@@ -1346,6 +1347,33 @@ func (s *sqlStore) ListExecutionsByCollection(ctx context.Context, collectionID 
 			return nil, err
 		}
 		out = append(out, *ex)
+	}
+	return out, rows.Err()
+}
+
+func (s *sqlStore) ListExecutionStatsSince(ctx context.Context, sinceMs int64) ([]ExecutionStatRow, error) {
+	rows, err := s.query(ctx, `
+		SELECT id, collection_id, job_name, biz_date, status,
+		       total_rows, failed_rows, total_bytes, created_at, started_at, finished_at
+		FROM executions
+		WHERE created_at >= ?
+		ORDER BY created_at DESC
+	`, sinceMs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []ExecutionStatRow{}
+	for rows.Next() {
+		var r ExecutionStatRow
+		if err := rows.Scan(
+			&r.ID, &r.CollectionID, &r.JobName, &r.BizDate, &r.Status,
+			&r.TotalRows, &r.FailedRows, &r.TotalBytes, &r.CreatedAt, &r.StartedAt, &r.FinishedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
 	}
 	return out, rows.Err()
 }

@@ -856,6 +856,18 @@ export interface DashboardDayPoint {
   succeeded: number;
   failed: number;
   rows: number;
+  bytes?: number;
+}
+
+export interface DashboardSourceRatio {
+  sourceId: string;
+  sourceName: string;
+  total: number;
+  done: number;
+  failed: number;
+  running: number;
+  pending: number;
+  completionRate: number;
 }
 
 export interface DashboardSummary {
@@ -863,6 +875,7 @@ export interface DashboardSummary {
   version: string;
   uptimeSec: number;
   authEnabled: boolean;
+  windowDays?: number;
   datasources: {
     readers: number;
     writers: number;
@@ -900,6 +913,74 @@ export interface DashboardSummary {
     totalBytes: number;
     trend: DashboardDayPoint[];
   };
+  sourceRatios?: DashboardSourceRatio[];
   topFailures: FailureAggregate[];
   recentExecutions: Execution[];
+}
+
+export interface DashboardSourceContribution {
+  sourceId: string;
+  sourceName: string;
+  bytes: number;
+  rows: number;
+  executions: number;
+  sharePct: number;
+}
+
+export interface DashboardFailTable {
+  collectionId: string;
+  collectionName: string;
+  sourceName: string;
+  failCount: number;
+  lastFailedAt: number;
+}
+
+export interface DashboardErrorRatePoint {
+  date: string;
+  totalRows: number;
+  failedRows: number;
+  errorRatePct: number;
+}
+
+export interface DashboardHourlyPulse {
+  hour: string;
+  succeeded: number;
+  failed: number;
+  running: number;
+  total: number;
+}
+
+export interface DashboardDurationStats {
+  sampleCount: number;
+  avgSec: number;
+  p50Sec: number;
+  p95Sec: number;
+  maxSec: number;
+}
+
+export interface DashboardHistogramBucket {
+  label: string;
+  count: number;
+}
+
+export interface DashboardSlowTable {
+  collectionId: string;
+  collectionName: string;
+  sourceName: string;
+  avgSec: number;
+  maxSec: number;
+  avgRows: number;
+  runs: number;
+}
+
+export interface DashboardAnalytics {
+  generatedAt: number;
+  days: number;
+  sourceContribution: DashboardSourceContribution[];
+  topFailTables: DashboardFailTable[];
+  errorRateTrend: DashboardErrorRatePoint[];
+  hourlyPulse24h: DashboardHourlyPulse[];
+  durationStats: DashboardDurationStats;
+  durationHistogram: DashboardHistogramBucket[];
+  slowTopTables: DashboardSlowTable[];
 }
