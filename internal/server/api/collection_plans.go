@@ -783,6 +783,12 @@ func (s *Server) evaluateSinglePlanItem(
 
 	// Build or validate 1-to-1 active source column mappings.
 	if sourceMeta != nil && len(sourceMeta.Columns) > 0 {
+		// Propagate discovered source table comment when no explicit description was provided
+		// so generated CREATE TABLE DDL and persisted collection metadata retain it.
+		if strings.TrimSpace(col.Description) == "" && strings.TrimSpace(sourceMeta.Comment) != "" {
+			col.Description = strings.TrimSpace(sourceMeta.Comment)
+			ev.col.Description = col.Description
+		}
 		mappings, mapFindings := buildOrValidatePlanMappings(sourceMeta, targetMeta, itemReq.ColumnMappings, targetDialect, schemaMode)
 		findings = append(findings, mapFindings...)
 		ev.mappings = mappings

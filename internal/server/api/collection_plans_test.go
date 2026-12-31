@@ -536,6 +536,135 @@ func TestCollectionPlansPreviewCommitAndRecentSchemas(t *testing.T) {
 	}
 }
 
+type commentPlanStub struct {
+	tables   map[string]*spi.TableMetadata
+	executed []string
+}
+
+func (s *commentPlanStub) TestConnection(context.Context, json.RawMessage) error { return nil }
+func (s *commentPlanStub) ListSchemas(context.Context, json.RawMessage) ([]string, error) {
+	return []string{"app"}, nil
+}
+func (s *commentPlanStub) ListTables(context.Context, json.RawMessage, string) ([]spi.TableBrief, error) {
+	return nil, nil
+}
+func (s *commentPlanStub) DescribeTable(_ context.Context, _ json.RawMessage, _, table string) (*spi.TableMetadata, error) {
+	meta, ok := s.tables[table]
+	if !ok {
+		return nil, sql.ErrNoRows
+	}
+	return meta, nil
+}
+func (s *commentPlanStub) ExecuteDDL(_ context.Context, _ json.RawMessage, stmts []string) error {
+	s.executed = append(s.executed, stmts...)
+	return nil
+}
+
+func TestCollectionPlanPropagatesSourceTableCommentToDDL(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.OpenSQLite(filepath.Join(dir, "server.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	sched := scheduler.New(st, "", nil)
+	defer sched.Close()
+	srv := NewServer(st, sched, Options{Version: "test"})
+
+	srcIntro := &commentPlanStub{
+		tables: map[string]*spi.TableMetadata{
+			"orders": {
+				Schema:  "app",
+				Name:    "orders",
+				Comment: "Customer orders table",
+				Columns: []spi.ColumnMetadata{
+					{Name: "id", RawType: "BIGINT", CanonicalType: "LONG", Nullable: false, PrimaryKey: true},
+				},
+			},
+			"invoices": {
+				Schema:  "app",
+				Name:    "invoices",
+				Comment: "Source invoice comment",
+				Columns: []spi.ColumnMetadata{
+					{Name: "id", RawType: "BIGINT", CanonicalType: "LONG", Nullable: false, PrimaryKey: true},
+				},
+			},
+		},
+	}
+	dstIntro := &commentPlanStub{tables: map[string]*spi.TableMetadata{}}
+	spi.RegisterIntrospector(srcIntro, "plancomment_src_reader")
+	spi.RegisterIntrospector(dstIntro, "plancomment_mysql_writer")
+
+	res, srcDS := doJSONMap(t, srv, http.MethodPost, "/api/v1/datasources", map[string]any{
+		"name": "comment-src", "kind": "reader", "plugin": "plancomment_src_reader", "config": map[string]any{},
+	})
+	if res.Code != http.StatusCreated {
+		t.Fatalf("create src ds: %d %s", res.Code, res.Body.String())
+	}
+	res, dstDS := doJSONMap(t, srv, http.MethodPost, "/api/v1/datasources", map[string]any{
+		"name": "comment-dst", "kind": "writer", "plugin": "plancomment_mysql_writer", "targetFamily": "RDBMS", "config": map[string]any{},
+	})
+	if res.Code != http.StatusCreated {
+		t.Fatalf("create dst ds: %d %s", res.Code, res.Body.String())
+	}
+
+	itemsReq := []map[string]any{
+		{"sourceTable": "orders", "targetTable": "ods_orders"},
+		{"sourceTable": "invoices", "targetTable": "ods_invoices", "description": "Explicit override comment"},
+	}
+
+	res, prev := doJSONMap(t, srv, http.MethodPost, "/api/v1/collections/plans/preview", map[string]any{
+		"sourceId":     srcDS["id"],
+		"sourceSchema": "app",
+		"targetId":     dstDS["id"],
+		"targetSchema": "ods",
+		"schemaMode":   "MANAGED",
+		"items":        itemsReq,
+	})
+	if res.Code != http.StatusOK {
+		t.Fatalf("preview failed: %d %s", res.Code, res.Body.String())
+	}
+	prevItems := prev["items"].([]any)
+	stmts0 := prevItems[0].(map[string]any)["ddlPlan"].(map[string]any)["statements"].([]any)
+	if len(stmts0) != 1 || !strings.Contains(stmts0[0].(string), "COMMENT='Customer orders table'") {
+		t.Fatalf("expected source table comment in preview DDL, got %+v", stmts0)
+	}
+	stmts1 := prevItems[1].(map[string]any)["ddlPlan"].(map[string]any)["statements"].([]any)
+	if len(stmts1) != 1 || !strings.Contains(stmts1[0].(string), "COMMENT='Explicit override comment'") {
+		t.Fatalf("expected explicit description to override source comment, got %+v", stmts1)
+	}
+
+	res, committed := doJSONMap(t, srv, http.MethodPost, "/api/v1/collections/plans/commit", map[string]any{
+		"sourceId":     srcDS["id"],
+		"sourceSchema": "app",
+		"targetId":     dstDS["id"],
+		"targetSchema": "ods",
+		"schemaMode":   "MANAGED",
+		"items":        itemsReq,
+	})
+	if res.Code != http.StatusOK {
+		t.Fatalf("commit failed: %d %s", res.Code, res.Body.String())
+	}
+	cItems := committed["items"].([]any)
+	cItem0 := cItems[0].(map[string]any)
+	if cItem0["status"] != "CREATED" {
+		t.Fatalf("expected CREATED, got %+v", cItem0)
+	}
+	if len(dstIntro.executed) != 2 || !strings.Contains(dstIntro.executed[0], "COMMENT='Customer orders table'") {
+		t.Fatalf("expected executed DDL to include table comment, got %+v", dstIntro.executed)
+	}
+	if !strings.Contains(dstIntro.executed[1], "COMMENT='Explicit override comment'") {
+		t.Fatalf("expected executed DDL to include explicit override comment, got %+v", dstIntro.executed)
+	}
+	col, err := srv.store.GetCollection(context.Background(), cItem0["collectionId"].(string))
+	if err != nil {
+		t.Fatalf("get collection: %v", err)
+	}
+	if col.Description != "Customer orders table" {
+		t.Fatalf("expected persisted description to match table comment, got %q", col.Description)
+	}
+}
+
 func hasFinding(findings []ContractFinding, severity, code string) bool {
 	for _, f := range findings {
 		if f.Severity == severity && f.Code == code {
