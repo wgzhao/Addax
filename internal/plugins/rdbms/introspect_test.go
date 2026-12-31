@@ -164,6 +164,23 @@ func TestBuildIntrospectSQLCoverage(t *testing.T) {
 	if q := buildListTablesSQL("oracle", "app", "admin"); strings.Contains(q, " at.") {
 		t.Errorf("oracle list tables SQL must avoid reserved-word alias 'at':\n%s", q)
 	}
+
+	commentChecks := map[string]string{
+		"mysql":      "TABLE_COMMENT",
+		"doris":      "TABLE_COMMENT",
+		"starrocks":  "TABLE_COMMENT",
+		"postgresql": "obj_description",
+		"greenplum":  "obj_description",
+		"oracle":     "ALL_TAB_COMMENTS",
+		"sqlserver":  "MS_Description",
+		"clickhouse": "system.tables",
+	}
+	for d, want := range commentChecks {
+		q := buildTableCommentSQL(d, "app", "orders", "admin")
+		if !strings.Contains(q, want) {
+			t.Errorf("buildTableCommentSQL(%s) missing %q:\n%s", d, want, q)
+		}
+	}
 }
 
 func TestParseHiveDescribeMetadata(t *testing.T) {

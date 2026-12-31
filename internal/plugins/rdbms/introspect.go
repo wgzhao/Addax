@@ -319,6 +319,9 @@ func (i *Introspector) DescribeTable(ctx context.Context, rawParam json.RawMessa
 		if len(meta.Columns) == 0 {
 			return nil, fmt.Errorf("%s table %q not found or has no columns", i.dialect.Name(), table)
 		}
+		if comment := queryTableComment(ctx, db, i.dialect.Name(), schema, table, p.Username); comment != "" {
+			meta.Comment = comment
+		}
 		return meta, nil
 	}
 }
@@ -672,6 +675,90 @@ ORDER BY name`, dbExpr)
 	default:
 		return ""
 	}
+}
+
+func buildTableCommentSQL(dialectName, schema, table, username string) string {
+	escSchema := escapeSQLLiteral(schema)
+	escTable := escapeSQLLiteral(table)
+
+	switch strings.ToLower(strings.TrimSpace(dialectName)) {
+	case "mysql", "doris", "starrocks":
+		schemaExpr := "DATABASE()"
+		if schema != "" {
+			schemaExpr = "'" + escSchema + "'"
+		}
+		return fmt.Sprintf(`SELECT COALESCE(TABLE_COMMENT, '')
+FROM information_schema.TABLES
+WHERE TABLE_SCHEMA = %s
+  AND TABLE_NAME = '%s'
+LIMIT 1`, schemaExpr, escTable)
+
+	case "postgresql", "greenplum":
+		schemaExpr := "current_schema()"
+		if schema != "" {
+			schemaExpr = "'" + escSchema + "'"
+		}
+		return fmt.Sprintf(`SELECT COALESCE(obj_description(c.oid, 'pg_class'), '')
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = %s
+  AND c.relname = '%s'
+LIMIT 1`, schemaExpr, escTable)
+
+	case "oracle":
+		ownerExpr := "USER"
+		if schema != "" {
+			ownerExpr = fmt.Sprintf("UPPER('%s')", escSchema)
+		} else if strings.TrimSpace(username) != "" {
+			ownerExpr = fmt.Sprintf("UPPER('%s')", escapeSQLLiteral(strings.TrimSpace(username)))
+		}
+		return fmt.Sprintf(`SELECT COALESCE(COMMENTS, '')
+FROM ALL_TAB_COMMENTS
+WHERE OWNER = %s
+  AND (TABLE_NAME = '%s' OR TABLE_NAME = UPPER('%s'))
+  AND ROWNUM = 1`, ownerExpr, escTable, escTable)
+
+	case "sqlserver":
+		schemaExpr := "SCHEMA_NAME()"
+		if schema != "" {
+			schemaExpr = "'" + escSchema + "'"
+		}
+		return fmt.Sprintf(`SELECT TOP 1 CAST(ep.value AS NVARCHAR(4000))
+FROM sys.extended_properties ep
+JOIN sys.objects o ON o.object_id = ep.major_id
+JOIN sys.schemas s ON s.schema_id = o.schema_id
+WHERE ep.minor_id = 0
+  AND ep.name = 'MS_Description'
+  AND s.name = %s
+  AND o.name = '%s'`, schemaExpr, escTable)
+
+	case "clickhouse":
+		dbExpr := "currentDatabase()"
+		if schema != "" {
+			dbExpr = "'" + escSchema + "'"
+		}
+		return fmt.Sprintf(`SELECT comment
+FROM system.tables
+WHERE database = %s
+  AND name = '%s'
+LIMIT 1`, dbExpr, escTable)
+
+	default:
+		return ""
+	}
+}
+
+func queryTableComment(ctx context.Context, db *sql.DB, dialectName, schema, table, username string) string {
+	q := buildTableCommentSQL(dialectName, schema, table, username)
+	if q == "" {
+		return ""
+	}
+	var comment sql.NullString
+	if err := db.QueryRowContext(ctx, q).Scan(&comment); err != nil {
+		// Table comment discovery is best-effort so restricted catalog views never fail DescribeTable.
+		return ""
+	}
+	return strings.TrimSpace(comment.String)
 }
 
 func buildDescribeTableSQL(dialectName, schema, table, username string) string {
