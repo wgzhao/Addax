@@ -66,6 +66,18 @@ export function DataTable<T>({
   const sorting = controlledSorting ?? internalSorting;
   const pagination = controlledPagination ?? internalPagination;
 
+  const handlePaginationChange: OnChangeFn<PaginationState> = updater => {
+    const next = typeof updater === 'function' ? updater(pagination) : updater;
+    if (next.pageIndex === pagination.pageIndex && next.pageSize === pagination.pageSize) {
+      return;
+    }
+    if (onPaginationChange) {
+      onPaginationChange(next);
+    } else {
+      setInternalPagination(next);
+    }
+  };
+
   const table = useReactTable({
     data,
     columns,
@@ -75,9 +87,10 @@ export function DataTable<T>({
       ...(rowSelection !== undefined ? { rowSelection } : {}),
     },
     manualSorting,
+    autoResetPageIndex: controlledPagination === undefined,
     enableRowSelection,
     onSortingChange: onSortingChange ?? setInternalSorting,
-    onPaginationChange: onPaginationChange ?? setInternalPagination,
+    onPaginationChange: handlePaginationChange,
     onRowSelectionChange,
     getCoreRowModel: getCoreRowModel(),
     getSortedRowModel: manualSorting ? undefined : getSortedRowModel(),

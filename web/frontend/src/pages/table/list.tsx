@@ -75,7 +75,10 @@ import { useAuth } from '@/hooks/use-auth';
 import { buildCsv, downloadCsv } from '@/lib/csv';
 import { formatTimestamp, resolveBizDate } from '@/lib/format';
 import { collectionService, dataSourceService, dayCutService, taskService } from '@/services';
-import type { Collection } from '@/types';
+import type { Collection, DataSource } from '@/types';
+
+const EMPTY_COLLECTIONS: Collection[] = [];
+const EMPTY_SOURCES: DataSource[] = [];
 
 const HIDDEN_COLS_KEY = 'addax.table.hiddenColumns';
 const GROUP_BY_SOURCE_KEY = 'addax.table.groupBySource';
@@ -200,7 +203,7 @@ export function TableListPage() {
     setSearchParams(next, { replace: true });
   }, [filters, sorting, pagination, setSearchParams]);
 
-  const { data: sources = [] } = useQuery({ queryKey: ['datasources'], queryFn: dataSourceService.listAll });
+  const { data: sources = EMPTY_SOURCES } = useQuery({ queryKey: ['datasources'], queryFn: dataSourceService.listAll });
   const { data: dayCutStatus } = useQuery({
     queryKey: ['day-cut-status'],
     queryFn: dayCutService.status,
@@ -250,7 +253,7 @@ export function TableListPage() {
     [filters, effectiveSortField, effectiveSortOrder]
   );
 
-  const { data: collections = [], isFetching, refetch } = useQuery({
+  const { data: collections = EMPTY_COLLECTIONS, isFetching, refetch } = useQuery({
     queryKey: ['collections', listParams],
     queryFn: () => collectionService.list(listParams),
   });
@@ -259,7 +262,7 @@ export function TableListPage() {
 
   const applyFilters = (next: TableListFilters) => {
     setFilters(next);
-    setPagination(p => ({ ...p, pageIndex: 0 }));
+    setPagination(p => (p.pageIndex === 0 ? p : { ...p, pageIndex: 0 }));
     setRowSelection({});
   };
 
@@ -329,7 +332,7 @@ export function TableListPage() {
       }
       return next;
     });
-    setPagination(p => ({ ...p, pageIndex: 0 }));
+    setPagination(p => (p.pageIndex === 0 ? p : { ...p, pageIndex: 0 }));
   };
 
   const toggleStatusFilter = (code: string) => {
