@@ -5,6 +5,7 @@ import {
   CalendarDays,
   CalendarPlus,
   Clock,
+  CloudDownload,
   Edit3,
   Play,
   Plus,
@@ -46,7 +47,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { useAuth } from '@/hooks/use-auth';
 import { formatDuration, formatTimestamp } from '@/lib/format';
 import { calendarService, dayCutService, settingsService } from '@/services';
-import type { DayCutRun, SysItem } from '@/types';
+import type { DayCutRun, SysItem, TradeCalendarRefreshResult } from '@/types';
 
 const COMMON_TIMEZONES = [
   'Asia/Shanghai',
@@ -519,6 +520,9 @@ function CalendarTab({ isAdmin }: { isAdmin: boolean }) {
   const [newRemark, setNewRemark] = useState('');
   const [genOpen, setGenOpen] = useState(false);
   const [genIncludeWeekend, setGenIncludeWeekend] = useState(false);
+  const [syncOpen, setSyncOpen] = useState(false);
+  const [syncYear, setSyncYear] = useState(() => new Date().getFullYear());
+  const [syncResult, setSyncResult] = useState<TradeCalendarRefreshResult | null>(null);
   const [busy, setBusy] = useState(false);
 
   const { data, isFetching, refetch } = useQuery({
@@ -582,6 +586,37 @@ function CalendarTab({ isAdmin }: { isAdmin: boolean }) {
     }
   };
 
+  const handleSyncTrade = async () => {
+    if (!Number.isInteger(syncYear) || syncYear < 2000 || syncYear > 2100) {
+      toast.warning('年份需在 2000 ~ 2100 之间');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await calendarService.refreshTrade(syncYear);
+      setSyncOpen(false);
+      setSyncResult(res);
+      if (res.year !== year) {
+        setYear(res.year);
+      }
+      if (res.source === 'SSE') {
+        toast.success(
+          `已同步 ${res.year} 年官方交易日历（共 ${res.tradingDays} 天，新增 ${res.added} 天，移除 ${res.removed} 天）`
+        );
+      } else {
+        toast.warning(
+          `外部接口不可用，已按默认规则补全 ${res.year} 年交易日历（新增 ${res.added} 天），请人工核对`
+        );
+      }
+      void qc.invalidateQueries({ queryKey: ['calendar-dates', 'TRADE_DAY', res.year] });
+      void qc.invalidateQueries({ queryKey: ['day-cut-status'] });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '同步交易日历失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
       <Card>
@@ -620,6 +655,19 @@ function CalendarTab({ isAdmin }: { isAdmin: boolean }) {
               <RefreshCw className={isFetching ? 'animate-spin' : ''} />
               刷新
             </Button>
+            {isAdmin && calendar === 'TRADE_DAY' && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setSyncYear(year);
+                  setSyncOpen(true);
+                }}
+              >
+                <CloudDownload />
+                年度补全交易日历
+              </Button>
+            )}
             {isAdmin && (
               <Button size="sm" onClick={() => setGenOpen(true)}>
                 <CalendarPlus />
@@ -631,6 +679,32 @@ function CalendarTab({ isAdmin }: { isAdmin: boolean }) {
       </Card>
 
       {data?.coverageWarning && <Alert variant="warning">{data.coverageWarning}</Alert>}
+
+      {calendar === 'TRADE_DAY' && syncResult && (
+        <Alert variant={syncResult.source === 'SSE' ? 'info' : 'warning'} className="flex items-start justify-between gap-3">
+          <div className="space-y-1 text-xs">
+            <div className="font-medium">
+              {syncResult.year} 年交易日历同步结果（来源：{syncResult.source === 'SSE' ? '柜台官方接口 (SSE)' : '固定规则降级'}）
+              ：共 {syncResult.tradingDays} 个交易日，新增 {syncResult.added} 天，移除 {syncResult.removed} 天。
+            </div>
+            {syncResult.warning && <div>{syncResult.warning}</div>}
+            {syncResult.removedDates.length > 0 && (
+              <div className="text-muted-foreground">
+                已移除休市日：{syncResult.removedDates.slice(0, 20).join('、')}
+                {syncResult.removedDates.length > 20 ? ` 等 ${syncResult.removedDates.length} 天` : ''}
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            aria-label="关闭同步提示"
+            onClick={() => setSyncResult(null)}
+            className="cursor-pointer text-muted-foreground hover:text-foreground"
+          >
+            <X className="size-3.5" />
+          </button>
+        </Alert>
+      )}
 
       {isAdmin && (
         <Card>
@@ -717,6 +791,37 @@ function CalendarTab({ isAdmin }: { isAdmin: boolean }) {
           <DialogFooter>
             <Button variant="outline" onClick={() => setGenOpen(false)}>取消</Button>
             <Button disabled={busy} onClick={() => void handleGenerate()}>确认生成</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={syncOpen} onOpenChange={setSyncOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>年度补全交易日历（1021）</DialogTitle>
+          </DialogHeader>
+          <DialogBody className="space-y-3 text-sm">
+            <div className="space-y-1.5">
+              <Label htmlFor="trade-sync-year">年份</Label>
+              <Input
+                id="trade-sync-year"
+                type="number"
+                min={2000}
+                max={2100}
+                value={syncYear}
+                onChange={e => setSyncYear(Number(e.target.value))}
+              />
+            </div>
+            <Alert variant="info" className="space-y-1 text-xs">
+              <div>优先请求外部柜台接口获取 SSE 休市日，并用「工作日 − 休市日」权威同步该年日历（会移除官方休市日）。</div>
+              <div>若接口超时、结构变化或年份未发布，则自动退化为固定规则（不含周六日，扣除元旦 1 月 1-3 日、国庆 10 月 1-7 日），且只增不删，不覆盖人工维护的节假日。</div>
+            </Alert>
+          </DialogBody>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setSyncOpen(false)}>取消</Button>
+            <Button disabled={busy} onClick={() => void handleSyncTrade()}>
+              {busy ? '同步中…' : '开始同步'}
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
