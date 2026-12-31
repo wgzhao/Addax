@@ -396,6 +396,7 @@ type Store interface {
 	// Execution Logs
 	AppendLog(ctx context.Context, entry LogEntry) error
 	ListLogs(ctx context.Context, executionID string, afterSeq int64, limit int) ([]LogEntry, error)
+	CleanupExecutionLogs(ctx context.Context, beforeMs int64, dryRun bool) (matched, deleted int64, err error)
 
 	// Fillback
 	CreateFillbackBatch(ctx context.Context, batch *FillbackBatch, items []FillbackItem) error

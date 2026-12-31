@@ -701,6 +701,27 @@ export interface FailureAggregate {
   latestFactId: string;
 }
 
+export interface CleanupResult {
+  matched: number;
+  deleted: number;
+  dryRun: boolean;
+  before: string;
+  cutoffMs: number;
+}
+
+export interface LogCleanupRequest {
+  before: string;
+  dryRun?: boolean;
+}
+
+export interface FailureCleanupRequest {
+  before: string;
+  collectionId?: string;
+  sourceId?: string;
+  stage?: string;
+  dryRun?: boolean;
+}
+
 export type AlertChannelType = 'WECOM' | 'DINGTALK' | 'FEISHU' | 'SMTP' | 'WEBHOOK';
 
 export interface AlertChannel {

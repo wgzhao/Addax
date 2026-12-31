@@ -297,6 +297,70 @@ func (s *sqlStore) AggregateFailureFacts(ctx context.Context, filter FailureFilt
 	return out, rows.Err()
 }
 
+// Var so unit tests can exercise multi-batch deletion with small datasets.
+var failureCleanupBatchSize = 10000
+
+func buildFailureCleanupWhere(filter FailureCleanupFilter) (string, []any) {
+	conds := []string{"created_at < ?"}
+	args := []any{filter.BeforeMs}
+	if v := strings.TrimSpace(filter.CollectionID); v != "" {
+		conds = append(conds, "collection_id = ?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(filter.SourceID); v != "" {
+		conds = append(conds, "source_id = ?")
+		args = append(args, v)
+	}
+	if v := strings.ToUpper(strings.TrimSpace(filter.Stage)); v != "" {
+		conds = append(conds, "stage = ?")
+		args = append(args, v)
+	}
+	return " WHERE " + strings.Join(conds, " AND "), args
+}
+
+// CleanupFailureFacts removes failure facts strictly older than filter.BeforeMs
+// (optionally scoped by collection, source, or stage) in bounded autocommit
+// batches. Raw execution logs and execution rows remain untouched.
+func (s *sqlStore) CleanupFailureFacts(ctx context.Context, filter FailureCleanupFilter, dryRun bool) (matched, deleted int64, err error) {
+	if filter.BeforeMs <= 0 {
+		return 0, 0, fmt.Errorf("failure fact cleanup cutoff must be > 0, got %d", filter.BeforeMs)
+	}
+	where, args := buildFailureCleanupWhere(filter)
+	if err := s.queryRow(ctx, `SELECT COUNT(*) FROM failure_facts`+where, args...).Scan(&matched); err != nil {
+		return 0, 0, err
+	}
+	if dryRun || matched == 0 {
+		return matched, 0, nil
+	}
+	batchSize := failureCleanupBatchSize
+	if batchSize < 1 {
+		batchSize = 10000
+	}
+	delArgs := append(append([]any{}, args...), batchSize)
+	delSQL := `
+		DELETE FROM failure_facts
+		WHERE id IN (
+			SELECT id FROM failure_facts` + where + `
+			ORDER BY id ASC
+			LIMIT ?
+		)`
+	for {
+		res, err := s.exec(ctx, delSQL, delArgs...)
+		if err != nil {
+			return matched, deleted, err
+		}
+		batch, err := res.RowsAffected()
+		if err != nil {
+			return matched, deleted, err
+		}
+		deleted += batch
+		if batch < int64(batchSize) {
+			break
+		}
+	}
+	return matched, deleted, nil
+}
+
 func scanFailureFact(r rowScanner) (*FailureFact, error) {
 	var f FailureFact
 	if err := r.Scan(

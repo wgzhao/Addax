@@ -293,6 +293,7 @@ func (s *sqlStore) migrate() error {
 	postIndexes := []string{
 		`CREATE INDEX IF NOT EXISTS idx_executions_collection_created ON executions(collection_id, created_at DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_executions_collection_bizdate ON executions(collection_id, biz_date, status);`,
+		`CREATE INDEX IF NOT EXISTS idx_execution_logs_timestamp ON execution_logs(timestamp);`,
 	}
 	for _, stmt := range postIndexes {
 		if _, err := s.db.Exec(stmt); err != nil {
@@ -1289,6 +1290,9 @@ const executionListSelectCols = `
 
 const snapshotClearBatchSize = 5000
 
+// Var so unit tests can exercise multi-batch deletion with small datasets.
+var executionLogCleanupBatchSize = 5000
+
 // HasNonEmptyJobSnapshotText reports whether a stored job_snapshot_json value
 // contains a real snapshot rather than an empty/placeholder sentinel.
 func HasNonEmptyJobSnapshotText(s string) bool {
@@ -1539,6 +1543,49 @@ func (s *sqlStore) ListLogs(ctx context.Context, executionID string, afterSeq in
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// CleanupExecutionLogs removes raw execution log chunks strictly older than
+// beforeMs in bounded autocommit batches so large backlogs do not hold long
+// write transactions or WAL locks. Execution summary rows remain untouched.
+func (s *sqlStore) CleanupExecutionLogs(ctx context.Context, beforeMs int64, dryRun bool) (matched, deleted int64, err error) {
+	if beforeMs <= 0 {
+		return 0, 0, fmt.Errorf("execution log cleanup cutoff must be > 0, got %d", beforeMs)
+	}
+	if err := s.queryRow(ctx, `SELECT COUNT(*) FROM execution_logs WHERE timestamp < ?`, beforeMs).Scan(&matched); err != nil {
+		return 0, 0, err
+	}
+	if dryRun || matched == 0 {
+		return matched, 0, nil
+	}
+	batchSize := executionLogCleanupBatchSize
+	if batchSize < 1 {
+		batchSize = 5000
+	}
+	for {
+		res, err := s.exec(ctx, `
+			DELETE FROM execution_logs
+			WHERE (execution_id, seq) IN (
+				SELECT execution_id, seq
+				FROM execution_logs
+				WHERE timestamp < ?
+				ORDER BY timestamp ASC, execution_id ASC, seq ASC
+				LIMIT ?
+			)
+		`, beforeMs, batchSize)
+		if err != nil {
+			return matched, deleted, err
+		}
+		batch, err := res.RowsAffected()
+		if err != nil {
+			return matched, deleted, err
+		}
+		deleted += batch
+		if batch < int64(batchSize) {
+			break
+		}
+	}
+	return matched, deleted, nil
 }
 
 // --- Fillback ---

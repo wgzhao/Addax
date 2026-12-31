@@ -14,6 +14,7 @@ import type {
   BatchSchemaRefreshResponse,
   BatchStatusResponse,
   CalendarDatesResponse,
+  CleanupResult,
   CollectableTableView,
   Collection,
   CollectionListParams,
@@ -32,12 +33,14 @@ import type {
   Execution,
   ExecutionJobSnapshotResponse,
   FailureAggregate,
+  FailureCleanupRequest,
   FailureFact,
   FillbackBatch,
   FillbackDetail,
   FillbackRequest,
   HealthResponse,
   JobPreviewResponse,
+  LogCleanupRequest,
   LoginResponse,
   PartitionBinding,
   PluginDescriptor,
@@ -246,6 +249,8 @@ export const taskService = {
   getExecution: (id: string) => api.get<Execution>(`/executions/${encodeURIComponent(id)}`),
   executionJob: (id: string) =>
     api.get<ExecutionJobSnapshotResponse>(`/executions/${encodeURIComponent(id)}/job`),
+  cleanupLogs: (payload: LogCleanupRequest) =>
+    api.post<CleanupResult>('/logs/cleanup', payload),
   cancelExecution: (id: string) => api.post<Execution>(`/executions/${encodeURIComponent(id)}/cancel`),
   rerunExecution: (id: string) => api.post<Execution>(`/executions/${encodeURIComponent(id)}/rerun`),
   buildStreamURL: (executionId: string, afterSeq = 0, token?: string | null) => {
@@ -324,6 +329,8 @@ export const failureService = {
       )
     ).aggregates || [],
   get: (id: string) => api.get<FailureFact>(`/failures/${encodeURIComponent(id)}`),
+  cleanup: (payload: FailureCleanupRequest) =>
+    api.post<CleanupResult>('/failures/cleanup', payload),
 };
 
 export const alertService = {

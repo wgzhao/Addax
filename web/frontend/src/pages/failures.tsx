@@ -1,9 +1,10 @@
 import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { FileText, RefreshCw, Search } from 'lucide-react';
+import { FileText, RefreshCw, Search, Trash2 } from 'lucide-react';
 import type { ColumnDef } from '@tanstack/react-table';
 import { DataTable } from '@/components/common/data-table';
+import { HistoryCleanupDialog } from '@/components/common/history-cleanup-dialog';
 import { PageHeader } from '@/components/common/page-header';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -19,6 +20,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { NativeSelect } from '@/components/ui/native-select';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { useAuth } from '@/hooks/use-auth';
 import { formatTimestamp } from '@/lib/format';
 import { failureService } from '@/services';
 import type { FailureAggregate, FailureFact } from '@/types';
@@ -46,6 +48,7 @@ const CATEGORIES = [
 ];
 
 export function FailuresPage() {
+  const { isAdmin } = useAuth();
   const [tab, setTab] = useState('list');
   const [stage, setStage] = useState('');
   const [category, setCategory] = useState('');
@@ -53,6 +56,7 @@ export function FailuresPage() {
   const [appliedQ, setAppliedQ] = useState('');
   const [fingerprint, setFingerprint] = useState('');
   const [selected, setSelected] = useState<FailureFact | null>(null);
+  const [cleanupOpen, setCleanupOpen] = useState(false);
 
   const queryParams = useMemo(
     () => ({
@@ -240,10 +244,18 @@ export function FailuresPage() {
         title="错误中心"
         subtitle="跨采集源检索失败事实，按阶段、类别和错误指纹聚合定位问题。"
         actions={
-          <Button variant="outline" size="sm" onClick={refreshAll} disabled={fl || fa}>
-            <RefreshCw className={fl || fa ? 'animate-spin' : ''} />
-            刷新
-          </Button>
+          <div className="flex items-center gap-2">
+            {isAdmin && (
+              <Button variant="outline" size="sm" onClick={() => setCleanupOpen(true)}>
+                <Trash2 />
+                清理历史
+              </Button>
+            )}
+            <Button variant="outline" size="sm" onClick={refreshAll} disabled={fl || fa}>
+              <RefreshCw className={fl || fa ? 'animate-spin' : ''} />
+              刷新
+            </Button>
+          </div>
         }
       />
 
@@ -363,6 +375,13 @@ export function FailuresPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <HistoryCleanupDialog
+        mode="failures"
+        open={cleanupOpen}
+        onOpenChange={setCleanupOpen}
+        onCleaned={refreshAll}
+      />
     </div>
   );
 }
