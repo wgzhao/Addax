@@ -204,14 +204,148 @@ func (s *Server) handleCollectableTables(w http.ResponseWriter, r *http.Request)
 
 // --- Collections CRUD & Route Lifecycle ---
 
+func splitCSVParam(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func parseBoolPtrParam(raw string) (*bool, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" || v == "any" {
+		return nil, nil
+	}
+	switch v {
+	case "true", "1":
+		b := true
+		return &b, nil
+	case "false", "0":
+		b := false
+		return &b, nil
+	default:
+		return nil, fmt.Errorf("invalid boolean parameter %q", raw)
+	}
+}
+
+func parseNonNegInt64PtrParam(name, raw string) (*int64, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return nil, nil
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("invalid %s %q: must be an integer", name, raw)
+	}
+	if n < 0 {
+		return nil, fmt.Errorf("invalid %s %q: must be non-negative", name, raw)
+	}
+	return &n, nil
+}
+
+func parseDateBoundMs(name, raw string, endOfDay bool) (*int64, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return nil, nil
+	}
+	t, err := time.Parse("2006-01-02", v)
+	if err != nil {
+		return nil, fmt.Errorf("invalid %s %q (expected YYYY-MM-DD)", name, raw)
+	}
+	if endOfDay {
+		t = t.Add(24*time.Hour - time.Millisecond)
+	}
+	ms := t.UTC().UnixMilli()
+	return &ms, nil
+}
+
 func (s *Server) handleListCollections(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	srcEnabled, err := parseBoolPtrParam(q.Get("sourceEnabled"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	dstEnabled, err := parseBoolPtrParam(q.Get("targetEnabled"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	durFrom, err := parseNonNegInt64PtrParam("durationFrom", q.Get("durationFrom"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	durTo, err := parseNonNegInt64PtrParam("durationTo", q.Get("durationTo"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if durFrom != nil && durTo != nil && *durFrom > *durTo {
+		writeError(w, http.StatusBadRequest, "durationFrom cannot be greater than durationTo")
+		return
+	}
+	endFrom, err := parseDateBoundMs("endFrom", q.Get("endFrom"), false)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	endTo, err := parseDateBoundMs("endTo", q.Get("endTo"), true)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	createdFrom, err := parseDateBoundMs("createdFrom", q.Get("createdFrom"), false)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	createdTo, err := parseDateBoundMs("createdTo", q.Get("createdTo"), true)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	updatedFrom, err := parseDateBoundMs("updatedFrom", q.Get("updatedFrom"), false)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	updatedTo, err := parseDateBoundMs("updatedTo", q.Get("updatedTo"), true)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	items, err := s.store.ListCollections(r.Context(), store.CollectionFilter{
-		Scope:    q.Get("scope"),
-		SourceID: q.Get("sourceId"),
-		TargetID: q.Get("targetId"),
-		Status:   q.Get("status"),
-		Query:    q.Get("q"),
+		Scope:         q.Get("scope"),
+		SourceID:      q.Get("sourceId"),
+		SourceIDs:     splitCSVParam(q.Get("sourceIds")),
+		TargetID:      q.Get("targetId"),
+		TargetIDs:     splitCSVParam(q.Get("targetIds")),
+		SourceEnabled: srcEnabled,
+		TargetEnabled: dstEnabled,
+		TargetDB:      q.Get("targetDb"),
+		Status:        q.Get("status"),
+		Statuses:      splitCSVParam(q.Get("statuses")),
+		WriteModes:    splitCSVParam(q.Get("writeModes")),
+		SchemaModes:   splitCSVParam(q.Get("schemaModes")),
+		DurationFrom:  durFrom,
+		DurationTo:    durTo,
+		EndFromMs:     endFrom,
+		EndToMs:       endTo,
+		CreatedFromMs: createdFrom,
+		CreatedToMs:   createdTo,
+		UpdatedFromMs: updatedFrom,
+		UpdatedToMs:   updatedTo,
+		Query:         q.Get("q"),
+		SortField:     q.Get("sortField"),
+		SortOrder:     q.Get("sortOrder"),
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -722,5 +856,356 @@ func (s *Server) handleListCollectedDates(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{
 		"collectionId": id,
 		"dates":        items,
+	})
+}
+
+// --- Batch collection actions ---
+
+func dedupeIDs(raw []string) []string {
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, id := range raw {
+		v := strings.TrimSpace(id)
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	return out
+}
+
+// loadAndAuthorizeCollections resolves every requested ID and enforces
+// source-level OPERATE permission across the entire batch before any mutation
+// executes, preventing partial unauthorized writes.
+func (s *Server) loadAndAuthorizeCollections(w http.ResponseWriter, r *http.Request, ids []string) ([]*store.Collection, []string, bool) {
+	found := make([]*store.Collection, 0, len(ids))
+	missing := []string{}
+	checkedSources := make(map[string]bool)
+	for _, id := range ids {
+		col, err := s.store.GetCollection(r.Context(), id)
+		if errors.Is(err, store.ErrNotFound) {
+			missing = append(missing, id)
+			continue
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return nil, nil, false
+		}
+		if !checkedSources[col.SourceID] {
+			if !s.requireSourceOperate(w, r, col.SourceID) {
+				return nil, nil, false
+			}
+			checkedSources[col.SourceID] = true
+		}
+		found = append(found, col)
+	}
+	return found, missing, true
+}
+
+func isValidCollectionStatus(st string) bool {
+	switch strings.ToUpper(strings.TrimSpace(st)) {
+	case store.CollectionStatusNotCollected,
+		store.CollectionStatusWaiting,
+		store.CollectionStatusRunning,
+		store.CollectionStatusCollected,
+		store.CollectionStatusFailed,
+		store.CollectionStatusWaitSchema,
+		store.CollectionStatusPaused:
+		return true
+	default:
+		return false
+	}
+}
+
+type batchItemOutcome struct {
+	CollectionID string `json:"collectionId"`
+	Name         string `json:"name,omitempty"`
+	Status       string `json:"status"` // ok | submitted | skipped | failed
+	ExecutionID  string `json:"executionId,omitempty"`
+	Error        string `json:"error,omitempty"`
+}
+
+func (s *Server) handleBatchRunCollections(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		CollectionIDs []string          `json:"collectionIds"`
+		BizDate       string            `json:"bizDate"`
+		Vars          map[string]string `json:"vars"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ids := dedupeIDs(req.CollectionIDs)
+	if len(ids) == 0 {
+		writeError(w, http.StatusBadRequest, "collectionIds is required")
+		return
+	}
+	bizDate := strings.TrimSpace(req.BizDate)
+	if bizDate != "" {
+		if _, err := time.Parse("2006-01-02", bizDate); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid bizDate (expected YYYY-MM-DD)")
+			return
+		}
+	}
+	cols, missing, ok := s.loadAndAuthorizeCollections(w, r, ids)
+	if !ok {
+		return
+	}
+
+	items := make([]batchItemOutcome, 0, len(cols)+len(missing))
+	var submitted, skipped, failed int
+	for _, id := range missing {
+		skipped++
+		items = append(items, batchItemOutcome{CollectionID: id, Status: "skipped", Error: "collection not found"})
+	}
+	for _, col := range cols {
+		if col.RetiredAt > 0 {
+			skipped++
+			items = append(items, batchItemOutcome{CollectionID: col.ID, Name: col.Name, Status: "skipped", Error: "collection is retired"})
+			continue
+		}
+		ex, err := s.scheduler.TriggerCollection(r.Context(), col.ID, store.TriggerManual, bizDate, "", req.Vars)
+		if err != nil {
+			failed++
+			items = append(items, batchItemOutcome{CollectionID: col.ID, Name: col.Name, Status: "failed", Error: err.Error()})
+			continue
+		}
+		submitted++
+		items = append(items, batchItemOutcome{CollectionID: col.ID, Name: col.Name, Status: "submitted", ExecutionID: ex.ID})
+	}
+	s.recordAudit(r, "collection.batch_run", "collection", "", "", store.AuditOutcomeSuccess, map[string]any{
+		"total": len(ids), "submitted": submitted, "skipped": skipped, "failed": failed, "bizDate": bizDate,
+	})
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"total":     len(ids),
+		"submitted": submitted,
+		"skipped":   skipped,
+		"failed":    failed,
+		"items":     items,
+	})
+}
+
+func (s *Server) handleBatchUpdateCollectionStatus(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		CollectionIDs []string `json:"collectionIds"`
+		Status        *string  `json:"status"`
+		RetryCount    *int     `json:"retryCount"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ids := dedupeIDs(req.CollectionIDs)
+	if len(ids) == 0 {
+		writeError(w, http.StatusBadRequest, "collectionIds is required")
+		return
+	}
+	if req.Status == nil && req.RetryCount == nil {
+		writeError(w, http.StatusBadRequest, "at least one of status or retryCount is required")
+		return
+	}
+	var statusPtr *string
+	if req.Status != nil {
+		st := strings.ToUpper(strings.TrimSpace(*req.Status))
+		if !isValidCollectionStatus(st) {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid status %q", *req.Status))
+			return
+		}
+		statusPtr = &st
+	}
+	if req.RetryCount != nil && (*req.RetryCount < 0 || *req.RetryCount > 99) {
+		writeError(w, http.StatusBadRequest, "retryCount must be between 0 and 99")
+		return
+	}
+
+	cols, missing, ok := s.loadAndAuthorizeCollections(w, r, ids)
+	if !ok {
+		return
+	}
+	activeIDs := make([]string, 0, len(cols))
+	skipped := len(missing)
+	for _, col := range cols {
+		if col.RetiredAt > 0 {
+			skipped++
+			continue
+		}
+		activeIDs = append(activeIDs, col.ID)
+	}
+	updated, err := s.store.BatchUpdateCollectionStatus(r.Context(), activeIDs, statusPtr, req.RetryCount, time.Now().UnixMilli())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.recordAudit(r, "collection.batch_status", "collection", "", "", store.AuditOutcomeSuccess, map[string]any{
+		"total": len(ids), "updated": updated, "skipped": skipped, "status": statusPtr, "retryCount": req.RetryCount,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"total":   len(ids),
+		"updated": updated,
+		"skipped": skipped,
+	})
+}
+
+func (s *Server) handleBatchSetCollectionPaused(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		CollectionIDs []string `json:"collectionIds"`
+		Paused        bool     `json:"paused"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ids := dedupeIDs(req.CollectionIDs)
+	if len(ids) == 0 {
+		writeError(w, http.StatusBadRequest, "collectionIds is required")
+		return
+	}
+	cols, missing, ok := s.loadAndAuthorizeCollections(w, r, ids)
+	if !ok {
+		return
+	}
+
+	now := time.Now().UnixMilli()
+	var updated, skipped int
+	skipped += len(missing)
+	items := make([]batchItemOutcome, 0, len(cols))
+	for _, col := range cols {
+		if col.RetiredAt > 0 {
+			skipped++
+			items = append(items, batchItemOutcome{CollectionID: col.ID, Name: col.Name, Status: "skipped", Error: "collection is retired"})
+			continue
+		}
+		if err := s.store.SetCollectionPaused(r.Context(), col.ID, req.Paused, now); err != nil {
+			items = append(items, batchItemOutcome{CollectionID: col.ID, Name: col.Name, Status: "failed", Error: err.Error()})
+			continue
+		}
+		updated++
+		items = append(items, batchItemOutcome{CollectionID: col.ID, Name: col.Name, Status: "ok"})
+	}
+	action := "collection.batch_resume"
+	if req.Paused {
+		action = "collection.batch_pause"
+	}
+	s.recordAudit(r, action, "collection", "", "", store.AuditOutcomeSuccess, map[string]any{
+		"total": len(ids), "updated": updated, "skipped": skipped,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"total":   len(ids),
+		"updated": updated,
+		"skipped": skipped,
+		"items":   items,
+	})
+}
+
+func (s *Server) handleBatchRetireCollections(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		CollectionIDs []string `json:"collectionIds"`
+		RetiredBy     string   `json:"retiredBy"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ids := dedupeIDs(req.CollectionIDs)
+	if len(ids) == 0 {
+		writeError(w, http.StatusBadRequest, "collectionIds is required")
+		return
+	}
+	cols, missing, ok := s.loadAndAuthorizeCollections(w, r, ids)
+	if !ok {
+		return
+	}
+	retiredBy := strings.TrimSpace(req.RetiredBy)
+	if retiredBy == "" {
+		if p := principalFromContext(r.Context()); p != nil {
+			retiredBy = p.Username
+		}
+	}
+	now := time.Now().UnixMilli()
+	var updated, skipped int
+	skipped += len(missing)
+	for _, col := range cols {
+		if col.RetiredAt > 0 {
+			skipped++
+			continue
+		}
+		if err := s.store.SetCollectionRetired(r.Context(), col.ID, now, retiredBy, now); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		updated++
+	}
+	s.recordAudit(r, "collection.batch_retire", "collection", "", "", store.AuditOutcomeSuccess, map[string]any{
+		"total": len(ids), "updated": updated, "skipped": skipped,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"total":   len(ids),
+		"updated": updated,
+		"skipped": skipped,
+	})
+}
+
+func (s *Server) handleBatchRestoreCollections(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		CollectionIDs []string `json:"collectionIds"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ids := dedupeIDs(req.CollectionIDs)
+	if len(ids) == 0 {
+		writeError(w, http.StatusBadRequest, "collectionIds is required")
+		return
+	}
+	cols, missing, ok := s.loadAndAuthorizeCollections(w, r, ids)
+	if !ok {
+		return
+	}
+	now := time.Now().UnixMilli()
+	var restored, skipped, failed int
+	skipped += len(missing)
+	items := make([]batchItemOutcome, 0, len(cols))
+	for _, col := range cols {
+		if col.RetiredAt == 0 {
+			skipped++
+			items = append(items, batchItemOutcome{CollectionID: col.ID, Name: col.Name, Status: "skipped", Error: "collection is not retired"})
+			continue
+		}
+		if col.TargetID != "" {
+			dst, _ := s.store.GetDataSource(r.Context(), col.TargetID)
+			if conflict, err := s.store.FindActiveCollectionByTargetSlot(r.Context(), col.TargetID, col.TargetSchema, col.TargetTable, isCaseInsensitiveTarget(dst)); err == nil && conflict != nil && conflict.ID != col.ID {
+				failed++
+				items = append(items, batchItemOutcome{
+					CollectionID: col.ID,
+					Name:         col.Name,
+					Status:       "failed",
+					Error:        fmt.Sprintf("target slot %s.%s occupied by %s", col.TargetSchema, col.TargetTable, conflict.Name),
+				})
+				continue
+			} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+				failed++
+				items = append(items, batchItemOutcome{CollectionID: col.ID, Name: col.Name, Status: "failed", Error: err.Error()})
+				continue
+			}
+		}
+		if err := s.store.SetCollectionRetired(r.Context(), col.ID, 0, "", now); err != nil {
+			failed++
+			items = append(items, batchItemOutcome{CollectionID: col.ID, Name: col.Name, Status: "failed", Error: err.Error()})
+			continue
+		}
+		restored++
+		items = append(items, batchItemOutcome{CollectionID: col.ID, Name: col.Name, Status: "ok"})
+	}
+	s.recordAudit(r, "collection.batch_restore", "collection", "", "", store.AuditOutcomeSuccess, map[string]any{
+		"total": len(ids), "restored": restored, "skipped": skipped, "failed": failed,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"total":    len(ids),
+		"restored": restored,
+		"skipped":  skipped,
+		"failed":   failed,
+		"items":    items,
 	})
 }

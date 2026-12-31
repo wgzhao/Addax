@@ -185,6 +185,12 @@ func (s *Server) registerRoutes() {
 	// Collection definitions & route lifecycle.
 	s.mux.HandleFunc("GET /api/v1/collections", s.handleListCollections)
 	s.mux.HandleFunc("POST /api/v1/collections", s.handleCreateCollection)
+	s.mux.HandleFunc("POST /api/v1/collections/batch-run", s.handleBatchRunCollections)
+	s.mux.HandleFunc("POST /api/v1/collections/batch-status", s.handleBatchUpdateCollectionStatus)
+	s.mux.HandleFunc("POST /api/v1/collections/batch-pause", s.handleBatchSetCollectionPaused)
+	s.mux.HandleFunc("POST /api/v1/collections/batch-retire", s.handleBatchRetireCollections)
+	s.mux.HandleFunc("POST /api/v1/collections/batch-restore", s.handleBatchRestoreCollections)
+	s.mux.HandleFunc("POST /api/v1/collections/schema/refresh-batch", s.handleBatchRefreshSchema)
 	s.mux.HandleFunc("POST /api/v1/collections/plans/preview", s.handlePreviewCollectionPlans)
 	s.mux.HandleFunc("POST /api/v1/collections/plans/commit", s.handleCommitCollectionPlans)
 	s.mux.HandleFunc("GET /api/v1/collections/{id}", s.handleGetCollection)

@@ -205,8 +205,37 @@ func (s *Server) handleSavePartitionBindings(w http.ResponseWriter, r *http.Requ
 
 // --- Schema Refresh, Contract Check & Managed DDL Evolution ---
 
+func (s *Server) refreshOneCollectionSchema(ctx context.Context, colID string) (*spi.TableMetadata, []store.ColumnMapping, []store.SchemaChange, error) {
+	col, src, dst, err := s.loadCollectionEndpoints(ctx, colID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	sourceMeta, err := s.describeTable(ctx, src, col.SourceSchema, col.SourceTable)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("describe source table: %w", err)
+	}
+	prevMappings, err := s.store.ListColumnMappings(ctx, col.ID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	now := time.Now().UnixMilli()
+	targetDialect := ResolveTargetDialect(dst)
+	updatedMappings, changes := DiffSourceSchema(col, prevMappings, sourceMeta, targetDialect, now)
+
+	if err := s.store.ReplaceColumnMappings(ctx, col.ID, updatedMappings); err != nil {
+		return nil, nil, nil, err
+	}
+	if len(changes) > 0 {
+		if err := s.store.InsertSchemaChanges(ctx, changes); err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	_ = s.store.ClearCollectionWaitSchema(ctx, col.ID, now)
+	return sourceMeta, updatedMappings, changes, nil
+}
+
 func (s *Server) handleRefreshCollectionSchema(w http.ResponseWriter, r *http.Request) {
-	col, src, dst, err := s.loadCollectionEndpoints(r.Context(), r.PathValue("id"))
+	col, _, _, err := s.loadCollectionEndpoints(r.Context(), r.PathValue("id"))
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "collection not found")
 		return
@@ -219,39 +248,113 @@ func (s *Server) handleRefreshCollectionSchema(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	sourceMeta, err := s.describeTable(r.Context(), src, col.SourceSchema, col.SourceTable)
+	sourceMeta, updatedMappings, changes, err := s.refreshOneCollectionSchema(r.Context(), col.ID)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("describe source table: %v", err))
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-
-	prevMappings, err := s.store.ListColumnMappings(r.Context(), col.ID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	now := time.Now().UnixMilli()
-	targetDialect := ResolveTargetDialect(dst)
-	updatedMappings, changes := DiffSourceSchema(col, prevMappings, sourceMeta, targetDialect, now)
-
-	if err := s.store.ReplaceColumnMappings(r.Context(), col.ID, updatedMappings); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if len(changes) > 0 {
-		if err := s.store.InsertSchemaChanges(r.Context(), changes); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-	}
-	_ = s.store.ClearCollectionWaitSchema(r.Context(), col.ID, now)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"collectionId": col.ID,
 		"sourceTable":  sourceMeta,
 		"mappings":     updatedMappings,
 		"changes":      changes,
+	})
+}
+
+func (s *Server) handleBatchRefreshSchema(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Mode          string   `json:"mode"` // need | all
+		CollectionIDs []string `json:"collectionIds"`
+	}
+	if r.Body != nil && r.ContentLength > 0 {
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode == "" {
+		mode = "need"
+	}
+	if mode != "need" && mode != "all" {
+		writeError(w, http.StatusBadRequest, "mode must be 'need' or 'all'")
+		return
+	}
+
+	ids := dedupeIDs(req.CollectionIDs)
+	var targets []*store.Collection
+	var skipped int
+	type refreshItemResult struct {
+		CollectionID string `json:"collectionId"`
+		Name         string `json:"name,omitempty"`
+		Status       string `json:"status"` // refreshed | changed | skipped | failed
+		Changes      int    `json:"changes,omitempty"`
+		Error        string `json:"error,omitempty"`
+	}
+	items := []refreshItemResult{}
+
+	if len(ids) > 0 {
+		cols, missing, ok := s.loadAndAuthorizeCollections(w, r, ids)
+		if !ok {
+			return
+		}
+		skipped += len(missing)
+		for _, id := range missing {
+			items = append(items, refreshItemResult{CollectionID: id, Status: "skipped", Error: "collection not found"})
+		}
+		targets = cols
+	} else {
+		if !s.requireAdmin(w, r) {
+			return
+		}
+		filter := store.CollectionFilter{Scope: store.ScopeActive}
+		if mode == "need" {
+			filter.Status = store.CollectionStatusWaitSchema
+		}
+		list, err := s.store.ListCollections(r.Context(), filter)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		targets = make([]*store.Collection, len(list))
+		for i := range list {
+			targets[i] = &list[i]
+		}
+	}
+
+	var refreshed, changed, failed int
+	for _, col := range targets {
+		if col.RetiredAt > 0 {
+			skipped++
+			items = append(items, refreshItemResult{CollectionID: col.ID, Name: col.Name, Status: "skipped", Error: "collection is retired"})
+			continue
+		}
+		_, _, changes, err := s.refreshOneCollectionSchema(r.Context(), col.ID)
+		if err != nil {
+			failed++
+			items = append(items, refreshItemResult{CollectionID: col.ID, Name: col.Name, Status: "failed", Error: err.Error()})
+			continue
+		}
+		refreshed++
+		st := "refreshed"
+		if len(changes) > 0 {
+			changed++
+			st = "changed"
+		}
+		items = append(items, refreshItemResult{CollectionID: col.ID, Name: col.Name, Status: st, Changes: len(changes)})
+	}
+	s.recordAudit(r, "collection.batch_schema_refresh", "collection", "", "", store.AuditOutcomeSuccess, map[string]any{
+		"mode": mode, "total": len(targets), "refreshed": refreshed, "changed": changed, "failed": failed, "skipped": skipped,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"mode":      mode,
+		"total":     len(targets),
+		"refreshed": refreshed,
+		"changed":   changed,
+		"failed":    failed,
+		"skipped":   skipped,
+		"items":     items,
 	})
 }
 
