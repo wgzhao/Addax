@@ -77,8 +77,8 @@ export function AppLayout() {
     items: g.items.filter(it => !it.adminOnly || isAdmin),
   })).filter(g => g.items.length > 0);
 
-  const handleLogout = () => {
-    logout();
+  const handleLogout = async () => {
+    await logout();
     navigate('/login', { replace: true });
   };
 

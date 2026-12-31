@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net"
@@ -12,34 +13,231 @@ import (
 	"github.com/wgzhao/addax/internal/server/store"
 )
 
-// serveWithAuth wraps the router with optional JWT authentication, RBAC role
-// checks, and source-level OPERATE authorization when AuthEnabled is true.
-func (s *Server) serveWithAuth(w http.ResponseWriter, r *http.Request) {
-	token := extractBearerToken(r)
-	if token != "" && s.jwt != nil {
-		if claims, err := s.jwt.Verify(token); err == nil {
-			p := &Principal{
-				UserID:   claims.Subject,
-				Username: claims.Username,
-				Role:     claims.Role,
+const (
+	errCodePasswordChangeRequired = "PASSWORD_CHANGE_REQUIRED"
+	passwordChangeAuditThrottleMs = 60_000
+	maxPasswordChangeThrottleSize = 10_000
+)
+
+func (s *Server) loadRevokedTokens(ctx context.Context) {
+	nowSec := time.Now().Unix()
+	tokens, err := s.store.ListActiveRevokedTokens(ctx, nowSec)
+	if err != nil {
+		s.logf("WARN: failed to load revoked tokens: %v", err)
+		return
+	}
+	s.revokedMu.Lock()
+	for jti, exp := range tokens {
+		s.revokedTokens[jti] = exp
+	}
+	s.revokedMu.Unlock()
+	if removed, err := s.store.CleanupExpiredRevokedTokens(ctx, nowSec); err == nil && removed > 0 {
+		s.logf("INFO: cleaned up %d expired revoked token entries on startup", removed)
+	}
+}
+
+func (s *Server) isTokenRevoked(jti string) bool {
+	if jti == "" {
+		return false
+	}
+	nowSec := time.Now().Unix()
+	s.revokedMu.RLock()
+	exp, ok := s.revokedTokens[jti]
+	s.revokedMu.RUnlock()
+	if !ok {
+		return false
+	}
+	if exp < nowSec {
+		s.revokedMu.Lock()
+		delete(s.revokedTokens, jti)
+		s.revokedMu.Unlock()
+		return false
+	}
+	return true
+}
+
+func (s *Server) revokeToken(ctx context.Context, jti string, expiresAtSec int64) error {
+	if jti == "" {
+		return nil
+	}
+	now := time.Now()
+	nowSec := now.Unix()
+	if expiresAtSec <= 0 {
+		expiresAtSec = now.Add(24 * time.Hour).Unix()
+	}
+	if err := s.store.RevokeToken(ctx, jti, expiresAtSec, now.UnixMilli()); err != nil {
+		return err
+	}
+	s.revokedMu.Lock()
+	s.revokedTokens[jti] = expiresAtSec
+	if len(s.revokedTokens) > 1024 {
+		for id, exp := range s.revokedTokens {
+			if exp < nowSec {
+				delete(s.revokedTokens, id)
 			}
-			r = r.WithContext(withPrincipal(r.Context(), p))
 		}
 	}
+	s.revokedMu.Unlock()
+	// Opportunistically purge expired rows without blocking logout on cleanup failure.
+	if _, err := s.store.CleanupExpiredRevokedTokens(ctx, nowSec); err != nil {
+		s.logf("WARN: failed to prune expired revoked tokens: %v", err)
+	}
+	return nil
+}
 
+func (s *Server) shouldLogPasswordChangeDenied(userID string) bool {
+	now := time.Now().UnixMilli()
+	s.deniedAuditMu.Lock()
+	defer s.deniedAuditMu.Unlock()
+	if len(s.deniedAuditLast) > maxPasswordChangeThrottleSize {
+		for id, last := range s.deniedAuditLast {
+			if now-last >= passwordChangeAuditThrottleMs {
+				delete(s.deniedAuditLast, id)
+			}
+		}
+	}
+	if last, ok := s.deniedAuditLast[userID]; ok && now-last < passwordChangeAuditThrottleMs {
+		return false
+	}
+	s.deniedAuditLast[userID] = now
+	return true
+}
+
+func normalizeAuthPath(raw string) string {
+	p := raw
+	for len(p) > 1 && strings.HasSuffix(p, "/") {
+		p = strings.TrimSuffix(p, "/")
+	}
+	return p
+}
+
+func isAllowedDuringPasswordChange(r *http.Request) bool {
+	if r.Method == http.MethodOptions {
+		return true
+	}
+	path := normalizeAuthPath(r.URL.Path)
+	if r.Method == http.MethodGet && (path == "/api/v1/health" || path == "/api/v1/auth/me") {
+		return true
+	}
+	if r.Method == http.MethodPost && (path == "/api/v1/auth/login" || path == "/api/v1/auth/logout" || path == "/api/v1/auth/change-password") {
+		return true
+	}
+	return false
+}
+
+// serveWithAuth wraps the router with optional JWT authentication, live user
+// state/revocation checks, forced password rotation enforcement, and RBAC checks
+// when AuthEnabled is true.
+func (s *Server) serveWithAuth(w http.ResponseWriter, r *http.Request) {
 	if !s.opts.AuthEnabled || !strings.HasPrefix(r.URL.Path, "/api/") {
 		s.mux.ServeHTTP(w, r)
 		return
 	}
 
-	if r.URL.Path == "/api/v1/health" || r.URL.Path == "/api/v1/auth/login" || r.URL.Path == "/api/v1/auth/me" {
+	normPath := normalizeAuthPath(r.URL.Path)
+	// Health check and login must never be blocked by a stale or revoked bearer token.
+	if normPath == "/api/v1/health" || normPath == "/api/v1/auth/login" {
 		s.mux.ServeHTTP(w, r)
 		return
 	}
 
-	p := principalFromContext(r.Context())
-	if p == nil {
+	isSoftAuthPath := normPath == "/api/v1/auth/me" || normPath == "/api/v1/auth/logout"
+	token := extractBearerToken(r)
+	if token == "" {
+		if isSoftAuthPath {
+			s.mux.ServeHTTP(w, r)
+			return
+		}
 		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+
+	if s.jwt == nil {
+		if isSoftAuthPath {
+			s.mux.ServeHTTP(w, r)
+			return
+		}
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+
+	claims, err := s.jwt.Verify(token)
+	if err != nil {
+		s.logf("WARN: rejected JWT for %s %s: %v", r.Method, r.URL.Path, err)
+		if isSoftAuthPath {
+			s.mux.ServeHTTP(w, r)
+			return
+		}
+		writeError(w, http.StatusUnauthorized, "invalid or expired token")
+		return
+	}
+
+	if s.isTokenRevoked(claims.ID) {
+		s.logf("WARN: rejected revoked JWT user=%s path=%s", claims.Username, r.URL.Path)
+		if isSoftAuthPath {
+			s.mux.ServeHTTP(w, r)
+			return
+		}
+		writeError(w, http.StatusUnauthorized, "login session has been revoked, please sign in again")
+		return
+	}
+
+	u, err := s.store.GetUser(r.Context(), claims.Subject)
+	if errors.Is(err, store.ErrNotFound) {
+		s.logf("WARN: rejected JWT for deleted user id=%s path=%s", claims.Subject, r.URL.Path)
+		if isSoftAuthPath {
+			s.mux.ServeHTTP(w, r)
+			return
+		}
+		writeError(w, http.StatusUnauthorized, "account not found")
+		return
+	}
+	if err != nil {
+		s.logf("ERROR: failed to load user state for %s: %v", claims.Subject, err)
+		writeError(w, http.StatusInternalServerError, "failed to verify authentication state")
+		return
+	}
+	if !u.Enabled {
+		s.logf("WARN: rejected JWT for disabled user=%s path=%s", u.Username, r.URL.Path)
+		if isSoftAuthPath {
+			s.mux.ServeHTTP(w, r)
+			return
+		}
+		writeError(w, http.StatusUnauthorized, "account has been disabled")
+		return
+	}
+	if claims.AuthVersion != u.AuthVersion {
+		s.logf("WARN: rejected stale JWT user=%s tokenVersion=%d currentVersion=%d path=%s", u.Username, claims.AuthVersion, u.AuthVersion, r.URL.Path)
+		if isSoftAuthPath {
+			s.mux.ServeHTTP(w, r)
+			return
+		}
+		writeError(w, http.StatusUnauthorized, "login session expired, please sign in again")
+		return
+	}
+
+	p := &Principal{
+		UserID:             u.ID,
+		Username:           u.Username,
+		Role:               u.Role,
+		TokenID:            claims.ID,
+		TokenExpires:       claims.Expires,
+		AuthVersion:        u.AuthVersion,
+		MustChangePassword: u.MustChangePassword,
+	}
+	r = r.WithContext(withPrincipal(r.Context(), p))
+
+	if p.MustChangePassword && !isAllowedDuringPasswordChange(r) {
+		if s.shouldLogPasswordChangeDenied(p.UserID) {
+			s.recordAudit(r, "auth.password_change_required", "api", r.URL.Path, "", store.AuditOutcomeDenied, map[string]any{
+				"method": r.Method,
+				"path":   r.URL.Path,
+			})
+		}
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error":     "password change required before accessing business APIs",
+			"errorCode": errCodePasswordChangeRequired,
+		})
 		return
 	}
 
@@ -150,19 +348,37 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	username := strings.TrimSpace(body.Username)
 	u, err := s.store.GetUserByUsername(r.Context(), username)
 	if errors.Is(err, store.ErrNotFound) || err != nil || !u.Enabled || !VerifyPassword(u.PasswordHash, body.Password) {
+		s.logf("WARN: login failed for user=%q", username)
 		s.recordAudit(r, "auth.login", "user", username, "", store.AuditOutcomeFailed, map[string]any{"username": username})
 		writeError(w, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
 
-	token, exp, err := s.jwt.Sign(u.ID, u.Username, u.Role)
+	now := time.Now().UnixMilli()
+	// Catch migrated or pre-seeded accounts still carrying a built-in default
+	// password even when must_change_password was not flagged in advance.
+	if !u.MustChangePassword && IsDefaultPassword(u.Username, body.Password) {
+		if err := s.store.SetUserMustChangePassword(r.Context(), u.ID, true, now); err != nil {
+			s.logf("ERROR: failed to flag mustChangePassword for user=%q: %v", u.Username, err)
+			writeError(w, http.StatusInternalServerError, "failed to update account security state")
+			return
+		}
+		u.MustChangePassword = true
+		u.UpdatedAt = now
+		s.logf("WARN: user=%q logged in with a default password; flagging mustChangePassword=true", u.Username)
+	}
+
+	token, exp, err := s.jwt.SignWithVersion(u.ID, u.Username, u.Role, u.AuthVersion)
 	if err != nil {
+		s.logf("ERROR: failed to sign JWT for user=%q: %v", u.Username, err)
 		writeError(w, http.StatusInternalServerError, "failed to sign token")
 		return
 	}
 
-	u.LastLoginAt = time.Now().UnixMilli()
-	_ = s.store.UpdateUser(r.Context(), u)
+	u.LastLoginAt = now
+	if err := s.store.MarkUserLastLogin(r.Context(), u.ID, now); err != nil {
+		s.logf("WARN: failed to record last_login_at for user=%q: %v", u.Username, err)
+	}
 
 	grants, _ := s.store.ListSourceGrants(r.Context(), u.ID)
 	grantSourceIDs := make([]string, 0, len(grants))
@@ -171,18 +387,40 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	r = r.WithContext(withPrincipal(r.Context(), &Principal{
-		UserID:   u.ID,
-		Username: u.Username,
-		Role:     u.Role,
+		UserID:             u.ID,
+		Username:           u.Username,
+		Role:               u.Role,
+		AuthVersion:        u.AuthVersion,
+		MustChangePassword: u.MustChangePassword,
 	}))
-	s.recordAudit(r, "auth.login", "user", u.ID, "", store.AuditOutcomeSuccess, nil)
+	s.recordAudit(r, "auth.login", "user", u.ID, "", store.AuditOutcomeSuccess, map[string]any{
+		"mustChangePassword": u.MustChangePassword,
+	})
+	s.logf("INFO: user=%q logged in role=%s mustChangePassword=%v", u.Username, u.Role, u.MustChangePassword)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"token":          token,
-		"expiresAt":      exp,
-		"user":           u,
-		"operateSources": grantSourceIDs,
+		"token":              token,
+		"expiresAt":          exp,
+		"user":               u,
+		"operateSources":     grantSourceIDs,
+		"mustChangePassword": u.MustChangePassword,
 	})
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
+	if p != nil {
+		if p.TokenID != "" {
+			if err := s.revokeToken(r.Context(), p.TokenID, p.TokenExpires); err != nil {
+				s.logf("ERROR: failed to revoke token on logout user=%q: %v", p.Username, err)
+				writeError(w, http.StatusInternalServerError, "failed to revoke session token")
+				return
+			}
+		}
+		s.recordAudit(r, "auth.logout", "user", p.UserID, "", store.AuditOutcomeSuccess, nil)
+		s.logf("INFO: user=%q logged out (token revoked=%v)", p.Username, p.TokenID != "")
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"loggedOut": true})
 }
 
 func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
@@ -205,10 +443,11 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 		grantSourceIDs = append(grantSourceIDs, g.SourceID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"authEnabled":    s.opts.AuthEnabled,
-		"authenticated":  true,
-		"user":           u,
-		"operateSources": grantSourceIDs,
+		"authEnabled":        s.opts.AuthEnabled,
+		"authenticated":      true,
+		"user":               u,
+		"operateSources":     grantSourceIDs,
+		"mustChangePassword": u.MustChangePassword,
 	})
 }
 
@@ -232,7 +471,17 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !VerifyPassword(u.PasswordHash, body.OldPassword) {
+		s.logf("WARN: password change rejected for user=%q: current password incorrect", u.Username)
+		s.recordAudit(r, "auth.change_password", "user", u.ID, "", store.AuditOutcomeFailed, map[string]any{"reason": "current_password_incorrect"})
 		writeError(w, http.StatusBadRequest, "current password is incorrect")
+		return
+	}
+	if body.NewPassword == body.OldPassword {
+		writeError(w, http.StatusBadRequest, "new password must be different from current password")
+		return
+	}
+	if IsAnyDefaultPassword(body.NewPassword) {
+		writeError(w, http.StatusBadRequest, "new password must not be a default system password")
 		return
 	}
 	hash, err := HashPassword(body.NewPassword)
@@ -241,15 +490,36 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UnixMilli()
-	u.PasswordHash = hash
-	u.PasswordChangedAt = now
-	u.UpdatedAt = now
-	if err := s.store.UpdateUser(r.Context(), u); err != nil {
+	nextVersion, err := s.store.RotateUserPassword(r.Context(), u.ID, hash, now, false)
+	if err != nil {
+		s.logf("ERROR: failed to rotate password for user=%q: %v", u.Username, err)
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.recordAudit(r, "auth.change_password", "user", u.ID, "", store.AuditOutcomeSuccess, nil)
-	writeJSON(w, http.StatusOK, map[string]any{"updated": true})
+	u.PasswordHash = hash
+	u.PasswordChangedAt = now
+	u.MustChangePassword = false
+	u.AuthVersion = nextVersion
+	u.UpdatedAt = now
+
+	nextToken, exp, err := s.jwt.SignWithVersion(u.ID, u.Username, u.Role, nextVersion)
+	if err != nil {
+		s.logf("ERROR: password rotated for user=%q but failed to issue new token: %v", u.Username, err)
+		writeError(w, http.StatusInternalServerError, "password updated but failed to issue new token")
+		return
+	}
+
+	s.recordAudit(r, "auth.change_password", "user", u.ID, "", store.AuditOutcomeSuccess, map[string]any{
+		"authVersion": nextVersion,
+	})
+	s.logf("INFO: password rotated for user=%q authVersion=%d", u.Username, nextVersion)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"updated":            true,
+		"token":              nextToken,
+		"expiresAt":          exp,
+		"mustChangePassword": false,
+		"user":               u,
+	})
 }
 
 func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
@@ -355,25 +625,45 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		enabled = *body.Enabled
 	}
 	now := time.Now().UnixMilli()
+	mustChange := IsDefaultPassword(username, body.Password)
 	u := &store.User{
-		ID:                "usr-" + randomHex(6),
-		Username:          username,
-		PasswordHash:      hash,
-		Role:              role,
-		DisplayName:       strings.TrimSpace(body.DisplayName),
-		Email:             strings.TrimSpace(body.Email),
-		Remark:            strings.TrimSpace(body.Remark),
-		Enabled:           enabled,
-		CreatedAt:         now,
-		UpdatedAt:         now,
-		PasswordChangedAt: now,
+		ID:                 "usr-" + randomHex(6),
+		Username:           username,
+		PasswordHash:       hash,
+		Role:               role,
+		DisplayName:        strings.TrimSpace(body.DisplayName),
+		Email:              strings.TrimSpace(body.Email),
+		Remark:             strings.TrimSpace(body.Remark),
+		Enabled:            enabled,
+		MustChangePassword: mustChange,
+		CreatedAt:          now,
+		UpdatedAt:          now,
+		PasswordChangedAt:  now,
 	}
 	if err := s.store.CreateUser(r.Context(), u); err != nil {
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
-	s.recordAudit(r, "user.create", "user", u.ID, "", store.AuditOutcomeSuccess, map[string]any{"username": u.Username, "role": u.Role})
+	s.recordAudit(r, "user.create", "user", u.ID, "", store.AuditOutcomeSuccess, map[string]any{
+		"username":           u.Username,
+		"role":               u.Role,
+		"mustChangePassword": u.MustChangePassword,
+	})
+	s.logf("INFO: created user=%q role=%s enabled=%v mustChangePassword=%v", u.Username, u.Role, u.Enabled, u.MustChangePassword)
 	writeJSON(w, http.StatusCreated, u)
+}
+
+func (s *Server) ensureNotLastEnabledAdmin(r *http.Request, targetUserID string) (bool, error) {
+	users, err := s.store.ListUsers(r.Context())
+	if err != nil {
+		return false, err
+	}
+	for _, item := range users {
+		if item.ID != targetUserID && item.Role == store.RoleAdmin && item.Enabled {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
@@ -401,11 +691,25 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	prevRole := u.Role
+	prevEnabled := u.Enabled
 	if strings.TrimSpace(body.Role) != "" {
 		role := strings.ToLower(strings.TrimSpace(body.Role))
 		if !ValidRole(role) {
 			writeError(w, http.StatusBadRequest, "role must be admin, user, or guest")
 			return
+		}
+		if prevRole == store.RoleAdmin && prevEnabled && role != store.RoleAdmin {
+			ok, err := s.ensureNotLastEnabledAdmin(r, u.ID)
+			if err != nil {
+				s.logf("ERROR: failed to check enabled admins while updating user=%q: %v", u.Username, err)
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			if !ok {
+				writeError(w, http.StatusBadRequest, "cannot demote the last enabled admin account")
+				return
+			}
 		}
 		u.Role = role
 	}
@@ -419,6 +723,24 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		u.Remark = strings.TrimSpace(body.Remark)
 	}
 	if body.Enabled != nil {
+		if !*body.Enabled {
+			if p := principalFromContext(r.Context()); p != nil && p.UserID == u.ID {
+				writeError(w, http.StatusBadRequest, "cannot disable currently authenticated user")
+				return
+			}
+			if prevRole == store.RoleAdmin && prevEnabled {
+				ok, err := s.ensureNotLastEnabledAdmin(r, u.ID)
+				if err != nil {
+					s.logf("ERROR: failed to check enabled admins while disabling user=%q: %v", u.Username, err)
+					writeError(w, http.StatusInternalServerError, err.Error())
+					return
+				}
+				if !ok {
+					writeError(w, http.StatusBadRequest, "cannot disable the last enabled admin account")
+					return
+				}
+			}
+		}
 		u.Enabled = *body.Enabled
 	}
 	u.UpdatedAt = time.Now().UnixMilli()
@@ -426,7 +748,22 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.recordAudit(r, "user.update", "user", u.ID, "", store.AuditOutcomeSuccess, map[string]any{"role": u.Role, "enabled": u.Enabled})
+	sessionRevoked := prevRole != u.Role || prevEnabled != u.Enabled
+	if sessionRevoked {
+		nextVersion, err := s.store.BumpUserAuthVersion(r.Context(), u.ID)
+		if err != nil {
+			s.logf("ERROR: updated user=%q but failed to revoke existing sessions: %v", u.Username, err)
+			writeError(w, http.StatusInternalServerError, "user updated but failed to revoke existing sessions")
+			return
+		}
+		u.AuthVersion = nextVersion
+	}
+	s.recordAudit(r, "user.update", "user", u.ID, "", store.AuditOutcomeSuccess, map[string]any{
+		"role":           u.Role,
+		"enabled":        u.Enabled,
+		"sessionRevoked": sessionRevoked,
+	})
+	s.logf("INFO: updated user=%q role=%s enabled=%v sessionRevoked=%v", u.Username, u.Role, u.Enabled, sessionRevoked)
 	writeJSON(w, http.StatusOK, u)
 }
 
@@ -444,7 +781,8 @@ func (s *Server) handleResetUserPassword(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var body struct {
-		NewPassword string `json:"newPassword"`
+		NewPassword        string `json:"newPassword"`
+		MustChangePassword *bool  `json:"mustChangePassword"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -455,16 +793,26 @@ func (s *Server) handleResetUserPassword(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	mustChange := IsDefaultPassword(u.Username, body.NewPassword)
+	if body.MustChangePassword != nil && *body.MustChangePassword {
+		mustChange = true
+	}
 	now := time.Now().UnixMilli()
-	u.PasswordHash = hash
-	u.PasswordChangedAt = now
-	u.UpdatedAt = now
-	if err := s.store.UpdateUser(r.Context(), u); err != nil {
+	nextVersion, err := s.store.RotateUserPassword(r.Context(), u.ID, hash, now, mustChange)
+	if err != nil {
+		s.logf("ERROR: failed to reset password for user=%q: %v", u.Username, err)
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.recordAudit(r, "user.reset_password", "user", u.ID, "", store.AuditOutcomeSuccess, nil)
-	writeJSON(w, http.StatusOK, map[string]any{"reset": true})
+	s.recordAudit(r, "user.reset_password", "user", u.ID, "", store.AuditOutcomeSuccess, map[string]any{
+		"mustChangePassword": mustChange,
+		"authVersion":        nextVersion,
+	})
+	s.logf("INFO: reset password for user=%q mustChangePassword=%v authVersion=%d", u.Username, mustChange, nextVersion)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"reset":              true,
+		"mustChangePassword": mustChange,
+	})
 }
 
 func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {

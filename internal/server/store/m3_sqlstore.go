@@ -122,11 +122,20 @@ func (s *sqlStore) migrateM3() error {
 			email TEXT NOT NULL DEFAULT '',
 			remark TEXT NOT NULL DEFAULT '',
 			enabled INTEGER NOT NULL DEFAULT 1,
+			auth_version INTEGER NOT NULL DEFAULT 0,
+			must_change_password INTEGER NOT NULL DEFAULT 0,
 			created_at BIGINT NOT NULL,
 			updated_at BIGINT NOT NULL,
 			last_login_at BIGINT NOT NULL DEFAULT 0,
 			password_changed_at BIGINT NOT NULL DEFAULT 0
 		);`,
+
+		`CREATE TABLE IF NOT EXISTS revoked_tokens (
+			jti TEXT PRIMARY KEY,
+			expires_at BIGINT NOT NULL,
+			revoked_at BIGINT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_revoked_tokens_expires ON revoked_tokens(expires_at);`,
 
 		`CREATE TABLE IF NOT EXISTS source_grants (
 			user_id TEXT NOT NULL,
@@ -157,6 +166,26 @@ func (s *sqlStore) migrateM3() error {
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return fmt.Errorf("migrate M3 schema: %w", err)
+		}
+	}
+
+	userAlterCols := []struct {
+		col string
+		def string
+	}{
+		{"auth_version", "INTEGER NOT NULL DEFAULT 0"},
+		{"must_change_password", "INTEGER NOT NULL DEFAULT 0"},
+	}
+	for _, ac := range userAlterCols {
+		has, err := s.hasColumn("users", ac.col)
+		if err != nil {
+			return fmt.Errorf("check column users.%s: %w", ac.col, err)
+		}
+		if !has {
+			q := fmt.Sprintf("ALTER TABLE users ADD COLUMN %s %s", ac.col, ac.def)
+			if _, err := s.db.Exec(q); err != nil {
+				return fmt.Errorf("add column users.%s: %w", ac.col, err)
+			}
 		}
 	}
 	return nil
@@ -875,6 +904,7 @@ func (s *sqlStore) CountUsers(ctx context.Context) (int64, error) {
 func (s *sqlStore) ListUsers(ctx context.Context) ([]User, error) {
 	rows, err := s.query(ctx, `
 		SELECT id, username, password_hash, role, display_name, email, remark, enabled,
+		       auth_version, must_change_password,
 		       created_at, updated_at, last_login_at, password_changed_at
 		FROM users
 		ORDER BY username ASC
@@ -897,6 +927,7 @@ func (s *sqlStore) ListUsers(ctx context.Context) ([]User, error) {
 func (s *sqlStore) GetUser(ctx context.Context, id string) (*User, error) {
 	row := s.queryRow(ctx, `
 		SELECT id, username, password_hash, role, display_name, email, remark, enabled,
+		       auth_version, must_change_password,
 		       created_at, updated_at, last_login_at, password_changed_at
 		FROM users WHERE id = ?
 	`, id)
@@ -910,6 +941,7 @@ func (s *sqlStore) GetUser(ctx context.Context, id string) (*User, error) {
 func (s *sqlStore) GetUserByUsername(ctx context.Context, username string) (*User, error) {
 	row := s.queryRow(ctx, `
 		SELECT id, username, password_hash, role, display_name, email, remark, enabled,
+		       auth_version, must_change_password,
 		       created_at, updated_at, last_login_at, password_changed_at
 		FROM users WHERE username = ?
 	`, username)
@@ -924,21 +956,26 @@ func (s *sqlStore) CreateUser(ctx context.Context, u *User) error {
 	_, err := s.exec(ctx, `
 		INSERT INTO users (
 			id, username, password_hash, role, display_name, email, remark, enabled,
+			auth_version, must_change_password,
 			created_at, updated_at, last_login_at, password_changed_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, u.ID, u.Username, u.PasswordHash, u.Role, u.DisplayName, u.Email, u.Remark,
-		boolToInt(u.Enabled), u.CreatedAt, u.UpdatedAt, u.LastLoginAt, u.PasswordChangedAt)
+		boolToInt(u.Enabled), u.AuthVersion, boolToInt(u.MustChangePassword),
+		u.CreatedAt, u.UpdatedAt, u.LastLoginAt, u.PasswordChangedAt)
 	return err
 }
 
 func (s *sqlStore) UpdateUser(ctx context.Context, u *User) error {
+	// Intentionally updates only profile/role/enabled fields so concurrent
+	// password rotations, must_change_password flags, login timestamps, or
+	// auth_version bumps cannot be rolled back by stale structs.
 	res, err := s.exec(ctx, `
 		UPDATE users
-		SET password_hash = ?, role = ?, display_name = ?, email = ?, remark = ?,
-		    enabled = ?, updated_at = ?, last_login_at = ?, password_changed_at = ?
+		SET role = ?, display_name = ?, email = ?, remark = ?,
+		    enabled = ?, updated_at = ?
 		WHERE id = ?
-	`, u.PasswordHash, u.Role, u.DisplayName, u.Email, u.Remark,
-		boolToInt(u.Enabled), u.UpdatedAt, u.LastLoginAt, u.PasswordChangedAt, u.ID)
+	`, u.Role, u.DisplayName, u.Email, u.Remark,
+		boolToInt(u.Enabled), u.UpdatedAt, u.ID)
 	if err != nil {
 		return err
 	}
@@ -947,6 +984,130 @@ func (s *sqlStore) UpdateUser(ctx context.Context, u *User) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+func (s *sqlStore) MarkUserLastLogin(ctx context.Context, id string, lastLoginAtMs int64) error {
+	res, err := s.exec(ctx, `
+		UPDATE users SET last_login_at = ? WHERE id = ?
+	`, lastLoginAtMs, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *sqlStore) SetUserMustChangePassword(ctx context.Context, id string, required bool, updatedAtMs int64) error {
+	res, err := s.exec(ctx, `
+		UPDATE users SET must_change_password = ?, updated_at = ? WHERE id = ?
+	`, boolToInt(required), updatedAtMs, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *sqlStore) RotateUserPassword(ctx context.Context, id, passwordHash string, changedAtMs int64, mustChange bool) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, s.rebind(`
+		UPDATE users
+		SET password_hash = ?, password_changed_at = ?, must_change_password = ?,
+		    updated_at = ?, auth_version = auth_version + 1
+		WHERE id = ?
+	`), passwordHash, changedAtMs, boolToInt(mustChange), changedAtMs, id)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return 0, ErrNotFound
+	}
+	var nextVersion int
+	if err := tx.QueryRowContext(ctx, s.rebind(`SELECT auth_version FROM users WHERE id = ?`), id).Scan(&nextVersion); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return nextVersion, nil
+}
+
+func (s *sqlStore) BumpUserAuthVersion(ctx context.Context, id string) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, s.rebind(`
+		UPDATE users SET auth_version = auth_version + 1 WHERE id = ?
+	`), id)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return 0, ErrNotFound
+	}
+	var nextVersion int
+	if err := tx.QueryRowContext(ctx, s.rebind(`SELECT auth_version FROM users WHERE id = ?`), id).Scan(&nextVersion); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return nextVersion, nil
+}
+
+func (s *sqlStore) RevokeToken(ctx context.Context, jti string, expiresAtSec, revokedAtMs int64) error {
+	jti = strings.TrimSpace(jti)
+	if jti == "" {
+		return nil
+	}
+	_, err := s.exec(ctx, `
+		INSERT INTO revoked_tokens (jti, expires_at, revoked_at)
+		VALUES (?, ?, ?)
+		ON CONFLICT (jti) DO UPDATE SET expires_at = excluded.expires_at, revoked_at = excluded.revoked_at
+	`, jti, expiresAtSec, revokedAtMs)
+	return err
+}
+
+func (s *sqlStore) ListActiveRevokedTokens(ctx context.Context, nowSec int64) (map[string]int64, error) {
+	rows, err := s.query(ctx, `
+		SELECT jti, expires_at FROM revoked_tokens WHERE expires_at >= ?
+	`, nowSec)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]int64)
+	for rows.Next() {
+		var jti string
+		var exp int64
+		if err := rows.Scan(&jti, &exp); err != nil {
+			return nil, err
+		}
+		out[jti] = exp
+	}
+	return out, rows.Err()
+}
+
+func (s *sqlStore) CleanupExpiredRevokedTokens(ctx context.Context, nowSec int64) (int64, error) {
+	res, err := s.exec(ctx, `DELETE FROM revoked_tokens WHERE expires_at < ?`, nowSec)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 func (s *sqlStore) DeleteUser(ctx context.Context, id string) error {
@@ -972,13 +1133,16 @@ func (s *sqlStore) DeleteUser(ctx context.Context, id string) error {
 func scanUser(r rowScanner) (*User, error) {
 	var u User
 	var enabledInt int
+	var mustChangeInt int
 	if err := r.Scan(
 		&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.DisplayName, &u.Email, &u.Remark,
-		&enabledInt, &u.CreatedAt, &u.UpdatedAt, &u.LastLoginAt, &u.PasswordChangedAt,
+		&enabledInt, &u.AuthVersion, &mustChangeInt,
+		&u.CreatedAt, &u.UpdatedAt, &u.LastLoginAt, &u.PasswordChangedAt,
 	); err != nil {
 		return nil, err
 	}
 	u.Enabled = enabledInt != 0
+	u.MustChangePassword = mustChangeInt != 0
 	return &u, nil
 }
 

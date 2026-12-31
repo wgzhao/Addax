@@ -20,11 +20,13 @@ import (
 
 // JWTClaims is the JWT payload signed with HS256 for authenticated API requests.
 type JWTClaims struct {
-	Subject  string `json:"sub"`
-	Username string `json:"username"`
-	Role     string `json:"role"`
-	IssuedAt int64  `json:"iat"`
-	Expires  int64  `json:"exp"`
+	ID          string `json:"jti,omitempty"`
+	Subject     string `json:"sub"`
+	Username    string `json:"username"`
+	Role        string `json:"role"`
+	AuthVersion int    `json:"av"`
+	IssuedAt    int64  `json:"iat"`
+	Expires     int64  `json:"exp"`
 }
 
 // JWTManager signs and verifies HS256 JSON Web Tokens without third-party
@@ -53,17 +55,27 @@ func NewJWTManager(secret string, ttl time.Duration) *JWTManager {
 
 var jwtHeaderB64 = base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
 
-// Sign generates a compact HS256 JWT token and returns the token and expiration
-// timestamp (Unix seconds).
+// Sign generates a compact HS256 JWT token with authVersion 0 and returns the
+// token and expiration timestamp (Unix seconds).
 func (m *JWTManager) Sign(userID, username, role string) (string, int64, error) {
+	return m.SignWithVersion(userID, username, role, 0)
+}
+
+// SignWithVersion generates a compact HS256 JWT token bound to authVersion and
+// carrying a unique jti so logout and account mutations can revoke it.
+func (m *JWTManager) SignWithVersion(userID, username, role string, authVersion int) (string, int64, error) {
 	now := time.Now()
 	exp := now.Add(m.ttl).Unix()
+	var jtiBytes [16]byte
+	_, _ = rand.Read(jtiBytes[:])
 	claims := JWTClaims{
-		Subject:  userID,
-		Username: username,
-		Role:     role,
-		IssuedAt: now.Unix(),
-		Expires:  exp,
+		ID:          hex.EncodeToString(jtiBytes[:]),
+		Subject:     userID,
+		Username:    username,
+		Role:        role,
+		AuthVersion: authVersion,
+		IssuedAt:    now.Unix(),
+		Expires:     exp,
 	}
 	payloadBytes, err := json.Marshal(claims)
 	if err != nil {
@@ -149,11 +161,46 @@ func VerifyPassword(storedHash, plain string) bool {
 
 type principalCtxKey struct{}
 
+// defaultPasswords lists built-in seeded credentials aligned with addax-admin's
+// DefaultPasswordPolicy that must be rotated before accessing business APIs.
+var defaultPasswords = map[string]string{
+	"admin": "admin123",
+	"user":  "user123",
+}
+
+// IsDefaultPassword reports whether rawPassword matches the built-in default
+// credential for username.
+func IsDefaultPassword(username, rawPassword string) bool {
+	if rawPassword == "" {
+		return false
+	}
+	def, ok := defaultPasswords[strings.TrimSpace(username)]
+	return ok && def == rawPassword
+}
+
+// IsAnyDefaultPassword reports whether rawPassword matches any built-in default
+// credential regardless of account name.
+func IsAnyDefaultPassword(rawPassword string) bool {
+	if rawPassword == "" {
+		return false
+	}
+	for _, def := range defaultPasswords {
+		if def == rawPassword {
+			return true
+		}
+	}
+	return false
+}
+
 // Principal represents the authenticated caller attached to a request context.
 type Principal struct {
-	UserID   string
-	Username string
-	Role     string // admin | user | guest
+	UserID             string
+	Username           string
+	Role               string // admin | user | guest
+	TokenID            string
+	TokenExpires       int64
+	AuthVersion        int
+	MustChangePassword bool
 }
 
 // IsAdmin reports whether the principal has full platform privileges.
@@ -219,15 +266,16 @@ func BootstrapAdmin(ctx context.Context, st store.Store, username, password stri
 	var idBytes [6]byte
 	_, _ = rand.Read(idBytes[:])
 	u := &store.User{
-		ID:                "usr-" + hex.EncodeToString(idBytes[:]),
-		Username:          username,
-		PasswordHash:      hash,
-		Role:              store.RoleAdmin,
-		DisplayName:       "Administrator",
-		Enabled:           true,
-		CreatedAt:         now,
-		UpdatedAt:         now,
-		PasswordChangedAt: now,
+		ID:                 "usr-" + hex.EncodeToString(idBytes[:]),
+		Username:           username,
+		PasswordHash:       hash,
+		Role:               store.RoleAdmin,
+		DisplayName:        "Administrator",
+		Enabled:            true,
+		MustChangePassword: IsDefaultPassword(username, password),
+		CreatedAt:          now,
+		UpdatedAt:          now,
+		PasswordChangedAt:  now,
 	}
 	if err := st.CreateUser(ctx, u); err != nil {
 		return false, err

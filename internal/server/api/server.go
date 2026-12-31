@@ -19,6 +19,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wgzhao/addax/internal/server/scheduler"
@@ -42,15 +43,19 @@ type Options struct {
 
 // Server wires HTTP routes to the backing Store and Scheduler.
 type Server struct {
-	store     store.Store
-	scheduler *scheduler.Scheduler
-	opts      Options
-	logger    *log.Logger
-	startedAt time.Time
-	mux       *http.ServeMux
-	jwt       *JWTManager
-	secrets   *SecretBox
-	alerts    *AlertEngine
+	store           store.Store
+	scheduler       *scheduler.Scheduler
+	opts            Options
+	logger          *log.Logger
+	startedAt       time.Time
+	mux             *http.ServeMux
+	jwt             *JWTManager
+	secrets         *SecretBox
+	alerts          *AlertEngine
+	revokedMu       sync.RWMutex
+	revokedTokens   map[string]int64
+	deniedAuditMu   sync.Mutex
+	deniedAuditLast map[string]int64
 }
 
 // NewServer builds an http.Handler serving the API, Worker WebSocket, and UI.
@@ -62,15 +67,20 @@ func NewServer(st store.Store, sched *scheduler.Scheduler, opts Options) *Server
 	secrets := NewSecretBox(opts.SecretKey, opts.PreviousSecretKey)
 	alerts := NewAlertEngine(st, secrets, nil)
 	s := &Server{
-		store:     st,
-		scheduler: sched,
-		opts:      opts,
-		logger:    logger,
-		startedAt: time.Now(),
-		mux:       http.NewServeMux(),
-		jwt:       NewJWTManager(opts.JWTSecret, opts.JWTTTL),
-		secrets:   secrets,
-		alerts:    alerts,
+		store:           st,
+		scheduler:       sched,
+		opts:            opts,
+		logger:          logger,
+		startedAt:       time.Now(),
+		mux:             http.NewServeMux(),
+		jwt:             NewJWTManager(opts.JWTSecret, opts.JWTTTL),
+		secrets:         secrets,
+		alerts:          alerts,
+		revokedTokens:   make(map[string]int64),
+		deniedAuditLast: make(map[string]int64),
+	}
+	if st != nil {
+		s.loadRevokedTokens(context.Background())
 	}
 	if sched != nil {
 		sched.SetOutcomeHook(alerts.RecordExecutionOutcome)
@@ -273,6 +283,7 @@ func (s *Server) registerRoutes() {
 
 	// M3: Authentication, RBAC users, source-level OPERATE grants & audit trail.
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
+	s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
 	s.mux.HandleFunc("GET /api/v1/auth/me", s.handleAuthMe)
 	s.mux.HandleFunc("POST /api/v1/auth/change-password", s.handleChangePassword)
 	s.mux.HandleFunc("PUT /api/v1/auth/profile", s.handleUpdateProfile)

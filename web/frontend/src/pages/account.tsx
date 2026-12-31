@@ -14,7 +14,7 @@ import { formatTimestamp, roleLabel } from '@/lib/format';
 import { authService } from '@/services';
 
 export function AccountPage() {
-  const { user, operateSources, isAdmin, isGuest, applyProfile, logout } = useAuth();
+  const { user, operateSources, isAdmin, isGuest, applyProfile, completePasswordRotation, logout } = useAuth();
   const { preference, setPreference } = useTheme();
   const navigate = useNavigate();
 
@@ -68,10 +68,18 @@ export function AccountPage() {
     }
     setChangingPwd(true);
     try {
-      await authService.changePassword(oldPassword, newPassword);
-      toast.success('密码修改成功，请重新登录');
-      logout();
-      navigate('/login', { replace: true });
+      const res = await authService.changePassword(oldPassword, newPassword);
+      setOldPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      if (res.token) {
+        completePasswordRotation(res.token, res.user, Boolean(res.mustChangePassword));
+        toast.success('密码修改成功，其他已登录会话已失效');
+      } else {
+        toast.success('密码修改成功，请重新登录');
+        await logout();
+        navigate('/login', { replace: true });
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '修改密码失败');
     } finally {

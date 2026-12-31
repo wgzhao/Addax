@@ -1,5 +1,12 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ApiError, clearStoredSession, getStoredToken, setStoredSession, setUnauthorizedHandler } from '@/lib/api';
+import {
+  ApiError,
+  clearStoredSession,
+  getStoredToken,
+  setPasswordChangeRequiredHandler,
+  setStoredSession,
+  setUnauthorizedHandler,
+} from '@/lib/api';
 import { authService } from '@/services';
 import type { Role, ServerUser } from '@/types';
 
@@ -11,15 +18,17 @@ interface AuthContextValue {
   authEnabled: boolean;
   authChecked: boolean;
   authenticated: boolean;
+  mustChangePassword: boolean;
   probeError: string | null;
   isAdmin: boolean;
   isGuest: boolean;
   isLoggedIn: boolean;
   hasOperateSources: boolean;
   canOperateSource: (sourceId?: string | null) => boolean;
-  applyLogin: (token: string, user: ServerUser, operateSources: string[]) => void;
+  applyLogin: (token: string, user: ServerUser, operateSources: string[], mustChangePassword?: boolean) => void;
   applyProfile: (user: ServerUser) => void;
-  logout: () => void;
+  completePasswordRotation: (token: string, user?: ServerUser, mustChangePassword?: boolean) => void;
+  logout: () => Promise<void>;
   reloadAuth: () => Promise<void>;
 }
 
@@ -39,22 +48,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [authEnabled, setAuthEnabled] = useState(true);
   const [authChecked, setAuthChecked] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
+  const [mustChangePassword, setMustChangePassword] = useState(false);
   const [probeError, setProbeError] = useState<string | null>(null);
   const inflightRef = useRef<Promise<void> | null>(null);
 
-  const clearSessionState = useCallback((keepAuthDisabledRole = false) => {
+  const clearSessionState = useCallback(() => {
     clearStoredSession();
     setToken(null);
     setUser(null);
     setOperateSources([]);
     setAuthenticated(false);
-    if (!keepAuthDisabledRole) {
-      // authEnabled state stays untouched so logout does not trigger a re-probe.
-    }
+    setMustChangePassword(false);
   }, []);
 
-  const logout = useCallback(() => {
-    clearSessionState();
+  const logout = useCallback(async () => {
+    const activeToken = getStoredToken();
+    try {
+      if (activeToken) {
+        await authService.logout();
+      }
+    } catch {
+      // Always clear local session state even if the server cannot be reached.
+    } finally {
+      clearSessionState();
+    }
   }, [clearSessionState]);
 
   const reloadAuth = useCallback(async () => {
@@ -69,12 +86,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           setUser(null);
           setOperateSources([]);
           setAuthenticated(false);
+          setMustChangePassword(false);
           return;
         }
         if (me.authenticated && me.user) {
           setAuthenticated(true);
           setUser(me.user);
           setOperateSources(me.operateSources || []);
+          setMustChangePassword(Boolean(me.mustChangePassword ?? me.user.mustChangePassword));
           setToken(getStoredToken());
         } else {
           clearSessionState();
@@ -105,24 +124,53 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUnauthorizedHandler(() => {
       clearSessionState();
     });
+    setPasswordChangeRequiredHandler(() => {
+      setMustChangePassword(true);
+      setUser(prev => (prev ? { ...prev, mustChangePassword: true } : prev));
+    });
     void reloadAuth();
-    return () => setUnauthorizedHandler(null);
+    return () => {
+      setUnauthorizedHandler(null);
+      setPasswordChangeRequiredHandler(null);
+    };
   }, [clearSessionState, reloadAuth]);
 
-  const applyLogin = useCallback((nextToken: string, nextUser: ServerUser, sources: string[]) => {
-    setStoredSession(nextToken, nextUser.username);
-    setToken(nextToken);
-    setUser(nextUser);
-    setOperateSources(sources || []);
-    setAuthEnabled(true);
-    setAuthChecked(true);
-    setAuthenticated(true);
-    setProbeError(null);
-  }, []);
+  const applyLogin = useCallback(
+    (nextToken: string, nextUser: ServerUser, sources: string[], requireChange?: boolean) => {
+      const mustChange = Boolean(requireChange ?? nextUser.mustChangePassword);
+      setStoredSession(nextToken, nextUser.username);
+      setToken(nextToken);
+      setUser({ ...nextUser, mustChangePassword: mustChange });
+      setOperateSources(sources || []);
+      setAuthEnabled(true);
+      setAuthChecked(true);
+      setAuthenticated(true);
+      setMustChangePassword(mustChange);
+      setProbeError(null);
+    },
+    []
+  );
 
   const applyProfile = useCallback((nextUser: ServerUser) => {
     setUser(nextUser);
+    if (typeof nextUser.mustChangePassword === 'boolean') {
+      setMustChangePassword(nextUser.mustChangePassword);
+    }
   }, []);
+
+  const completePasswordRotation = useCallback(
+    (nextToken: string, nextUser?: ServerUser, requireChange = false) => {
+      const username = nextUser?.username || user?.username || '';
+      setStoredSession(nextToken, username);
+      setToken(nextToken);
+      setMustChangePassword(requireChange);
+      setUser(prev => {
+        const base = nextUser || prev;
+        return base ? { ...base, mustChangePassword: requireChange } : null;
+      });
+    },
+    [user?.username]
+  );
 
   const value = useMemo<AuthContextValue>(() => {
     const role: Role = !authEnabled ? 'admin' : normalizeRole(user?.role);
@@ -142,6 +190,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       authEnabled,
       authChecked,
       authenticated,
+      mustChangePassword: authEnabled && authenticated && mustChangePassword,
       probeError,
       isAdmin,
       isGuest,
@@ -150,6 +199,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       canOperateSource,
       applyLogin,
       applyProfile,
+      completePasswordRotation,
       logout,
       reloadAuth,
     };
@@ -160,9 +210,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     authEnabled,
     authChecked,
     authenticated,
+    mustChangePassword,
     probeError,
     applyLogin,
     applyProfile,
+    completePasswordRotation,
     logout,
     reloadAuth,
   ]);

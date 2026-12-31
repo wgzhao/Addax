@@ -30,8 +30,15 @@ export function LoginPage() {
     setLoading(true);
     try {
       const res = await authService.login(username.trim(), password);
-      applyLogin(res.token, res.user, res.operateSources || []);
-      navigate(resolveSafeRedirect(searchParams.get('redirect')), { replace: true });
+      const mustChange = Boolean(res.mustChangePassword ?? res.user?.mustChangePassword);
+      applyLogin(res.token, res.user, res.operateSources || [], mustChange);
+      const target = resolveSafeRedirect(searchParams.get('redirect'));
+      if (mustChange) {
+        const qs = target !== '/' ? `?redirect=${encodeURIComponent(target)}` : '';
+        navigate(`/force-change-password${qs}`, { replace: true });
+      } else {
+        navigate(target, { replace: true });
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '登录失败');
     } finally {
