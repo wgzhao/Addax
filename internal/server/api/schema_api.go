@@ -212,6 +212,7 @@ func (s *Server) refreshOneCollectionSchema(ctx context.Context, colID string) (
 	}
 	sourceMeta, err := s.describeTable(ctx, src, col.SourceSchema, col.SourceTable)
 	if err != nil {
+		s.recordStageFailure(ctx, col, store.FailureStageSourceSchema, fmt.Sprintf("describe source table: %v", err), err.Error())
 		return nil, nil, nil, fmt.Errorf("describe source table: %w", err)
 	}
 	prevMappings, err := s.store.ListColumnMappings(ctx, col.ID)
@@ -502,6 +503,8 @@ func (s *Server) handleApplySchemaPlan(w http.ResponseWriter, r *http.Request) {
 
 	if len(ddlPlan.Statements) > 0 {
 		if err := s.executeManagedDDL(r.Context(), dst, col.ID, ddlPlan.Statements); err != nil {
+			detail := fmt.Sprintf("error: %v\nsql:\n%s", err, strings.Join(ddlPlan.Statements, ";\n"))
+			s.recordStageFailure(r.Context(), col, store.FailureStageTargetSchema, fmt.Sprintf("execute ddl: %v", err), detail)
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("execute ddl: %v", err))
 			return
 		}
@@ -512,6 +515,17 @@ func (s *Server) handleApplySchemaPlan(w http.ResponseWriter, r *http.Request) {
 	contract := ValidateTargetContract(col, mappings, partitions, afterMeta, targetDialect, dst.TargetFamily)
 	if contract.Fingerprint != "" {
 		_ = s.store.UpdateCollectionSchemaFingerprint(r.Context(), col.ID, contract.Fingerprint, contract.CheckedAt)
+	}
+	if contract.Status == "ERROR" {
+		var lines []string
+		for _, f := range contract.Findings {
+			if f.Severity == "ERROR" {
+				lines = append(lines, fmt.Sprintf("[%s] %s", f.Code, f.Message))
+			}
+		}
+		if len(lines) > 0 {
+			s.recordStageFailure(r.Context(), col, store.FailureStageTargetSchema, lines[0], strings.Join(lines, "\n"))
+		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -533,6 +547,31 @@ func (s *Server) handleListSchemaChanges(w http.ResponseWriter, r *http.Request)
 }
 
 // --- Helpers ---
+
+func (s *Server) recordStageFailure(ctx context.Context, col *store.Collection, stage, errMsg, detail string) {
+	if col == nil {
+		return
+	}
+	cf := ClassifyFailure(stage, errMsg, detail)
+	fact := &store.FailureFact{
+		ID:             "ff-" + randomHex(6),
+		CollectionID:   col.ID,
+		SourceID:       col.SourceID,
+		SourceName:     col.SourceName,
+		CollectionName: col.Name,
+		Stage:          cf.Stage,
+		Category:       cf.Category,
+		Fingerprint:    cf.Fingerprint,
+		Summary:        cf.Summary,
+		Detail:         cf.Detail,
+		CreatedAt:      time.Now().UnixMilli(),
+	}
+	if err := s.store.CreateFailureFact(ctx, fact); err != nil {
+		s.logf("WARN: record failure_fact failed: collection=%s stage=%s err=%v", col.ID, stage, err)
+		return
+	}
+	s.logf("WARN: failure_fact recorded: collection=%s stage=%s category=%s summary=%q", col.ID, fact.Stage, fact.Category, fact.Summary)
+}
 
 func (s *Server) loadCollectionEndpoints(ctx context.Context, colID string) (*store.Collection, *store.DataSource, *store.DataSource, error) {
 	col, err := s.store.GetCollection(ctx, colID)

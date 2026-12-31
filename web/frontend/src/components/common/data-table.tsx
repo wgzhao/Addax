@@ -28,6 +28,9 @@ interface DataTableProps<T> {
   pageSizeOptions?: number[];
   pagination?: PaginationState;
   onPaginationChange?: OnChangeFn<PaginationState>;
+  manualPagination?: boolean;
+  pageCount?: number;
+  totalRows?: number;
   sorting?: SortingState;
   onSortingChange?: OnChangeFn<SortingState>;
   manualSorting?: boolean;
@@ -48,6 +51,9 @@ export function DataTable<T>({
   pageSizeOptions,
   pagination: controlledPagination,
   onPaginationChange,
+  manualPagination = false,
+  pageCount,
+  totalRows,
   sorting: controlledSorting,
   onSortingChange,
   manualSorting = false,
@@ -87,16 +93,23 @@ export function DataTable<T>({
       ...(rowSelection !== undefined ? { rowSelection } : {}),
     },
     manualSorting,
-    autoResetPageIndex: controlledPagination === undefined,
+    manualPagination,
+    ...(manualPagination ? { pageCount: pageCount ?? -1 } : {}),
+    autoResetPageIndex: controlledPagination === undefined && !manualPagination,
     enableRowSelection,
     onSortingChange: onSortingChange ?? setInternalSorting,
     onPaginationChange: handlePaginationChange,
     onRowSelectionChange,
     getCoreRowModel: getCoreRowModel(),
     getSortedRowModel: manualSorting ? undefined : getSortedRowModel(),
-    getPaginationRowModel: getPaginationRowModel(),
+    getPaginationRowModel: manualPagination ? undefined : getPaginationRowModel(),
     getRowId,
   });
+
+  const resolvedTotal = manualPagination ? (totalRows ?? data.length) : data.length;
+  const resolvedPageCount = manualPagination
+    ? Math.max(0, pageCount ?? Math.ceil(resolvedTotal / Math.max(1, pagination.pageSize)))
+    : table.getPageCount();
 
   return (
     <div>
@@ -170,11 +183,11 @@ export function DataTable<T>({
         </TableBody>
       </Table>
 
-      {(table.getPageCount() > 1 || (pageSizeOptions && data.length > 0)) && (
+      {(resolvedPageCount > 1 || (pageSizeOptions && resolvedTotal > 0)) && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-2.5 text-xs text-muted-foreground">
           <div className="flex items-center gap-3">
             <span>
-              共 {data.length} 条 · 第 {table.getState().pagination.pageIndex + 1} / {Math.max(1, table.getPageCount())} 页
+              共 {resolvedTotal} 条 · 第 {table.getState().pagination.pageIndex + 1} / {Math.max(1, resolvedPageCount)} 页
             </span>
             {pageSizeOptions && pageSizeOptions.length > 0 && (
               <div className="flex items-center gap-1.5">
@@ -182,7 +195,7 @@ export function DataTable<T>({
                 <NativeSelect
                   className="h-7 w-16 text-xs"
                   value={String(table.getState().pagination.pageSize)}
-                  onChange={e => table.setPageSize(Number(e.target.value))}
+                  onChange={e => handlePaginationChange({ pageIndex: 0, pageSize: Number(e.target.value) })}
                 >
                   {pageSizeOptions.map(n => (
                     <option key={n} value={String(n)}>{n}</option>
@@ -191,7 +204,7 @@ export function DataTable<T>({
               </div>
             )}
           </div>
-          {table.getPageCount() > 1 && (
+          {resolvedPageCount > 1 && (
             <div className="flex items-center gap-1.5">
               <Button
                 size="sm"

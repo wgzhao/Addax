@@ -239,3 +239,138 @@ func TestCollectionBatchActionsAndAuthAtomicity(t *testing.T) {
 		t.Fatalf("expected 403 for non-admin global schema refresh, got %d", rec.Code)
 	}
 }
+
+func TestCollectionListServerPagination(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "page.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+	sched := scheduler.New(st, "", nil)
+	defer sched.Close()
+	srv := NewServer(st, sched, Options{Version: "test"})
+
+	_ = st.CreateDataSource(ctx, &store.DataSource{ID: "src-1", Name: "src-1", Plugin: "mysqlreader", Kind: "reader", Config: json.RawMessage(`{}`), Enabled: true, CreatedAt: 1, UpdatedAt: 1})
+	_ = st.CreateDataSource(ctx, &store.DataSource{ID: "src-2", Name: "src-2", Plugin: "mysqlreader", Kind: "reader", Config: json.RawMessage(`{}`), Enabled: true, CreatedAt: 1, UpdatedAt: 1})
+
+	// Deliberately share identical UpdatedAt and Name so default tie-breaker (c.id DESC) is exercised.
+	for i := 1; i <= 5; i++ {
+		srcID := "src-1"
+		if i > 3 {
+			srcID = "src-2"
+		}
+		if err := st.CreateCollection(ctx, &store.Collection{
+			ID: "c-" + string(rune('0'+i)), Name: "same", SourceID: srcID,
+			SourceTable: "tbl_" + string(rune('0'+i)), TargetTable: "tbl_" + string(rune('0'+i)),
+			CollectionStatus: "N", CreatedAt: 100, UpdatedAt: 100,
+		}); err != nil {
+			t.Fatalf("seed c-%d: %v", i, err)
+		}
+	}
+
+	// 1. Validation errors.
+	for _, qs := range []string{"?page=-1", "?page=abc", "?pageSize=0", "?pageSize=-2", "?pageSize=xyz"} {
+		if rec := doJSON(t, srv, "GET", "/api/v1/collections"+qs, nil); rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d: %s", qs, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. Unpaged & pageSize=-1 return all 5 with total=5.
+	for _, qs := range []string{"", "?pageSize=-1"} {
+		rec := doJSON(t, srv, "GET", "/api/v1/collections"+qs, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s -> %d %s", qs, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Collections []store.Collection `json:"collections"`
+			Total       int64              `json:"total"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if len(out.Collections) != 5 || out.Total != 5 {
+			t.Fatalf("GET %s want 5/5, got len=%d total=%d", qs, len(out.Collections), out.Total)
+		}
+	}
+
+	// 3. Walk pages 0..2 with pageSize=2 (disjoint union covers all 5 deterministically).
+	seen := map[string]bool{}
+	wantLens := []int{2, 2, 1}
+	for p, wantLen := range wantLens {
+		rec := doJSON(t, srv, "GET", "/api/v1/collections?page="+string(rune('0'+p))+"&pageSize=2", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("page %d -> %d %s", p, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Collections []store.Collection `json:"collections"`
+			Page        int                `json:"page"`
+			PageSize    int                `json:"pageSize"`
+			Total       int64              `json:"total"`
+			TotalPages  int                `json:"totalPages"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode page %d: %v", p, err)
+		}
+		if out.Page != p || out.PageSize != 2 || out.Total != 5 || out.TotalPages != 3 || len(out.Collections) != wantLen {
+			t.Fatalf("unexpected page %d response: page=%d size=%d total=%d totalPages=%d len=%d",
+				p, out.Page, out.PageSize, out.Total, out.TotalPages, len(out.Collections))
+		}
+		for _, c := range out.Collections {
+			if seen[c.ID] {
+				t.Fatalf("duplicate collection %s across pages", c.ID)
+			}
+			seen[c.ID] = true
+		}
+	}
+	if len(seen) != 5 {
+		t.Fatalf("expected 5 unique items across pages, got %d", len(seen))
+	}
+
+	// 4. Out-of-range page returns empty slice while preserving total/totalPages.
+	rec := doJSON(t, srv, "GET", "/api/v1/collections?page=9&pageSize=2", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("out-of-range page -> %d %s", rec.Code, rec.Body.String())
+	}
+	var oor struct {
+		Collections []store.Collection `json:"collections"`
+		Total       int64              `json:"total"`
+		TotalPages  int                `json:"totalPages"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &oor); err != nil {
+		t.Fatalf("decode oor: %v", err)
+	}
+	if len(oor.Collections) != 0 || oor.Total != 5 || oor.TotalPages != 3 {
+		t.Fatalf("unexpected oor response: %+v", oor)
+	}
+
+	// 5. Filter + pagination reports filtered total (not global total).
+	rec = doJSON(t, srv, "GET", "/api/v1/collections?sourceId=src-1&page=0&pageSize=2", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("filtered page -> %d %s", rec.Code, rec.Body.String())
+	}
+	var filtered struct {
+		Collections []store.Collection `json:"collections"`
+		Total       int64              `json:"total"`
+		TotalPages  int                `json:"totalPages"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &filtered); err != nil {
+		t.Fatalf("decode filtered: %v", err)
+	}
+	if len(filtered.Collections) != 2 || filtered.Total != 3 || filtered.TotalPages != 2 {
+		t.Fatalf("unexpected filtered page response: len=%d total=%d totalPages=%d",
+			len(filtered.Collections), filtered.Total, filtered.TotalPages)
+	}
+
+	// 6. Clamping pageSize > 500 to 500.
+	rec = doJSON(t, srv, "GET", "/api/v1/collections?page=0&pageSize=9999", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clamped pageSize -> %d %s", rec.Code, rec.Body.String())
+	}
+	var clamped struct {
+		PageSize int `json:"pageSize"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &clamped); err != nil || clamped.PageSize != 500 {
+		t.Fatalf("expected pageSize clamped to 500, got %d err=%v", clamped.PageSize, err)
+	}
+}

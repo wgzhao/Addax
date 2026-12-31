@@ -214,6 +214,16 @@ export interface CollectionListParams {
   q?: string;
   sortField?: string;
   sortOrder?: 'asc' | 'desc';
+  page?: number;
+  pageSize?: number;
+}
+
+export interface CollectionPageResponse {
+  collections: Collection[];
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
 }
 
 export interface BatchItemOutcome {

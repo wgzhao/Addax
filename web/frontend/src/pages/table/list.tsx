@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { ColumnDef, PaginationState, RowSelectionState, SortingState } from '@tanstack/react-table';
 import {
   AlertCircle,
@@ -29,7 +29,7 @@ import { toast } from 'sonner';
 import { ConfirmDialog } from '@/components/common/confirm-dialog';
 import { DataTable } from '@/components/common/data-table';
 import { PageHeader } from '@/components/common/page-header';
-import { CollectionStatusBadge, StatusBadge } from '@/components/common/status-badge';
+import { CollectionStatusBadge } from '@/components/common/status-badge';
 import { BatchUpdateDialog } from '@/components/table/list/batch-update-dialog';
 import { FailureDrawer } from '@/components/table/list/failure-drawer';
 import { FillbackDialog } from '@/components/table/list/fillback-dialog';
@@ -214,6 +214,8 @@ export function TableListPage() {
     () =>
       sources
         .filter(d => d.kind !== 'writer')
+        .slice()
+        .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true, sensitivity: 'base' }))
         .map(d => ({ value: d.id, label: `${d.name}${d.enabled ? '' : '（已停用）'}` })),
     [sources]
   );
@@ -221,11 +223,17 @@ export function TableListPage() {
     () =>
       sources
         .filter(d => d.kind === 'writer')
+        .slice()
+        .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true, sensitivity: 'base' }))
         .map(d => ({ value: d.id, label: `${d.name}${d.enabled ? '' : '（已停用）'}` })),
     [sources]
   );
   const sourceNameMap = useMemo(() => new Map(readerOptions.map(o => [o.value, o.label])), [readerOptions]);
   const targetNameMap = useMemo(() => new Map(targetOptions.map(o => [o.value, o.label])), [targetOptions]);
+  const defaultTargetIds = useMemo(
+    () => new Set(sources.filter(d => d.kind === 'writer' && d.isDefault).map(d => d.id)),
+    [sources]
+  );
 
   const listParams = useMemo(
     () => ({
@@ -249,14 +257,28 @@ export function TableListPage() {
       q: filters.q.trim() || undefined,
       sortField: effectiveSortField,
       sortOrder: effectiveSortOrder,
+      page: pagination.pageIndex,
+      pageSize: pagination.pageSize,
     }),
-    [filters, effectiveSortField, effectiveSortOrder]
+    [filters, effectiveSortField, effectiveSortOrder, pagination.pageIndex, pagination.pageSize]
   );
 
-  const { data: collections = EMPTY_COLLECTIONS, isFetching, refetch } = useQuery({
+  const { data: pageData, isFetching, refetch } = useQuery({
     queryKey: ['collections', listParams],
-    queryFn: () => collectionService.list(listParams),
+    queryFn: () => collectionService.listPage(listParams),
+    placeholderData: keepPreviousData,
   });
+
+  const collections = pageData?.collections ?? EMPTY_COLLECTIONS;
+  const totalCount = pageData?.total ?? 0;
+  const totalPages = pageData?.totalPages ?? 0;
+
+  // Clamp out-of-range page after deletes/retires/filters shrink the result set.
+  useEffect(() => {
+    if (!isFetching && pageData && totalPages > 0 && pagination.pageIndex >= totalPages) {
+      setPagination(p => ({ ...p, pageIndex: totalPages - 1 }));
+    }
+  }, [isFetching, pageData, totalPages, pagination.pageIndex]);
 
   const invalidate = () => void qc.invalidateQueries({ queryKey: ['collections'] });
 
@@ -321,6 +343,8 @@ export function TableListPage() {
       localStorage.setItem(GROUP_BY_SOURCE_KEY, JSON.stringify(next));
       return next;
     });
+    setPagination(p => (p.pageIndex === 0 ? p : { ...p, pageIndex: 0 }));
+    setRowSelection({});
   };
 
   const handleSortingChange: typeof setSorting = updater => {
@@ -333,6 +357,7 @@ export function TableListPage() {
       return next;
     });
     setPagination(p => (p.pageIndex === 0 ? p : { ...p, pageIndex: 0 }));
+    setRowSelection({});
   };
 
   const toggleStatusFilter = (code: string) => {
@@ -527,8 +552,7 @@ export function TableListPage() {
   };
 
   const handleExportCurrentPage = () => {
-    const start = pagination.pageIndex * pagination.pageSize;
-    const pageRows = collections.slice(start, start + pagination.pageSize);
+    const pageRows = collections;
     if (!pageRows.length) return;
     const csvRows = pageRows.map(r => ({
       id: r.id,
@@ -638,34 +662,45 @@ export function TableListPage() {
           const c = row.original;
           const isGroupStart = groupStartIds.has(c.id);
           return (
-            <div>
-              <div className={`text-sm ${isGroupStart ? 'font-semibold text-foreground' : ''}`}>
-                {c.sourceName || c.sourceId}
-              </div>
-              <div className="font-mono text-xs text-muted-foreground">{c.sourcePlugin || '-'}</div>
-            </div>
+            <span className={`block max-w-[180px] truncate text-sm ${isGroupStart ? 'font-semibold text-foreground' : ''}`} title={c.sourceName || c.sourceId}>
+              {c.sourceName || c.sourceId}
+            </span>
           );
         },
       },
       {
         id: 'targetTable',
-        header: '目标端 / 目标表',
+        header: '目标表',
         enableSorting: true,
-        cell: ({ row }) => (
-          <div className="min-w-0">
-            <div className="flex items-center gap-1.5 text-sm">
-              {row.original.targetFamily && (
-                <Badge variant="outline" className="text-[10px]">{row.original.targetFamily}</Badge>
+        cell: ({ row }) => {
+          const c = row.original;
+          const fullTarget = fmtRoute(c.targetSchema, c.targetTable);
+          const isDefaultTarget = Boolean(c.targetId && defaultTargetIds.has(c.targetId));
+          const targetLabel = c.targetName || c.targetId || '未绑定';
+          const targetTitle = c.targetFamily ? `${targetLabel} (${c.targetFamily})` : targetLabel;
+          return (
+            <div className="min-w-0 space-y-0.5">
+              {!isDefaultTarget && (
+                <div className="truncate text-xs text-muted-foreground" title={targetTitle}>
+                  {targetLabel}
+                </div>
               )}
-              <span className="truncate" title={row.original.targetName || row.original.targetId || '未绑定'}>
-                {row.original.targetName || row.original.targetId || '未绑定'}
-              </span>
+              <div
+                className="truncate font-mono text-xs"
+                title={isDefaultTarget ? `${targetTitle} · ${fullTarget}` : fullTarget}
+              >
+                {c.targetSchema ? (
+                  <>
+                    <span className="text-muted-foreground">{c.targetSchema}.</span>
+                    <span className="text-foreground">{c.targetTable}</span>
+                  </>
+                ) : (
+                  <span className="text-foreground">{c.targetTable || '-'}</span>
+                )}
+              </div>
             </div>
-            <div className="truncate font-mono text-xs text-muted-foreground" title={fmtRoute(row.original.targetSchema, row.original.targetTable)}>
-              → {fmtRoute(row.original.targetSchema, row.original.targetTable)}
-            </div>
-          </div>
-        ),
+          );
+        },
       }
     );
 
@@ -730,13 +765,17 @@ export function TableListPage() {
             {hasIssue && (
               <button
                 type="button"
-                title="查看最近失败详情与历史"
-                aria-label={`查看 ${c.name} 失败详情`}
+                title="查看失败原因与日志"
+                aria-label={`查看 ${c.name} 失败原因与日志`}
                 onClick={e => {
                   e.stopPropagation();
                   setFailureDrawer({ open: true, col: c });
                 }}
-                className="cursor-pointer rounded-sm p-0.5 text-warning hover:bg-warning/10"
+                className={`cursor-pointer rounded-sm p-0.5 ${
+                  c.collectionStatus === 'U'
+                    ? 'text-warning hover:bg-warning/10'
+                    : 'text-destructive hover:bg-destructive/10'
+                }`}
               >
                 <AlertCircle className="size-3.5" />
               </button>
@@ -766,25 +805,11 @@ export function TableListPage() {
         header: '完成时间',
         enableSorting: true,
         cell: ({ row }) => {
-          const c = row.original;
-          const ts = c.lastFinishedAt || c.lastRunAt;
+          const ts = row.original.lastFinishedAt || row.original.lastRunAt;
           return (
-            <div className="space-y-0.5 text-xs">
-              <div className="flex items-center gap-1.5 whitespace-nowrap">
-                {c.lastStatus ? <StatusBadge status={c.lastStatus} /> : <span className="text-muted-foreground">-</span>}
-                {c.lastExecId && (
-                  <Link
-                    to={`/logs?executionId=${encodeURIComponent(c.lastExecId)}`}
-                    className="text-primary hover:underline"
-                  >
-                    日志
-                  </Link>
-                )}
-              </div>
-              <div className="whitespace-nowrap text-muted-foreground tabular-nums">
-                {c.lastBizDate || '-'} · {formatTimestamp(ts)}
-              </div>
-            </div>
+            <span className="whitespace-nowrap font-mono text-xs tabular-nums text-muted-foreground">
+              {formatTimestamp(ts)}
+            </span>
           );
         },
       });
@@ -867,7 +892,7 @@ export function TableListPage() {
     });
 
     return cols;
-  }, [hasOperateSources, canOperateSource, hiddenCols, groupStartIds, refreshingIds, dayCutStatus, sources]);
+  }, [hasOperateSources, canOperateSource, hiddenCols, groupStartIds, refreshingIds, dayCutStatus, sources, defaultTargetIds]);
 
   const emptyContent = (
     <div className="flex flex-col items-center gap-2 py-4">
@@ -1140,14 +1165,14 @@ export function TableListPage() {
                 重置
               </Button>
               <span className="text-xs text-muted-foreground whitespace-nowrap">
-                共 {collections.length} 条
+                共 {totalCount} 条
               </span>
             </div>
           </div>
 
           <TableFilterChips
             chips={chips}
-            total={collections.length}
+            total={totalCount}
             onRemove={handleRemoveChip}
             onClearAll={resetFilters}
           />
@@ -1252,7 +1277,13 @@ export function TableListPage() {
           pageSize={20}
           pageSizeOptions={[15, 20, 30, 50, 100]}
           pagination={pagination}
-          onPaginationChange={setPagination}
+          onPaginationChange={updater => {
+            setRowSelection({});
+            setPagination(updater);
+          }}
+          manualPagination
+          pageCount={totalPages}
+          totalRows={totalCount}
           manualSorting
           sorting={sorting}
           onSortingChange={handleSortingChange}
@@ -1304,6 +1335,7 @@ export function TableListPage() {
         open={failureDrawer.open}
         onOpenChange={open => setFailureDrawer(prev => ({ ...prev, open }))}
         collectionId={failureDrawer.col?.id || null}
+        fallbackExecutionId={failureDrawer.col?.lastExecId}
         collectionLabel={
           failureDrawer.col
             ? `${fmtRoute(failureDrawer.col.sourceSchema, failureDrawer.col.sourceTable)} (${failureDrawer.col.id})`

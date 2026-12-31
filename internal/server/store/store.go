@@ -349,6 +349,7 @@ type Store interface {
 
 	// Collections (Route Lifecycle)
 	ListCollections(ctx context.Context, filter CollectionFilter) ([]Collection, error)
+	ListCollectionsPage(ctx context.Context, filter CollectionFilter, page, pageSize int) ([]Collection, int64, error)
 	GetCollection(ctx context.Context, id string) (*Collection, error)
 	GetCollectionByRoute(ctx context.Context, sourceID, sourceSchema, sourceTable, targetID, targetSchema string) (*Collection, error)
 	ListCollectionsByRoutePrefix(ctx context.Context, sourceID, sourceSchema, targetID, targetSchema string) ([]Collection, error)
