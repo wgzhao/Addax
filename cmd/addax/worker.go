@@ -25,7 +25,7 @@ func runWorkerCLI(rawArgs []string, _, stderr io.Writer) int {
 		token             = fs.String("token", "", "shared authentication token (fallback: ADDAX_WORKER_TOKEN)")
 		workerID          = fs.String("id", "", "unique worker ID (default: <hostname>-<rand>)")
 		labelsStr         = fs.String("labels", "", "comma-separated worker labels (e.g. zone=prod,has-kerberos=true)")
-		maxSlots          = fs.Int("max-slots", 4, "maximum concurrent job executions")
+		maxSlots          = fs.Int("max-slots", 20, "maximum concurrent job executions")
 		workDir           = fs.String("work-dir", "", "working directory for temporary job snapshots")
 		heartbeatInterval = fs.Duration("heartbeat-interval", 10*time.Second, "heartbeat interval")
 		labelFlags        stringSliceFlag

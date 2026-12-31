@@ -27,7 +27,7 @@ import (
 )
 
 const (
-	defaultMaxSlots          = 4
+	defaultMaxSlots          = 20
 	defaultHeartbeatInterval = 10 * time.Second
 	defaultGracePeriod       = 5 * time.Second
 	maxBufferedLogChunks     = 2000

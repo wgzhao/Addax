@@ -276,7 +276,6 @@ func (s *sqlStore) seedDefaultDicts() error {
 		{DictCode: DictCodeSystemConfig, ItemKey: SettingSwitchTime, ItemValue: DefaultSwitchTime, Remark: "切日时间（HH:mm）", UpdatedAt: now},
 		{DictCode: DictCodeSystemConfig, ItemKey: SettingTimezone, ItemValue: DefaultTimezone, Remark: "调度与业务日期时区（IANA）", UpdatedAt: now},
 		{DictCode: DictCodeSystemConfig, ItemKey: SettingSchemaRefreshTimeout, ItemValue: strconv.Itoa(DefaultSchemaRefreshTimeout), Remark: "切日表结构刷新超时秒数", UpdatedAt: now},
-		{DictCode: DictCodeSystemConfig, ItemKey: SettingConcurrentLimit, ItemValue: strconv.Itoa(DefaultConcurrentLimit), Remark: "最大采集并发数量", UpdatedAt: now},
 		{DictCode: DictCodeSystemConfig, ItemKey: SettingNodeWeights, ItemValue: "{}", Remark: "节点并发权重（主机名到权重的 JSON 对象）", UpdatedAt: now},
 		{DictCode: DictCodeJobTemplate, ItemKey: "R2H", ItemValue: DefaultRdbms2HdfsJobTemplate, Remark: "关系型数据库到 HDFS 的模板", UpdatedAt: now},
 		{DictCode: DictCodeJobTemplate, ItemKey: "R2R", ItemValue: DefaultRdbms2RdbmsJobTemplate, Remark: "关系型数据库到关系型数据库的模板", UpdatedAt: now},

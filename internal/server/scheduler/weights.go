@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -106,17 +105,13 @@ func weightForWorker(info WorkerInfo, weights map[string]float64) float64 {
 	return 1.0
 }
 
-func effectiveSlotsForWorker(info WorkerInfo, weights map[string]float64, globalLimit int) (float64, int) {
+func effectiveSlotsForWorker(info WorkerInfo, weights map[string]float64) (float64, int) {
 	w := weightForWorker(info, weights)
-	base := info.MaxSlots
-	if base <= 0 {
-		base = globalLimit
-	}
-	return w, EffectiveWorkerSlots(base, w)
+	return w, EffectiveWorkerSlots(info.MaxSlots, w)
 }
 
-// InvalidateConcurrencyConfig clears the cached NODE_WEIGHTS / CONCURRENT_LIMIT
-// snapshot so the next worker listing or dispatch picks up changes immediately.
+// InvalidateConcurrencyConfig clears the cached NODE_WEIGHTS snapshot so the
+// next worker listing or dispatch picks up weight changes immediately.
 func (s *Scheduler) InvalidateConcurrencyConfig() {
 	if s == nil {
 		return
@@ -124,30 +119,22 @@ func (s *Scheduler) InvalidateConcurrencyConfig() {
 	s.concMu.Lock()
 	s.concLoadedAt = time.Time{}
 	s.nodeWeights = nil
-	s.concLimit = 0
 	s.concMu.Unlock()
 }
 
-func (s *Scheduler) loadConcurrencyConfig(ctx context.Context) (int, map[string]float64) {
+func (s *Scheduler) loadNodeWeights(ctx context.Context) map[string]float64 {
 	if s == nil || s.store == nil {
-		return store.DefaultConcurrentLimit, nil
+		return nil
 	}
 	now := time.Now()
 	s.concMu.RLock()
 	fresh := !s.concLoadedAt.IsZero() && now.Sub(s.concLoadedAt) < concurrencyConfigTTL
-	cachedLimit := s.concLimit
 	cachedWeights := s.nodeWeights
 	s.concMu.RUnlock()
 	if fresh {
-		return cachedLimit, cachedWeights
+		return cachedWeights
 	}
 
-	limit := store.DefaultConcurrentLimit
-	if it, err := s.store.GetSysItem(ctx, store.DictCodeSystemConfig, store.SettingConcurrentLimit); err == nil {
-		if n, parseErr := strconv.Atoi(strings.TrimSpace(it.ItemValue)); parseErr == nil && n > 0 {
-			limit = n
-		}
-	}
 	var weights map[string]float64
 	if it, err := s.store.GetSysItem(ctx, store.DictCodeSystemConfig, store.SettingNodeWeights); err == nil {
 		_, parsed, parseErr := NormalizeNodeWeights(it.ItemValue)
@@ -161,9 +148,8 @@ func (s *Scheduler) loadConcurrencyConfig(ctx context.Context) (int, map[string]
 	}
 
 	s.concMu.Lock()
-	s.concLimit = limit
 	s.nodeWeights = weights
 	s.concLoadedAt = now
 	s.concMu.Unlock()
-	return limit, weights
+	return weights
 }

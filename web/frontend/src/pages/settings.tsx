@@ -61,8 +61,9 @@ const CORE_SETTING_KEYS = new Set([
   'SWITCH_TIME',
   'TIMEZONE',
   'SCHEMA_REFRESH_TIMEOUT',
-  'CONCURRENT_LIMIT',
   'NODE_WEIGHTS',
+  // Removed in Go addax-server in favor of per-worker --max-slots; hide legacy rows if present.
+  'CONCURRENT_LIMIT',
 ]);
 
 function parseNodeWeightsInput(raw?: string): Record<string, string> {
@@ -314,18 +315,6 @@ function GeneralSettingsTab({ isAdmin }: { isAdmin: boolean }) {
               onChange={e => setForm(prev => ({ ...prev, SCHEMA_REFRESH_TIMEOUT: e.target.value }))}
             />
           </div>
-
-          <div className="space-y-1.5">
-            <Label htmlFor="concurrent-limit">最大采集并发数</Label>
-            <Input
-              id="concurrent-limit"
-              type="number"
-              min={1}
-              disabled={!isAdmin}
-              value={form.CONCURRENT_LIMIT || '20'}
-              onChange={e => setForm(prev => ({ ...prev, CONCURRENT_LIMIT: e.target.value }))}
-            />
-          </div>
         </CardContent>
       </Card>
 
@@ -333,7 +322,8 @@ function GeneralSettingsTab({ isAdmin }: { isAdmin: boolean }) {
         <CardHeader className="border-b border-border py-3">
           <CardTitle className="text-sm">节点并发权重（NODE_WEIGHTS）</CardTitle>
           <p className="mt-0.5 text-xs text-muted-foreground">
-            按 Worker 主机名（或 Worker ID）设置权重（0.0 ~ 1.0），实际有效槽位 = max(1, floor(原始槽位 × 权重))；
+            单机最大物理并发由 Worker 启动参数 <code>--max-slots</code>（内置 Worker 为 <code>--local-worker-slots</code>，默认 20）决定。
+            此处按主机名（或 Worker ID）设置权重（0.0 ~ 1.0），实际有效槽位 = max(1, floor(最大槽位 × 权重))；
             调度时按负载率优先分配。留空则默认 1.0，保存后实时生效，无需重启。
           </p>
         </CardHeader>
@@ -348,8 +338,8 @@ function GeneralSettingsTab({ isAdmin }: { isAdmin: boolean }) {
                 const validWeight = Number.isFinite(parsed) && parsed >= 0 && parsed <= 1;
                 const online = row.onlineWorkers.length > 0;
                 const firstWk = row.onlineWorkers[0];
-                const baseSlots = firstWk?.maxSlots || Number(form.CONCURRENT_LIMIT || '20');
-                const previewSlots = validWeight && baseSlots > 0 ? Math.max(1, Math.floor(baseSlots * parsed)) : '-';
+                const baseSlots = firstWk?.maxSlots || 0;
+                const previewSlots = validWeight && baseSlots > 0 ? Math.max(1, Math.floor(baseSlots * parsed)) : 0;
                 return (
                   <div key={row.host} className="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5">
                     <div className="min-w-0">
@@ -361,8 +351,12 @@ function GeneralSettingsTab({ isAdmin }: { isAdmin: boolean }) {
                       </div>
                       <div className="mt-0.5 text-xs text-muted-foreground tabular-nums">
                         {online
-                          ? `原始槽位 ${firstWk.maxSlots} · 生效并发 ${previewSlots}`
-                          : `预设权重 · 参考并发 ${previewSlots}`}
+                          ? validWeight && parsed < 1
+                            ? `最大槽位 ${baseSlots} → 生效 ${previewSlots}`
+                            : `最大槽位 ${baseSlots}`
+                          : validWeight
+                            ? `预设权重（${parsed}）`
+                            : '权重需在 0 ~ 1 之间'}
                       </div>
                     </div>
                     <div className="flex items-center gap-2">

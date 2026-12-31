@@ -85,7 +85,6 @@ type Scheduler struct {
 
 	concMu       sync.RWMutex
 	concLoadedAt time.Time
-	concLimit    int
 	nodeWeights  map[string]float64
 
 	hookMu          sync.RWMutex
@@ -164,14 +163,14 @@ func (s *Scheduler) Close() {
 
 // ListWorkers returns all currently connected workers sorted by workerId.
 func (s *Scheduler) ListWorkers() []WorkerInfo {
-	globalLimit, weights := s.loadConcurrencyConfig(context.Background())
+	weights := s.loadNodeWeights(context.Background())
 
 	s.mu.RLock()
 	out := make([]WorkerInfo, 0, len(s.workers))
 	for _, wc := range s.workers {
 		cp := wc.info
 		cp.Labels = cloneLabels(wc.info.Labels)
-		cp.Weight, cp.EffectiveSlots = effectiveSlotsForWorker(cp, weights, globalLimit)
+		cp.Weight, cp.EffectiveSlots = effectiveSlotsForWorker(cp, weights)
 		out = append(out, cp)
 	}
 	s.mu.RUnlock()
@@ -862,7 +861,7 @@ func (s *Scheduler) publish(execID string, ev StreamEvent) {
 }
 
 func (s *Scheduler) selectWorker(required map[string]string, requireFreeSlot bool) (*workerConn, error) {
-	globalLimit, weights := s.loadConcurrencyConfig(context.Background())
+	weights := s.loadNodeWeights(context.Background())
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -876,7 +875,7 @@ func (s *Scheduler) selectWorker(required map[string]string, requireFreeSlot boo
 		if !workerproto.MatchLabels(wc.info.Labels, required) {
 			continue
 		}
-		_, eff := effectiveSlotsForWorker(wc.info, weights, globalLimit)
+		_, eff := effectiveSlotsForWorker(wc.info, weights)
 		if requireFreeSlot && eff > 0 && wc.info.ActiveSlots >= eff {
 			continue
 		}

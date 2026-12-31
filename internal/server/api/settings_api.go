@@ -288,13 +288,6 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			val = strconv.Itoa(n)
-		case store.SettingConcurrentLimit:
-			n, err := strconv.Atoi(val)
-			if err != nil || n <= 0 {
-				writeError(w, http.StatusBadRequest, "CONCURRENT_LIMIT must be a positive integer")
-				return
-			}
-			val = strconv.Itoa(n)
 		case store.SettingNodeWeights:
 			canon, _, err := scheduler.NormalizeNodeWeights(val)
 			if err != nil {
@@ -325,9 +318,6 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.scheduler.Calendar().Invalidate()
-	if _, touchedLimit := normalized[store.SettingConcurrentLimit]; touchedLimit {
-		s.scheduler.InvalidateConcurrencyConfig()
-	}
 	if nw, touchedWeights := normalized[store.SettingNodeWeights]; touchedWeights {
 		s.scheduler.InvalidateConcurrencyConfig()
 		s.logf("INFO: updated %s=%s", store.SettingNodeWeights, nw)
@@ -412,14 +402,6 @@ func (s *Server) handleUpsertDictItem(w http.ResponseWriter, r *http.Request) {
 		}
 		req.ItemValue = canon
 	}
-	if code == store.DictCodeSystemConfig && key == store.SettingConcurrentLimit {
-		n, err := strconv.Atoi(strings.TrimSpace(req.ItemValue))
-		if err != nil || n <= 0 {
-			writeError(w, http.StatusBadRequest, "CONCURRENT_LIMIT must be a positive integer")
-			return
-		}
-		req.ItemValue = strconv.Itoa(n)
-	}
 
 	item := &store.SysItem{
 		DictCode:  code,
@@ -435,7 +417,7 @@ func (s *Server) handleUpsertDictItem(w http.ResponseWriter, r *http.Request) {
 	if code == store.DictCodeSystemConfig || code == store.DictCodeTradeDay || code == store.DictCodeWorkDay {
 		s.scheduler.Calendar().Invalidate()
 	}
-	if code == store.DictCodeSystemConfig && (key == store.SettingNodeWeights || key == store.SettingConcurrentLimit) {
+	if code == store.DictCodeSystemConfig && key == store.SettingNodeWeights {
 		s.scheduler.InvalidateConcurrencyConfig()
 		s.logf("INFO: updated dict %d key=%s value=%s", code, key, req.ItemValue)
 	}
@@ -463,7 +445,7 @@ func (s *Server) handleDeleteDictItem(w http.ResponseWriter, r *http.Request) {
 	if code == store.DictCodeSystemConfig || code == store.DictCodeTradeDay || code == store.DictCodeWorkDay {
 		s.scheduler.Calendar().Invalidate()
 	}
-	if code == store.DictCodeSystemConfig && (key == store.SettingNodeWeights || key == store.SettingConcurrentLimit) {
+	if code == store.DictCodeSystemConfig && key == store.SettingNodeWeights {
 		s.scheduler.InvalidateConcurrencyConfig()
 		s.logf("INFO: deleted dict %d key=%s", code, key)
 	}
