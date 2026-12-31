@@ -259,3 +259,53 @@ func TestRenderCollectionJobWithOptions_IncrementalMongoAndES(t *testing.T) {
 		t.Fatalf("es search[0].query = %q", q)
 	}
 }
+
+func TestResolveMaxValueInspectTarget(t *testing.T) {
+	// HDFS/Hive target with url routes to hivereader with normalized jdbcUrl.
+	hiveDst := &store.DataSource{
+		Plugin:       "hdfswriter",
+		TargetFamily: store.TargetFamilyHDFS,
+		Config:       json.RawMessage(`{"defaultFS":"hdfs://nn","hdfsPrefix":"/ods","url":"jdbc:hive2://hive:10000/default","username":"hive","password":"secret"}`),
+	}
+	plugin, param, viaHive := resolveMaxValueInspectTarget(hiveDst)
+	if plugin != "hivereader" || !viaHive {
+		t.Fatalf("expected hivereader routing (viaHive=true), got plugin=%q viaHive=%v", plugin, viaHive)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(param, &m); err != nil {
+		t.Fatalf("unmarshal hive param: %v", err)
+	}
+	if m["jdbcUrl"] != "jdbc:hive2://hive:10000/default" || m["username"] != "hive" || m["password"] != "secret" {
+		t.Fatalf("unexpected hive inspect param: %#v", m)
+	}
+
+	// Pure HDFS target without HiveServer2 URL stays on hdfswriter.
+	pureHDFS := &store.DataSource{
+		Plugin:       "hdfswriter",
+		TargetFamily: store.TargetFamilyHDFS,
+		Config:       json.RawMessage(`{"defaultFS":"hdfs://nn","hdfsPrefix":"/ods"}`),
+	}
+	plugin, _, viaHive = resolveMaxValueInspectTarget(pureHDFS)
+	if plugin != "hdfswriter" || viaHive {
+		t.Fatalf("expected hdfswriter routing (viaHive=false), got plugin=%q viaHive=%v", plugin, viaHive)
+	}
+
+	// RDBMS target stays on its own plugin.
+	mysqlDst := &store.DataSource{
+		Plugin: "mysqlwriter",
+		Config: json.RawMessage(`{"username":"root"}`),
+	}
+	plugin, _, viaHive = resolveMaxValueInspectTarget(mysqlDst)
+	if plugin != "mysqlwriter" || viaHive {
+		t.Fatalf("expected mysqlwriter routing, got plugin=%q viaHive=%v", plugin, viaHive)
+	}
+}
+
+func TestIsZeroNumeric(t *testing.T) {
+	if !isZeroNumeric(0) || !isZeroNumeric(int64(0)) || !isZeroNumeric(float64(0)) || !isZeroNumeric(json.Number("0")) {
+		t.Fatalf("expected zero numeric values to return true")
+	}
+	if isZeroNumeric(int64(42)) || isZeroNumeric("0") || isZeroNumeric(nil) {
+		t.Fatalf("expected non-zero/non-numeric values to return false")
+	}
+}

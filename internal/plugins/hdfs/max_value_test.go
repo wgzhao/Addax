@@ -10,31 +10,17 @@ import (
 	"github.com/wgzhao/addax/internal/spi"
 )
 
-func TestBuildHiveMaxValueSQL(t *testing.T) {
-	got := buildHiveMaxValueSQL("ods", "crm_customer", "id", "dt = '20261229'")
-	want := "SELECT MAX(`id`) AS max_val FROM `ods`.`crm_customer` WHERE dt = '20261229'"
-	if got != want {
-		t.Fatalf("got %q, want %q", got, want)
-	}
-
-	gotNoPart := buildHiveMaxValueSQL("ods", "crm_customer", "id", "")
-	wantNoPart := "SELECT MAX(`id`) AS max_val FROM `ods`.`crm_customer`"
-	if gotNoPart != wantNoPart {
-		t.Fatalf("got %q, want %q", gotNoPart, wantNoPart)
-	}
-}
-
-func TestNormalizeHiveMaxValue(t *testing.T) {
-	if got := normalizeHiveMaxValue(nil); got != nil {
+func TestNormalizeHDFSMaxValue(t *testing.T) {
+	if got := normalizeHDFSMaxValue(nil); got != nil {
 		t.Fatalf("expected nil for nil, got %v", got)
 	}
-	if got := normalizeHiveMaxValue(int64(0)); got != nil {
+	if got := normalizeHDFSMaxValue(int64(0)); got != nil {
 		t.Fatalf("expected nil for 0, got %v", got)
 	}
-	if got := normalizeHiveMaxValue(int64(123)); got != int64(123) {
+	if got := normalizeHDFSMaxValue(int64(123)); got != int64(123) {
 		t.Fatalf("expected 123, got %v", got)
 	}
-	if got := normalizeHiveMaxValue([]byte("2026-12-30")); got != "2026-12-30" {
+	if got := normalizeHDFSMaxValue([]byte("2026-12-30")); got != "2026-12-30" {
 		t.Fatalf("expected string date, got %v", got)
 	}
 }

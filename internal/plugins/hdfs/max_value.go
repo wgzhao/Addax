@@ -3,43 +3,26 @@ package hdfsplugin
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math/big"
-	"net/url"
 	"path"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
-	hivego "github.com/wgzhao/hive-go"
-	_ "github.com/wgzhao/hive-go/driver"
-
 	"github.com/wgzhao/addax/internal/columnar"
-	"github.com/wgzhao/addax/internal/config"
 	"github.com/wgzhao/addax/internal/fileformat"
 	"github.com/wgzhao/addax/internal/spi"
 )
 
 type maxValueParam struct {
 	readerRawParam
-	URL            string          `json:"url"`
-	JDBCURL        string          `json:"jdbcUrl"`
-	Password       string          `json:"password"`
-	HdfsPrefix     string          `json:"hdfsPrefix"`
-	StorageFormat  string          `json:"storageFormat"`
-	EnableKerberos config.FlexBool `json:"enableKerberos"`
-}
-
-func (p *maxValueParam) resolveHiveJDBCURL() string {
-	if u := strings.TrimSpace(p.URL); u != "" {
-		return u
-	}
-	return strings.TrimSpace(p.JDBCURL)
+	HdfsPrefix    string `json:"hdfsPrefix"`
+	StorageFormat string `json:"storageFormat"`
 }
 
 func (p *maxValueParam) resolveFileType() string {
@@ -56,13 +39,12 @@ func (p *maxValueParam) resolveFileType() string {
 	return strings.ToUpper(ft)
 }
 
-// GetMaxValue implements spi.MaxValueReader for HDFS/Hive targets.
+// GetMaxValue implements spi.MaxValueReader for pure HDFS and local file://
+// targets by scanning ORC/Parquet/CSV/Text files under the target directory.
 //
-// When the target datasource configures a HiveServer2 JDBC URL (`url` or
-// `jdbcUrl`), it executes `SELECT MAX(\`<col>\`) AS max_val FROM ...` via the
-// pure-Go hive-go driver, matching addax-admin's HdfsTargetAdapter behavior.
-// When no HiveServer2 URL is configured (pure HDFS or local file:// target),
-// it scans the target directory's ORC/Parquet/CSV/Text files directly.
+// Targets backed by HiveServer2 JDBC URLs are routed by the scheduler to the
+// `hivereader` plugin (rdbms.Introspector + hive.Dialect) so this plugin stays
+// free of HiveServer2 driver dependencies.
 func (i *Introspector) GetMaxValue(ctx context.Context, rawParam json.RawMessage, req spi.MaxValueRequest) (any, error) {
 	col := strings.TrimSpace(req.Column)
 	table := strings.TrimSpace(req.Table)
@@ -78,89 +60,10 @@ func (i *Introspector) GetMaxValue(ctx context.Context, rawParam json.RawMessage
 		}
 	}
 
-	if jdbcURL := p.resolveHiveJDBCURL(); jdbcURL != "" {
-		if p.HaveKerberos.Bool() || p.EnableKerberos.Bool() {
-			return nil, fmt.Errorf("hdfs max-value: HiveServer2 Kerberos authentication is not supported by pure-Go hive-go driver")
-		}
-		return queryHiveMaxValue(ctx, jdbcURL, p.Username, p.Password, schema, table, col, req.PartitionFilter)
-	}
-
 	return i.scanHDFSMaxValue(ctx, rawParam, &p, schema, table, col, req.PartitionFilter)
 }
 
-func quoteHiveIdent(ident string) string {
-	return "`" + strings.ReplaceAll(strings.TrimSpace(ident), "`", "``") + "`"
-}
-
-func buildHiveMaxValueSQL(schema, table, col, partitionFilter string) string {
-	target := quoteHiveIdent(table)
-	if strings.TrimSpace(schema) != "" {
-		target = quoteHiveIdent(schema) + "." + target
-	}
-	q := fmt.Sprintf("SELECT MAX(%s) AS max_val FROM %s", quoteHiveIdent(col), target)
-	if pf := strings.TrimSpace(partitionFilter); pf != "" {
-		q += " WHERE " + pf
-	}
-	return q
-}
-
-func buildHiveDSN(jdbcURL, username, password string) (string, error) {
-	raw := strings.TrimSpace(jdbcURL)
-	if raw == "" {
-		return "", fmt.Errorf("hive jdbcUrl is empty")
-	}
-	cfg, err := hivego.ParseDSN(raw)
-	if err != nil {
-		return "", fmt.Errorf("parse hive jdbcUrl %q: %w", jdbcURL, err)
-	}
-	var params []string
-	if username != "" && cfg.Username == "" {
-		params = append(params, "user="+url.QueryEscape(username))
-	}
-	if password != "" && cfg.Password == "" {
-		params = append(params, "password="+url.QueryEscape(password))
-	}
-	if len(params) == 0 {
-		return raw, nil
-	}
-	sep := "?"
-	if strings.Contains(raw, "?") {
-		sep = "&"
-	}
-	dsn := raw + sep + strings.Join(params, "&")
-	if _, err := hivego.ParseDSN(dsn); err != nil {
-		return "", fmt.Errorf("validate hive dsn: %w", err)
-	}
-	return dsn, nil
-}
-
-func queryHiveMaxValue(ctx context.Context, jdbcURL, username, password, schema, table, col, partitionFilter string) (any, error) {
-	dsn, err := buildHiveDSN(jdbcURL, username, password)
-	if err != nil {
-		return nil, fmt.Errorf("hive max-value build dsn: %w", err)
-	}
-	db, err := sql.Open("hive", dsn)
-	if err != nil {
-		return nil, fmt.Errorf("hive max-value open db: %w", err)
-	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
-	db.SetConnMaxLifetime(2 * time.Minute)
-
-	q := buildHiveMaxValueSQL(schema, table, col, partitionFilter)
-	var val any
-	if err := db.QueryRowContext(ctx, q).Scan(&val); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("hive max-value query %q: %w", q, err)
-	}
-	return normalizeHiveMaxValue(val), nil
-}
-
-// normalizeHiveMaxValue matches addax-admin's HdfsTargetAdapter.queryMaxValue:
-// NULL or numeric 0 means the partition holds no usable watermark yet.
-func normalizeHiveMaxValue(val any) any {
+func normalizeHDFSMaxValue(val any) any {
 	if val == nil {
 		return nil
 	}
@@ -290,7 +193,7 @@ func (i *Introspector) scanHDFSMaxValue(
 	if !tracker.hasVal {
 		return nil, nil
 	}
-	return normalizeHiveMaxValue(tracker.val), nil
+	return normalizeHDFSMaxValue(tracker.val), nil
 }
 
 func inferFileTypeFromName(filePath string) string {

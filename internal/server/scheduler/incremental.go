@@ -368,10 +368,11 @@ func (s *Scheduler) LookupIncrementalRenderOptions(
 	targetCol := resolveTargetColumnName(mappings, srcCol)
 	partFilter := buildTargetPartitionFilter(partitions, lastDate)
 
+	inspectPlugin, inspectParam, viaHive := resolveMaxValueInspectTarget(dst)
 	res := s.Inspect(ctx, workerproto.InspectRequestPayload{
 		Action: "max-value",
-		Plugin: dst.Plugin,
-		Param:  dst.Config,
+		Plugin: inspectPlugin,
+		Param:  inspectParam,
 		Schema: strings.TrimSpace(col.TargetSchema),
 		Table:  strings.TrimSpace(col.TargetTable),
 		Column: targetCol,
@@ -379,7 +380,7 @@ func (s *Scheduler) LookupIncrementalRenderOptions(
 	}, dst.WorkerLabels)
 	if !res.OK {
 		msg := fmt.Sprintf("cannot read target max value for %s.%s(%s) on %s (lastBizDate=%s): %s",
-			col.TargetSchema, col.TargetTable, targetCol, dst.Plugin, lastDate, res.Error)
+			col.TargetSchema, col.TargetTable, targetCol, inspectPlugin, lastDate, res.Error)
 		s.logger.Printf("WARN: collection %s (%s): %s; falling back to default filter", col.ID, col.Name, msg)
 		return RenderOptions{MaxValueFallback: true, IncrementalWarning: msg}
 	}
@@ -393,6 +394,11 @@ func (s *Scheduler) LookupIncrementalRenderOptions(
 		s.logger.Printf("WARN: collection %s (%s): %s; falling back to default filter", col.ID, col.Name, msg)
 		return RenderOptions{MaxValueFallback: true, IncrementalWarning: msg}
 	}
+	if viaHive && isZeroNumeric(payload.Value) {
+		// Match addax-admin HdfsTargetAdapter.queryMaxValue: numeric 0 on Hive
+		// means the partition holds no usable watermark yet.
+		payload.Value = nil
+	}
 	if payload.Value == nil {
 		msg := fmt.Sprintf("target max value for %s.%s(%s) is NULL (lastBizDate=%s)",
 			col.TargetSchema, col.TargetTable, targetCol, lastDate)
@@ -403,6 +409,72 @@ func (s *Scheduler) LookupIncrementalRenderOptions(
 		MaxValue:    payload.Value,
 		HasMaxValue: true,
 	}
+}
+
+// resolveMaxValueInspectTarget routes HDFS/Hive targets that carry a HiveServer2
+// JDBC URL (`url` or `jdbcUrl`) to `hivereader` so HiveServer2 SQL execution
+// reuses hive.Dialect + rdbms.Introspector and `hdfs` stays pure-HDFS.
+func resolveMaxValueInspectTarget(dst *store.DataSource) (plugin string, param json.RawMessage, viaHive bool) {
+	if dst == nil {
+		return "", nil, false
+	}
+	if !isHDFSWriter(dst.Plugin, dst.TargetFamily) {
+		return dst.Plugin, dst.Config, false
+	}
+	cfg := cloneJSONMap(dst.Config)
+	hiveURL := ""
+	for _, key := range []string{"url", "jdbcUrl"} {
+		if s, ok := cfg[key].(string); ok {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				hiveURL = trimmed
+				break
+			}
+		}
+	}
+	if hiveURL == "" {
+		return dst.Plugin, dst.Config, false
+	}
+	hiveParam := map[string]any{
+		"jdbcUrl": hiveURL,
+	}
+	if u, ok := cfg["username"].(string); ok && strings.TrimSpace(u) != "" {
+		hiveParam["username"] = strings.TrimSpace(u)
+	}
+	if pw, ok := cfg["password"].(string); ok && pw != "" {
+		hiveParam["password"] = pw
+	}
+	for _, kb := range []string{"enableKerberos", "haveKerberos"} {
+		if v, ok := cfg[kb]; ok {
+			hiveParam[kb] = v
+		}
+	}
+	raw, err := json.Marshal(hiveParam)
+	if err != nil {
+		return dst.Plugin, dst.Config, false
+	}
+	return "hivereader", json.RawMessage(raw), true
+}
+
+func isZeroNumeric(val any) bool {
+	switch v := val.(type) {
+	case int:
+		return v == 0
+	case int32:
+		return v == 0
+	case int64:
+		return v == 0
+	case uint64:
+		return v == 0
+	case float32:
+		return v == 0
+	case float64:
+		return v == 0
+	case json.Number:
+		if n, err := v.Float64(); err == nil {
+			return n == 0
+		}
+	}
+	return false
 }
 
 func (s *Scheduler) findPreviousCollectedDate(ctx context.Context, colID, triggerType, bizDate string) string {
