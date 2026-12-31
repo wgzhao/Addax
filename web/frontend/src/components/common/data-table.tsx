@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import {
   flexRender,
   getCoreRowModel,
@@ -6,11 +6,16 @@ import {
   getSortedRowModel,
   useReactTable,
   type ColumnDef,
+  type OnChangeFn,
+  type PaginationState,
+  type Row,
+  type RowSelectionState,
   type SortingState,
 } from '@tanstack/react-table';
-import { ArrowUpDown, ChevronLeft, ChevronRight, Loader2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, ArrowUpDown, ChevronLeft, ChevronRight, Loader2 } from 'lucide-react';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Button } from '@/components/ui/button';
+import { NativeSelect } from '@/components/ui/native-select';
 import { cn } from '@/lib/utils';
 
 interface DataTableProps<T> {
@@ -18,7 +23,18 @@ interface DataTableProps<T> {
   data: T[];
   loading?: boolean;
   emptyText?: string;
+  emptyContent?: ReactNode;
   pageSize?: number;
+  pageSizeOptions?: number[];
+  pagination?: PaginationState;
+  onPaginationChange?: OnChangeFn<PaginationState>;
+  sorting?: SortingState;
+  onSortingChange?: OnChangeFn<SortingState>;
+  manualSorting?: boolean;
+  enableRowSelection?: boolean | ((row: Row<T>) => boolean);
+  rowSelection?: RowSelectionState;
+  onRowSelectionChange?: OnChangeFn<RowSelectionState>;
+  getRowClassName?: (row: T) => string | undefined;
   getRowId?: (row: T, index: number) => string;
 }
 
@@ -27,21 +43,46 @@ export function DataTable<T>({
   data,
   loading = false,
   emptyText = '暂无数据',
+  emptyContent,
   pageSize = 20,
+  pageSizeOptions,
+  pagination: controlledPagination,
+  onPaginationChange,
+  sorting: controlledSorting,
+  onSortingChange,
+  manualSorting = false,
+  enableRowSelection = false,
+  rowSelection,
+  onRowSelectionChange,
+  getRowClassName,
   getRowId,
 }: DataTableProps<T>) {
-  const [sorting, setSorting] = useState<SortingState>([]);
+  const [internalSorting, setInternalSorting] = useState<SortingState>([]);
+  const [internalPagination, setInternalPagination] = useState<PaginationState>({
+    pageIndex: 0,
+    pageSize,
+  });
+
+  const sorting = controlledSorting ?? internalSorting;
+  const pagination = controlledPagination ?? internalPagination;
 
   const table = useReactTable({
     data,
     columns,
-    state: { sorting },
-    onSortingChange: setSorting,
+    state: {
+      sorting,
+      pagination,
+      ...(rowSelection !== undefined ? { rowSelection } : {}),
+    },
+    manualSorting,
+    enableRowSelection,
+    onSortingChange: onSortingChange ?? setInternalSorting,
+    onPaginationChange: onPaginationChange ?? setInternalPagination,
+    onRowSelectionChange,
     getCoreRowModel: getCoreRowModel(),
-    getSortedRowModel: getSortedRowModel(),
+    getSortedRowModel: manualSorting ? undefined : getSortedRowModel(),
     getPaginationRowModel: getPaginationRowModel(),
     getRowId,
-    initialState: { pagination: { pageSize } },
   });
 
   return (
@@ -52,8 +93,9 @@ export function DataTable<T>({
             <TableRow key={group.id}>
               {group.headers.map(header => {
                 const canSort = header.column.getCanSort();
+                const sortDir = header.column.getIsSorted();
                 return (
-                  <TableHead key={header.id}>
+                  <TableHead key={header.id} className={cn((header.column.columnDef.meta as any)?.headerClassName)}>
                     {header.isPlaceholder ? null : canSort ? (
                       <button
                         type="button"
@@ -61,7 +103,13 @@ export function DataTable<T>({
                         onClick={header.column.getToggleSortingHandler()}
                       >
                         {flexRender(header.column.columnDef.header, header.getContext())}
-                        <ArrowUpDown className="size-3 opacity-60" />
+                        {sortDir === 'asc' ? (
+                          <ArrowUp className="size-3 text-primary" />
+                        ) : sortDir === 'desc' ? (
+                          <ArrowDown className="size-3 text-primary" />
+                        ) : (
+                          <ArrowUpDown className="size-3 opacity-60" />
+                        )}
                       </button>
                     ) : (
                       flexRender(header.column.columnDef.header, header.getContext())
@@ -84,13 +132,20 @@ export function DataTable<T>({
             </TableRow>
           ) : table.getRowModel().rows.length === 0 ? (
             <TableRow>
-              <TableCell colSpan={columns.length} className="h-28 text-center text-muted-foreground">
-                {emptyText}
+              <TableCell colSpan={columns.length} className="h-32 text-center text-muted-foreground">
+                {emptyContent ?? emptyText}
               </TableCell>
             </TableRow>
           ) : (
             table.getRowModel().rows.map(row => (
-              <TableRow key={row.id}>
+              <TableRow
+                key={row.id}
+                data-state={row.getIsSelected() ? 'selected' : undefined}
+                className={cn(
+                  row.getIsSelected() && 'bg-primary/5 hover:bg-primary/10',
+                  getRowClassName?.(row.original)
+                )}
+              >
                 {row.getVisibleCells().map(cell => (
                   <TableCell key={cell.id} className={cn((cell.column.columnDef.meta as any)?.className)}>
                     {flexRender(cell.column.columnDef.cell, cell.getContext())}
@@ -102,31 +157,49 @@ export function DataTable<T>({
         </TableBody>
       </Table>
 
-      {table.getPageCount() > 1 && (
-        <div className="flex items-center justify-between border-t border-border px-4 py-2.5 text-xs text-muted-foreground">
-          <span>
-            共 {data.length} 条 · 第 {table.getState().pagination.pageIndex + 1} / {table.getPageCount()} 页
-          </span>
-          <div className="flex items-center gap-1.5">
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={!table.getCanPreviousPage()}
-              onClick={() => table.previousPage()}
-            >
-              <ChevronLeft className="size-3.5" />
-              上一页
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={!table.getCanNextPage()}
-              onClick={() => table.nextPage()}
-            >
-              下一页
-              <ChevronRight className="size-3.5" />
-            </Button>
+      {(table.getPageCount() > 1 || (pageSizeOptions && data.length > 0)) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-2.5 text-xs text-muted-foreground">
+          <div className="flex items-center gap-3">
+            <span>
+              共 {data.length} 条 · 第 {table.getState().pagination.pageIndex + 1} / {Math.max(1, table.getPageCount())} 页
+            </span>
+            {pageSizeOptions && pageSizeOptions.length > 0 && (
+              <div className="flex items-center gap-1.5">
+                <span>每页</span>
+                <NativeSelect
+                  className="h-7 w-16 text-xs"
+                  value={String(table.getState().pagination.pageSize)}
+                  onChange={e => table.setPageSize(Number(e.target.value))}
+                >
+                  {pageSizeOptions.map(n => (
+                    <option key={n} value={String(n)}>{n}</option>
+                  ))}
+                </NativeSelect>
+              </div>
+            )}
           </div>
+          {table.getPageCount() > 1 && (
+            <div className="flex items-center gap-1.5">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!table.getCanPreviousPage()}
+                onClick={() => table.previousPage()}
+              >
+                <ChevronLeft className="size-3.5" />
+                上一页
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!table.getCanNextPage()}
+                onClick={() => table.nextPage()}
+              >
+                下一页
+                <ChevronRight className="size-3.5" />
+              </Button>
+            </div>
+          )}
         </div>
       )}
     </div>
