@@ -30,15 +30,17 @@ import (
 
 // Options configures the HTTP API server handler.
 type Options struct {
-	Version           string
-	WebDir            string
-	EmbeddedFS        fs.FS
-	AuthEnabled       bool
-	JWTSecret         string
-	JWTTTL            time.Duration
-	SecretKey         string
-	PreviousSecretKey string
-	Logger            *log.Logger
+	Version              string
+	WebDir               string
+	EmbeddedFS           fs.FS
+	AuthEnabled          bool
+	JWTSecret            string
+	JWTTTL               time.Duration
+	SecretKey            string
+	PreviousSecretKey    string
+	TradeCalendarURL     string
+	TradeCalendarTimeout time.Duration
+	Logger               *log.Logger
 }
 
 // Server wires HTTP routes to the backing Store and Scheduler.
@@ -52,6 +54,7 @@ type Server struct {
 	jwt             *JWTManager
 	secrets         *SecretBox
 	alerts          *AlertEngine
+	tradeCalClient  *http.Client
 	revokedMu       sync.RWMutex
 	revokedTokens   map[string]int64
 	deniedAuditMu   sync.Mutex
@@ -76,6 +79,7 @@ func NewServer(st store.Store, sched *scheduler.Scheduler, opts Options) *Server
 		jwt:             NewJWTManager(opts.JWTSecret, opts.JWTTTL),
 		secrets:         secrets,
 		alerts:          alerts,
+		tradeCalClient:  newTradeCalendarHTTPClient(opts.TradeCalendarTimeout),
 		revokedTokens:   make(map[string]int64),
 		deniedAuditLast: make(map[string]int64),
 	}
@@ -306,6 +310,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/v1/dicts/{code}/items/{key}", s.handleDeleteDictItem)
 	s.mux.HandleFunc("GET /api/v1/calendars/{calendar}/dates", s.handleListCalendarDates)
 	s.mux.HandleFunc("POST /api/v1/calendars/{calendar}/generate", s.handleGenerateCalendar)
+	s.mux.HandleFunc("POST /api/v1/calendars/{calendar}/refresh-trade/{year}", s.handleRefreshTradeCalendar)
 	s.mux.HandleFunc("POST /api/v1/calendars/{calendar}/dates", s.handleAddCalendarDate)
 	s.mux.HandleFunc("DELETE /api/v1/calendars/{calendar}/dates/{date}", s.handleDeleteCalendarDate)
 	s.mux.HandleFunc("GET /api/v1/day-cut/status", s.handleDayCutStatus)

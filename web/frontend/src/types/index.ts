@@ -681,6 +681,16 @@ export interface CalendarDatesResponse {
   coverageWarning?: string;
 }
 
+export interface TradeCalendarRefreshResult {
+  year: number;
+  source: 'SSE' | 'FALLBACK' | string;
+  tradingDays: number;
+  added: number;
+  removed: number;
+  removedDates: string[];
+  warning?: string;
+}
+
 // --- M3: Failure Facts, Alerting, RBAC & Audit ---
 
 export interface FailureFact {

@@ -106,27 +106,29 @@ func runMigrateFromAdmin(args []string) int {
 
 func runServer() int {
 	var (
-		showVersion       = flag.Bool("version", false, "print version information and exit")
-		showVersionSh     = flag.Bool("v", false, "shorthand for --version")
-		listenAddr        = flag.String("listen", ":8080", "HTTP listen address (e.g. :8080 or 127.0.0.1:8080)")
-		dataDir           = flag.String("data-dir", "./data", "directory for SQLite database and server state")
-		dsn               = flag.String("dsn", "", "database DSN: SQLite file path or postgres://... URL (overrides --data-dir)")
-		workerToken       = flag.String("worker-token", "", "shared bearer token required for worker registration (fallback: ADDAX_WORKER_TOKEN)")
-		localWorker       = flag.Bool("local-worker", true, "start built-in local worker inside addax-server")
-		localWorkerID     = flag.String("local-worker-id", "local", "worker ID for built-in local worker")
-		localWorkerSlots  = flag.Int("local-worker-slots", 4, "max concurrent executions for built-in local worker")
-		localWorkerLabels = flag.String("local-worker-labels", "local=true,zone=default", "comma-separated labels for built-in local worker")
-		addaxBin          = flag.String("addax-bin", "", "path to addax binary used by built-in local worker (auto-discovered if omitted)")
-		webDir            = flag.String("web-dir", "", "optional external directory serving frontend static files (overrides embedded UI)")
-		authEnabled       = flag.Bool("auth", false, "enable JWT authentication and RBAC enforcement (fallback: ADDAX_AUTH_ENABLED=true)")
-		jwtSecret         = flag.String("jwt-secret", "", "HS256 JWT signing secret (fallback: ADDAX_JWT_SECRET)")
-		secretKey         = flag.String("secret-key", "", "AES-256-GCM key for alert channel secrets (fallback: ADDAX_SECRET_KEY)")
-		prevSecretKey     = flag.String("previous-secret-key", "", "previous AES-256-GCM key for rotation (fallback: ADDAX_SECRET_KEY_PREVIOUS)")
-		adminUser         = flag.String("admin-user", "admin", "initial admin username when --auth is enabled and users table is empty (fallback: ADDAX_ADMIN_USER)")
-		adminPassword     = flag.String("admin-password", "", "initial admin password when --auth is enabled and users table is empty (fallback: ADDAX_ADMIN_PASSWORD, default admin123)")
-		snapshotRetention = flag.Int("snapshot-retention-count", scheduler.DefaultSnapshotRetentionCount, "number of most recent execution job snapshots kept per collection/job (fallback: ADDAX_SNAPSHOT_RETENTION_COUNT; <1 disables purge)")
-		logRetentionDays  = flag.Int("log-retention-days", scheduler.DefaultLogRetentionDays, "number of days to retain raw execution logs (fallback: ADDAX_LOG_RETENTION_DAYS; <1 disables purge)")
-		failureRetention  = flag.Int("failure-retention-days", scheduler.DefaultFailureRetentionDays, "number of days to retain failure facts (fallback: ADDAX_FAILURE_RETENTION_DAYS; <1 disables purge; min 30)")
+		showVersion          = flag.Bool("version", false, "print version information and exit")
+		showVersionSh        = flag.Bool("v", false, "shorthand for --version")
+		listenAddr           = flag.String("listen", ":8080", "HTTP listen address (e.g. :8080 or 127.0.0.1:8080)")
+		dataDir              = flag.String("data-dir", "./data", "directory for SQLite database and server state")
+		dsn                  = flag.String("dsn", "", "database DSN: SQLite file path or postgres://... URL (overrides --data-dir)")
+		workerToken          = flag.String("worker-token", "", "shared bearer token required for worker registration (fallback: ADDAX_WORKER_TOKEN)")
+		localWorker          = flag.Bool("local-worker", true, "start built-in local worker inside addax-server")
+		localWorkerID        = flag.String("local-worker-id", "local", "worker ID for built-in local worker")
+		localWorkerSlots     = flag.Int("local-worker-slots", 4, "max concurrent executions for built-in local worker")
+		localWorkerLabels    = flag.String("local-worker-labels", "local=true,zone=default", "comma-separated labels for built-in local worker")
+		addaxBin             = flag.String("addax-bin", "", "path to addax binary used by built-in local worker (auto-discovered if omitted)")
+		webDir               = flag.String("web-dir", "", "optional external directory serving frontend static files (overrides embedded UI)")
+		authEnabled          = flag.Bool("auth", false, "enable JWT authentication and RBAC enforcement (fallback: ADDAX_AUTH_ENABLED=true)")
+		jwtSecret            = flag.String("jwt-secret", "", "HS256 JWT signing secret (fallback: ADDAX_JWT_SECRET)")
+		secretKey            = flag.String("secret-key", "", "AES-256-GCM key for alert channel secrets (fallback: ADDAX_SECRET_KEY)")
+		prevSecretKey        = flag.String("previous-secret-key", "", "previous AES-256-GCM key for rotation (fallback: ADDAX_SECRET_KEY_PREVIOUS)")
+		adminUser            = flag.String("admin-user", "admin", "initial admin username when --auth is enabled and users table is empty (fallback: ADDAX_ADMIN_USER)")
+		adminPassword        = flag.String("admin-password", "", "initial admin password when --auth is enabled and users table is empty (fallback: ADDAX_ADMIN_PASSWORD, default admin123)")
+		snapshotRetention    = flag.Int("snapshot-retention-count", scheduler.DefaultSnapshotRetentionCount, "number of most recent execution job snapshots kept per collection/job (fallback: ADDAX_SNAPSHOT_RETENTION_COUNT; <1 disables purge)")
+		logRetentionDays     = flag.Int("log-retention-days", scheduler.DefaultLogRetentionDays, "number of days to retain raw execution logs (fallback: ADDAX_LOG_RETENTION_DAYS; <1 disables purge)")
+		failureRetention     = flag.Int("failure-retention-days", scheduler.DefaultFailureRetentionDays, "number of days to retain failure facts (fallback: ADDAX_FAILURE_RETENTION_DAYS; <1 disables purge; min 30)")
+		tradeCalendarURL     = flag.String("trade-calendar-url", "", "external trading calendar endpoint URL (fallback: ADDAX_TRADE_CALENDAR_URL)")
+		tradeCalendarTimeout = flag.Int("trade-calendar-timeout-ms", int(api.DefaultTradeCalendarTimeout/time.Millisecond), "timeout in ms for external trading calendar sync (fallback: ADDAX_TRADE_CALENDAR_TIMEOUT_MS)")
 	)
 	flag.Parse()
 
@@ -220,15 +222,26 @@ func runServer() int {
 		}
 	}
 
+	effectiveTradeCalURL := firstNonEmpty(*tradeCalendarURL, os.Getenv("ADDAX_TRADE_CALENDAR_URL"))
+	effectiveTradeCalTimeoutMs := resolveIntSetting("ADDAX_TRADE_CALENDAR_TIMEOUT_MS", "trade-calendar-timeout-ms", *tradeCalendarTimeout, logger)
+	if effectiveTradeCalTimeoutMs <= 0 {
+		effectiveTradeCalTimeoutMs = int(api.DefaultTradeCalendarTimeout / time.Millisecond)
+	}
+	if effectiveTradeCalURL != "" {
+		logger.Printf("INFO: external trade calendar URL configured: %s (timeout=%dms)", effectiveTradeCalURL, effectiveTradeCalTimeoutMs)
+	}
+
 	handler := api.NewServer(st, sched, api.Options{
-		Version:           version,
-		WebDir:            strings.TrimSpace(*webDir),
-		EmbeddedFS:        web.StaticFS,
-		AuthEnabled:       effectiveAuth,
-		JWTSecret:         effectiveJWT,
-		SecretKey:         effectiveSecret,
-		PreviousSecretKey: effectivePrevSecret,
-		Logger:            logger,
+		Version:              version,
+		WebDir:               strings.TrimSpace(*webDir),
+		EmbeddedFS:           web.StaticFS,
+		AuthEnabled:          effectiveAuth,
+		JWTSecret:            effectiveJWT,
+		SecretKey:            effectiveSecret,
+		PreviousSecretKey:    effectivePrevSecret,
+		TradeCalendarURL:     effectiveTradeCalURL,
+		TradeCalendarTimeout: time.Duration(effectiveTradeCalTimeoutMs) * time.Millisecond,
+		Logger:               logger,
 	})
 
 	ln, err := net.Listen("tcp", *listenAddr)

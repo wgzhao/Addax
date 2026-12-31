@@ -54,6 +54,7 @@ import type {
   SysItem,
   TableMetadata,
   TargetContractReport,
+  TradeCalendarRefreshResult,
   WorkerInfo,
 } from '@/types';
 
@@ -305,6 +306,10 @@ export const calendarService = {
     api.delete<{ calendar: string; date: string; deleted: boolean }>(
       `/calendars/${calendar}/dates/${encodeURIComponent(date)}`
     ),
+  refreshTrade: (year: number) =>
+    api.post<TradeCalendarRefreshResult>(`/calendars/TRADE_DAY/refresh-trade/${year}`, undefined, {
+      timeoutMs: 30000,
+    }),
 };
 
 export interface FailureQuery {
