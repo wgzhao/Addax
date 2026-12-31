@@ -77,8 +77,16 @@ func ResolveTargetDialect(dst *store.DataSource) string {
 }
 
 // MapTargetType translates a source column's canonical/raw type into a target
-// dialect column type string.
+// dialect column type string using built-in defaults only.
 func MapTargetType(col spi.ColumnMetadata, dialect string) string {
+	return MapTargetTypeWithDict(col, dialect, nil)
+}
+
+// MapTargetTypeWithDict translates a source column's raw/canonical type into a
+// target dialect column type string. For HDFS/Hive targets, entries from
+// dict 2011 (hiveTypeMap, lowercased source type keys) take precedence over
+// built-in rules, matching addax-admin semantics.
+func MapTargetTypeWithDict(col spi.ColumnMetadata, dialect string, hiveTypeMap map[string]string) string {
 	canon := strings.ToUpper(strings.TrimSpace(col.CanonicalType))
 	if canon == "" {
 		canon = inferCanonicalFromRaw(col.RawType)
@@ -91,6 +99,15 @@ func MapTargetType(col spi.ColumnMetadata, dialect string) string {
 		prec = 18
 		if scale <= 0 {
 			scale = 4
+		}
+	}
+
+	if (d == "hive" || d == "hdfs") && len(hiveTypeMap) > 0 {
+		if mapped, ok := lookupHiveTypeMapping(col.RawType, hiveTypeMap); ok {
+			if strings.EqualFold(mapped, "decimal") {
+				return fmt.Sprintf("DECIMAL(%d,%d)", prec, scale)
+			}
+			return strings.ToUpper(mapped)
 		}
 	}
 
@@ -1149,14 +1166,48 @@ func escapeSingleQuote(s string) string {
 	return strings.ReplaceAll(s, "'", "''")
 }
 
+func lookupHiveTypeMapping(rawType string, hiveTypeMap map[string]string) (string, bool) {
+	key := strings.ToLower(strings.TrimSpace(rawType))
+	if key == "" {
+		return "", false
+	}
+	if v, ok := hiveTypeMap[key]; ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v), true
+	}
+	// Fall back to stripping parenthesized length/precision qualifiers so e.g.
+	// "varchar(64)" or "decimal(18,2)" matches dict entries "varchar" / "decimal".
+	if idx := strings.IndexByte(key, '('); idx > 0 {
+		base := strings.TrimSpace(key[:idx])
+		if rest := strings.TrimSpace(key[idx:]); strings.HasSuffix(rest, ")") {
+			if v, ok := hiveTypeMap[base]; ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v), true
+			}
+		}
+	}
+	return "", false
+}
+
 // DiffSourceSchema compares freshly introspected source columns against
 // previously saved column mappings, returning updated mappings and detected
-// schema change records.
+// schema change records using built-in type mappings.
 func DiffSourceSchema(
 	col *store.Collection,
 	prev []store.ColumnMapping,
 	meta *spi.TableMetadata,
 	targetDialect string,
+	now int64,
+) ([]store.ColumnMapping, []store.SchemaChange) {
+	return DiffSourceSchemaWithDict(col, prev, meta, targetDialect, nil, now)
+}
+
+// DiffSourceSchemaWithDict is like DiffSourceSchema but applies dict 2011
+// overrides for HDFS/Hive targets when provided.
+func DiffSourceSchemaWithDict(
+	col *store.Collection,
+	prev []store.ColumnMapping,
+	meta *spi.TableMetadata,
+	targetDialect string,
+	hiveTypeMap map[string]string,
 	now int64,
 ) ([]store.ColumnMapping, []store.SchemaChange) {
 	prevBySrc := make(map[string]store.ColumnMapping, len(prev))
@@ -1171,7 +1222,7 @@ func DiffSourceSchema(
 	for i, sc := range meta.Columns {
 		key := strings.ToLower(strings.TrimSpace(sc.Name))
 		seenInSource[key] = true
-		suggestedTargetType := MapTargetType(sc, targetDialect)
+		suggestedTargetType := MapTargetTypeWithDict(sc, targetDialect, hiveTypeMap)
 
 		if old, existed := prevBySrc[key]; existed {
 			if !strings.EqualFold(old.SourceType, sc.RawType) && old.SourceType != "" {

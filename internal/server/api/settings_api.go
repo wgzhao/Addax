@@ -72,7 +72,7 @@ func (s *Server) refreshCollectionForDayCut(ctx context.Context, col *store.Coll
 
 	now := time.Now().UnixMilli()
 	targetDialect := ResolveTargetDialect(dst)
-	updatedMappings, changes := DiffSourceSchema(col, prevMappings, sourceMeta, targetDialect, now)
+	updatedMappings, changes := DiffSourceSchemaWithDict(col, prevMappings, sourceMeta, targetDialect, s.getHiveTypeMapping(ctx), now)
 
 	if err := s.store.ReplaceColumnMappings(ctx, col.ID, updatedMappings); err != nil {
 		res.Status = "failed"
@@ -402,6 +402,9 @@ func (s *Server) handleUpsertDictItem(w http.ResponseWriter, r *http.Request) {
 	if code == store.DictCodeSystemConfig || code == store.DictCodeTradeDay || code == store.DictCodeWorkDay {
 		s.scheduler.Calendar().Invalidate()
 	}
+	if code == store.DictCodeHiveTypeMap {
+		s.invalidateHiveTypeMapping()
+	}
 	s.recordAudit(r, "dict.item.upsert", "dict_item", fmt.Sprintf("%d:%s", code, key), "", store.AuditOutcomeSuccess, nil)
 	writeJSON(w, http.StatusOK, item)
 }
@@ -422,6 +425,9 @@ func (s *Server) handleDeleteDictItem(w http.ResponseWriter, r *http.Request) {
 	}
 	if code == store.DictCodeSystemConfig || code == store.DictCodeTradeDay || code == store.DictCodeWorkDay {
 		s.scheduler.Calendar().Invalidate()
+	}
+	if code == store.DictCodeHiveTypeMap {
+		s.invalidateHiveTypeMapping()
 	}
 	s.recordAudit(r, "dict.item.delete", "dict_item", fmt.Sprintf("%d:%s", code, key), "", store.AuditOutcomeSuccess, nil)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})

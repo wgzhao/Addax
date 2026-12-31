@@ -46,8 +46,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import { useAuth } from '@/hooks/use-auth';
 import { formatDuration, formatTimestamp } from '@/lib/format';
-import { calendarService, dayCutService, settingsService } from '@/services';
-import type { DayCutRun, SysItem, TradeCalendarRefreshResult } from '@/types';
+import { calendarService, dayCutService, settingsService, typeMappingService } from '@/services';
+import type { DayCutRun, SysItem, TradeCalendarRefreshResult, TypeMapping } from '@/types';
 
 const COMMON_TIMEZONES = [
   'Asia/Shanghai',
@@ -98,6 +98,7 @@ export function SettingsPage() {
           <TabsTrigger value="general">基础参数</TabsTrigger>
           <TabsTrigger value="daycut">切日状态</TabsTrigger>
           <TabsTrigger value="calendar">日历维护</TabsTrigger>
+          <TabsTrigger value="type-mappings">类型映射</TabsTrigger>
           <TabsTrigger value="dicts">字典与模板</TabsTrigger>
         </TabsList>
 
@@ -109,6 +110,9 @@ export function SettingsPage() {
         </TabsContent>
         <TabsContent value="calendar">
           <CalendarTab isAdmin={isAdmin} />
+        </TabsContent>
+        <TabsContent value="type-mappings">
+          <TypeMappingsTab isAdmin={isAdmin} />
         </TabsContent>
         <TabsContent value="dicts">
           <DictTemplatesTab isAdmin={isAdmin} />
@@ -829,7 +833,218 @@ function CalendarTab({ isAdmin }: { isAdmin: boolean }) {
   );
 }
 
-// --- Tab 4: Dictionaries & Job Templates ---
+// --- Tab 4: Type Mappings (Dict 2011) ---
+
+function TypeMappingsTab({ isAdmin }: { isAdmin: boolean }) {
+  const qc = useQueryClient();
+  const [search, setSearch] = useState('');
+  const [editing, setEditing] = useState<{ isNew: boolean; sourceType: string; targetType: string; remark: string } | null>(null);
+  const [deleting, setDeleting] = useState<TypeMapping | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const { data: mappings = [], isFetching, refetch } = useQuery({
+    queryKey: ['type-mappings'],
+    queryFn: typeMappingService.list,
+  });
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return mappings;
+    return mappings.filter(
+      m =>
+        m.sourceType.toLowerCase().includes(q) ||
+        m.targetType.toLowerCase().includes(q) ||
+        (m.remark || '').toLowerCase().includes(q)
+    );
+  }, [mappings, search]);
+
+  const handleSave = async () => {
+    if (!editing) return;
+    const src = editing.sourceType.trim();
+    const dst = editing.targetType.trim();
+    if (!src || !dst) {
+      toast.warning('源类型和目标类型均不能为空');
+      return;
+    }
+    setBusy(true);
+    try {
+      if (editing.isNew) {
+        await typeMappingService.create({ sourceType: src, targetType: dst, remark: editing.remark.trim() });
+        toast.success(`已新增类型映射 ${src} → ${dst}`);
+      } else {
+        await typeMappingService.update(editing.sourceType, { targetType: dst, remark: editing.remark.trim() });
+        toast.success(`已更新类型映射 ${editing.sourceType} → ${dst}`);
+      }
+      setEditing(null);
+      void qc.invalidateQueries({ queryKey: ['type-mappings'] });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存映射失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <Alert variant="info">
+        该映射表（字典 2011）仅作用于 HDFS / Hive 目标端的 Schema 推导与 DDL 计划；未命中的源类型回退内置默认映射。
+        若目标类型填 <code>decimal</code>（无括号），则自动保留源列精度与小数位。保存后立即生效。
+      </Alert>
+
+      <Card>
+        <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 border-b border-border py-3">
+          <div className="flex items-center gap-2">
+            <Input
+              value={search}
+              onChange={e => setSearch(e.target.value)}
+              placeholder="搜索源类型、目标类型或说明…"
+              className="w-64"
+            />
+            <span className="text-xs text-muted-foreground tabular-nums">共 {filtered.length} 条</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <Button variant="outline" size="sm" onClick={() => void refetch()} disabled={isFetching}>
+              <RefreshCw className={isFetching ? 'animate-spin' : ''} />
+              刷新
+            </Button>
+            {isAdmin && (
+              <Button
+                size="sm"
+                onClick={() => setEditing({ isNew: true, sourceType: '', targetType: '', remark: '' })}
+              >
+                <Plus />
+                新增映射
+              </Button>
+            )}
+          </div>
+        </CardHeader>
+        <CardContent className="p-0">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead className="w-[220px]">源类型</TableHead>
+                <TableHead className="w-[220px]">目标类型</TableHead>
+                <TableHead>说明</TableHead>
+                {isAdmin && <TableHead className="w-[140px] text-right">操作</TableHead>}
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {filtered.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={isAdmin ? 4 : 3} className="py-8 text-center text-sm text-muted-foreground">
+                    暂无匹配的类型映射。
+                  </TableCell>
+                </TableRow>
+              ) : (
+                filtered.map(m => (
+                  <TableRow key={m.sourceType}>
+                    <TableCell className="font-mono text-xs font-medium">{m.sourceType}</TableCell>
+                    <TableCell className="font-mono text-xs">{m.targetType}</TableCell>
+                    <TableCell className="text-xs text-muted-foreground">{m.remark || '-'}</TableCell>
+                    {isAdmin && (
+                      <TableCell className="text-right">
+                        <div className="inline-flex items-center gap-1">
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            title="编辑"
+                            onClick={() =>
+                              setEditing({
+                                isNew: false,
+                                sourceType: m.sourceType,
+                                targetType: m.targetType,
+                                remark: m.remark || '',
+                              })
+                            }
+                          >
+                            <Edit3 />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            title="删除"
+                            onClick={() => setDeleting(m)}
+                          >
+                            <Trash2 className="text-destructive" />
+                          </Button>
+                        </div>
+                      </TableCell>
+                    )}
+                  </TableRow>
+                ))
+              )}
+            </TableBody>
+          </Table>
+        </CardContent>
+      </Card>
+
+      <Dialog open={Boolean(editing)} onOpenChange={open => { if (!open) setEditing(null); }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{editing?.isNew ? '新增类型映射' : `编辑类型映射：${editing?.sourceType}`}</DialogTitle>
+          </DialogHeader>
+          {editing && (
+            <DialogBody className="space-y-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="tm-source">源类型 *</Label>
+                <Input
+                  id="tm-source"
+                  disabled={!editing.isNew}
+                  placeholder="例如 varchar、decimal、bigint unsigned"
+                  value={editing.sourceType}
+                  onChange={e => setEditing({ ...editing, sourceType: e.target.value })}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="tm-target">目标类型（ODS / Hive） *</Label>
+                <Input
+                  id="tm-target"
+                  placeholder="例如 string、decimal、bigint"
+                  value={editing.targetType}
+                  onChange={e => setEditing({ ...editing, targetType: e.target.value })}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="tm-remark">说明</Label>
+                <Input
+                  id="tm-remark"
+                  value={editing.remark}
+                  onChange={e => setEditing({ ...editing, remark: e.target.value })}
+                />
+              </div>
+            </DialogBody>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setEditing(null)}>取消</Button>
+            <Button disabled={busy} onClick={() => void handleSave()}>保存</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <ConfirmDialog
+        open={Boolean(deleting)}
+        onOpenChange={open => { if (!open) setDeleting(null); }}
+        title="删除类型映射"
+        description={`确定删除源类型「${deleting?.sourceType}」到「${deleting?.targetType}」的映射吗？删除后将回退到默认映射规则。`}
+        confirmText="确认删除"
+        destructive
+        onConfirm={async () => {
+          if (!deleting) return;
+          try {
+            await typeMappingService.remove(deleting.sourceType);
+            toast.success('类型映射已删除');
+            setDeleting(null);
+            void qc.invalidateQueries({ queryKey: ['type-mappings'] });
+          } catch (err) {
+            toast.error(err instanceof Error ? err.message : '删除失败');
+          }
+        }}
+      />
+    </div>
+  );
+}
+
+// --- Tab 5: Dictionaries & Job Templates ---
 
 function DictTemplatesTab({ isAdmin }: { isAdmin: boolean }) {
   const qc = useQueryClient();
@@ -844,7 +1059,7 @@ function DictTemplatesTab({ isAdmin }: { isAdmin: boolean }) {
   });
 
   const visibleDicts = useMemo(
-    () => dicts.filter(d => d.code !== 1021 && d.code !== 1022),
+    () => dicts.filter(d => d.code !== 1021 && d.code !== 1022 && d.code !== 2011),
     [dicts]
   );
 

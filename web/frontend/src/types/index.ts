@@ -691,6 +691,12 @@ export interface TradeCalendarRefreshResult {
   warning?: string;
 }
 
+export interface TypeMapping {
+  sourceType: string;
+  targetType: string;
+  remark?: string;
+}
+
 // --- M3: Failure Facts, Alerting, RBAC & Audit ---
 
 export interface FailureFact {

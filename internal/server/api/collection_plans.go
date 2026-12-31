@@ -789,7 +789,7 @@ func (s *Server) evaluateSinglePlanItem(
 			col.Description = strings.TrimSpace(sourceMeta.Comment)
 			ev.col.Description = col.Description
 		}
-		mappings, mapFindings := buildOrValidatePlanMappings(sourceMeta, targetMeta, itemReq.ColumnMappings, targetDialect, schemaMode)
+		mappings, mapFindings := buildOrValidatePlanMappings(sourceMeta, targetMeta, itemReq.ColumnMappings, targetDialect, schemaMode, s.getHiveTypeMapping(ctx))
 		findings = append(findings, mapFindings...)
 		ev.mappings = mappings
 		ev.preview.Mappings = mappings
@@ -929,6 +929,7 @@ func buildOrValidatePlanMappings(
 	requested []store.ColumnMapping,
 	targetDialect string,
 	schemaMode string,
+	hiveTypeMap map[string]string,
 ) ([]store.ColumnMapping, []ContractFinding) {
 	srcByKey := make(map[string]spi.ColumnMetadata, len(sourceMeta.Columns))
 	for _, sc := range sourceMeta.Columns {
@@ -947,7 +948,7 @@ func buildOrValidatePlanMappings(
 		mappings := make([]store.ColumnMapping, 0, len(sourceMeta.Columns))
 		for i, sc := range sourceMeta.Columns {
 			targetCol := sc.Name
-			targetType := MapTargetType(sc, targetDialect)
+			targetType := MapTargetTypeWithDict(sc, targetDialect, hiveTypeMap)
 			if schemaMode == store.SchemaModeExternal {
 				if tc, ok := targetByKey[strings.ToLower(strings.TrimSpace(sc.Name))]; ok {
 					targetCol = tc.Name
@@ -1027,7 +1028,7 @@ func buildOrValidatePlanMappings(
 
 		targetType := strings.TrimSpace(m.TargetType)
 		if targetType == "" {
-			targetType = MapTargetType(sc, targetDialect)
+			targetType = MapTargetTypeWithDict(sc, targetDialect, hiveTypeMap)
 		}
 		ord := m.OrdinalNo
 		if ord <= 0 {
