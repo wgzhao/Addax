@@ -243,13 +243,22 @@ func (s *Server) handleListWorkers(w http.ResponseWriter, _ *http.Request) {
 
 // --- DataSources ---
 
+func maskDataSource(ds store.DataSource) store.DataSource {
+	ds.Config = MaskConfigJSON(ds.Config)
+	return ds
+}
+
 func (s *Server) handleListDataSources(w http.ResponseWriter, r *http.Request) {
 	items, err := s.store.ListDataSources(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"datasources": items})
+	masked := make([]store.DataSource, len(items))
+	for i, it := range items {
+		masked[i] = maskDataSource(it)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"datasources": masked})
 }
 
 func (s *Server) handleGetDataSource(w http.ResponseWriter, r *http.Request) {
@@ -262,7 +271,7 @@ func (s *Server) handleGetDataSource(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, ds)
+	writeJSON(w, http.StatusOK, maskDataSource(*ds))
 }
 
 func (s *Server) handleCreateDataSource(w http.ResponseWriter, r *http.Request) {
@@ -324,7 +333,7 @@ func (s *Server) handleCreateDataSource(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.recordAudit(r, "datasource.create", "datasource", req.ID, req.ID, store.AuditOutcomeSuccess, map[string]any{"name": req.Name, "plugin": req.Plugin})
-	writeJSON(w, http.StatusCreated, req)
+	writeJSON(w, http.StatusCreated, maskDataSource(req))
 }
 
 func (s *Server) handleUpdateDataSource(w http.ResponseWriter, r *http.Request) {
@@ -381,17 +390,20 @@ func (s *Server) handleUpdateDataSource(w http.ResponseWriter, r *http.Request) 
 	}
 	if len(req.Config) == 0 {
 		req.Config = existing.Config
-	}
-	if !json.Valid(req.Config) {
-		writeError(w, http.StatusBadRequest, "config must be valid JSON")
-		return
+	} else {
+		if !json.Valid(req.Config) {
+			writeError(w, http.StatusBadRequest, "config must be valid JSON")
+			return
+		}
+		// Preserve stored secrets whenever the client echoes back "******".
+		req.Config = MergeMaskedConfig(existing.Config, req.Config)
 	}
 	if err := s.store.UpdateDataSource(r.Context(), &req); err != nil {
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
 	s.recordAudit(r, "datasource.update", "datasource", req.ID, req.ID, store.AuditOutcomeSuccess, map[string]any{"name": req.Name})
-	writeJSON(w, http.StatusOK, req)
+	writeJSON(w, http.StatusOK, maskDataSource(req))
 }
 
 func inferTargetFamily(plugin string) string {
@@ -457,6 +469,10 @@ func (s *Server) handleInspect(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(param) == 0 {
 			param = ds.Config
+		} else {
+			// Restore stored secrets when testing an edited datasource whose
+			// form still holds masked "******" placeholders.
+			param = MergeMaskedConfig(ds.Config, param)
 		}
 		if len(labels) == 0 {
 			labels = ds.WorkerLabels
