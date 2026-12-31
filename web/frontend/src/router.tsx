@@ -12,6 +12,9 @@ const DataSourcesPage = lazy(() => import('@/pages/datasources-page').then(m => 
 const ForbiddenPage = lazy(() => import('@/pages/error-pages').then(m => ({ default: m.ForbiddenPage })));
 const NotFoundPage = lazy(() => import('@/pages/error-pages').then(m => ({ default: m.NotFoundPage })));
 const FailuresPage = lazy(() => import('@/pages/failures').then(m => ({ default: m.FailuresPage })));
+const ForceChangePasswordPage = lazy(() =>
+  import('@/pages/force-change-password').then(m => ({ default: m.ForceChangePasswordPage }))
+);
 const HomePage = lazy(() => import('@/pages/home').then(m => ({ default: m.HomePage })));
 const LoginPage = lazy(() => import('@/pages/login').then(m => ({ default: m.LoginPage })));
 const LogsPage = lazy(() => import('@/pages/logs').then(m => ({ default: m.LogsPage })));
@@ -37,7 +40,7 @@ function withSuspense(node: ReactNode) {
 }
 
 function RequireAuth({ children }: { children: ReactNode }) {
-  const { authEnabled, authChecked, authenticated, token } = useAuth();
+  const { authEnabled, authChecked, authenticated, mustChangePassword, token } = useAuth();
   const location = useLocation();
 
   if (!authChecked) {
@@ -53,13 +56,35 @@ function RequireAuth({ children }: { children: ReactNode }) {
     const redirect = encodeURIComponent(location.pathname + location.search);
     return <Navigate to={`/login?redirect=${redirect}`} replace />;
   }
+  if (mustChangePassword) {
+    const rawTarget = location.pathname + location.search;
+    const redirect = rawTarget && rawTarget !== '/' ? `?redirect=${encodeURIComponent(rawTarget)}` : '';
+    return <Navigate to={`/force-change-password${redirect}`} replace />;
+  }
   return <>{children}</>;
 }
 
-function LoginGuard() {
-  const { authEnabled, authChecked, authenticated, token } = useAuth();
+function ForcePasswordGuard() {
+  const { authEnabled, authChecked, authenticated, mustChangePassword, token } = useAuth();
+  const location = useLocation();
   if (!authChecked) return null;
-  if (!authEnabled || (authenticated && token)) return <Navigate to="/" replace />;
+  if (!authEnabled) return <Navigate to="/" replace />;
+  if (!token || !authenticated) return <Navigate to="/login" replace />;
+  if (!mustChangePassword) {
+    const params = new URLSearchParams(location.search);
+    const next = params.get('redirect');
+    return <Navigate to={next && next.startsWith('/') && !next.startsWith('//') ? next : '/'} replace />;
+  }
+  return withSuspense(<ForceChangePasswordPage />);
+}
+
+function LoginGuard() {
+  const { authEnabled, authChecked, authenticated, mustChangePassword, token } = useAuth();
+  if (!authChecked) return null;
+  if (!authEnabled) return <Navigate to="/" replace />;
+  if (authenticated && token) {
+    return <Navigate to={mustChangePassword ? '/force-change-password' : '/'} replace />;
+  }
   return withSuspense(<LoginPage />);
 }
 
@@ -73,6 +98,10 @@ export const router = createBrowserRouter([
   {
     path: '/login',
     element: <LoginGuard />,
+  },
+  {
+    path: '/force-change-password',
+    element: <ForcePasswordGuard />,
   },
   {
     path: '/',

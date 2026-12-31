@@ -126,7 +126,7 @@ export function prettyJSON(value: unknown): string {
 export function resolveSafeRedirect(raw: string | null | undefined): string {
   if (!raw || !raw.startsWith('/') || raw.startsWith('//')) return '/';
   const pathname = raw.split(/[?#]/, 1)[0];
-  if (pathname === '/login') return '/';
+  if (pathname === '/login' || pathname === '/force-change-password') return '/';
   return raw;
 }
 

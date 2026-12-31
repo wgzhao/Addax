@@ -72,6 +72,7 @@ export function AccountsPage() {
   const [form, setForm] = useState<UserFormState | null>(null);
   const [resetTarget, setResetTarget] = useState<ServerUser | null>(null);
   const [resetPassword, setResetPassword] = useState('');
+  const [resetMustChange, setResetMustChange] = useState(true);
   const [grantTarget, setGrantTarget] = useState<ServerUser | null>(null);
   const [grantSourceIds, setGrantSourceIds] = useState<string[]>([]);
   const [deleting, setDeleting] = useState<ServerUser | null>(null);
@@ -131,10 +132,17 @@ export function AccountsPage() {
     }
     setBusy(true);
     try {
-      await userService.resetPassword(resetTarget.id, resetPassword);
-      toast.success(`已重置 ${resetTarget.username} 的密码`);
+      const res = await userService.resetPassword(
+        resetTarget.id,
+        resetPassword,
+        resetMustChange ? true : undefined
+      );
+      const forced = Boolean(res.mustChangePassword);
+      toast.success(`已重置 ${resetTarget.username} 的密码${forced ? '（下次登录须修改密码）' : ''}`);
       setResetTarget(null);
       setResetPassword('');
+      setResetMustChange(true);
+      void qc.invalidateQueries({ queryKey: ['users'] });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '重置密码失败');
     } finally {
@@ -239,7 +247,10 @@ export function AccountsPage() {
                       </TableCell>
                       <TableCell><Badge variant={rm.variant}>{rm.label}</Badge></TableCell>
                       <TableCell>
-                        <Badge variant={u.enabled ? 'success' : 'secondary'}>{u.enabled ? '启用' : '停用'}</Badge>
+                        <div className="flex flex-wrap items-center gap-1">
+                          <Badge variant={u.enabled ? 'success' : 'secondary'}>{u.enabled ? '启用' : '停用'}</Badge>
+                          {u.mustChangePassword && <Badge variant="warning">待改密</Badge>}
+                        </div>
                       </TableCell>
                       <TableCell className="font-mono text-xs text-muted-foreground tabular-nums">
                         {u.lastLoginAt ? formatTimestamp(u.lastLoginAt) : '-'}
@@ -258,6 +269,7 @@ export function AccountsPage() {
                             title="重置密码"
                             onClick={() => {
                               setResetPassword('');
+                              setResetMustChange(true);
                               setResetTarget(u);
                             }}
                           >
@@ -362,9 +374,18 @@ export function AccountsPage() {
       <Dialog open={Boolean(resetTarget)} onOpenChange={open => { if (!open) setResetTarget(null); }}>
         <DialogContent>
           <DialogHeader><DialogTitle>重置密码：{resetTarget?.username}</DialogTitle></DialogHeader>
-          <DialogBody className="space-y-2">
-            <Label>新密码 *</Label>
-            <Input type="password" value={resetPassword} onChange={e => setResetPassword(e.target.value)} />
+          <DialogBody className="space-y-3">
+            <div className="space-y-1.5">
+              <Label>新密码 *</Label>
+              <Input type="password" value={resetPassword} onChange={e => setResetPassword(e.target.value)} />
+            </div>
+            <label className="flex cursor-pointer items-center gap-2 text-sm">
+              <Checkbox
+                checked={resetMustChange}
+                onCheckedChange={v => setResetMustChange(Boolean(v))}
+              />
+              <span>要求该用户下次登录时修改密码</span>
+            </label>
           </DialogBody>
           <DialogFooter>
             <Button variant="outline" onClick={() => setResetTarget(null)}>取消</Button>

@@ -212,18 +212,20 @@ type AlertDelivery struct {
 
 // User represents a platform account with RBAC role and profile metadata.
 type User struct {
-	ID                string `json:"id"`
-	Username          string `json:"username"`
-	PasswordHash      string `json:"-"`
-	Role              string `json:"role"` // admin | user | guest
-	DisplayName       string `json:"displayName,omitempty"`
-	Email             string `json:"email,omitempty"`
-	Remark            string `json:"remark,omitempty"`
-	Enabled           bool   `json:"enabled"`
-	CreatedAt         int64  `json:"createdAt"`
-	UpdatedAt         int64  `json:"updatedAt"`
-	LastLoginAt       int64  `json:"lastLoginAt,omitempty"`
-	PasswordChangedAt int64  `json:"passwordChangedAt,omitempty"`
+	ID                 string `json:"id"`
+	Username           string `json:"username"`
+	PasswordHash       string `json:"-"`
+	Role               string `json:"role"` // admin | user | guest
+	DisplayName        string `json:"displayName,omitempty"`
+	Email              string `json:"email,omitempty"`
+	Remark             string `json:"remark,omitempty"`
+	Enabled            bool   `json:"enabled"`
+	AuthVersion        int    `json:"-"`
+	MustChangePassword bool   `json:"mustChangePassword"`
+	CreatedAt          int64  `json:"createdAt"`
+	UpdatedAt          int64  `json:"updatedAt"`
+	LastLoginAt        int64  `json:"lastLoginAt,omitempty"`
+	PasswordChangedAt  int64  `json:"passwordChangedAt,omitempty"`
 }
 
 // SourceGrant assigns a user OPERATE permission on a specific datasource.
@@ -305,7 +307,15 @@ type M3Store interface {
 	GetUserByUsername(ctx context.Context, username string) (*User, error)
 	CreateUser(ctx context.Context, u *User) error
 	UpdateUser(ctx context.Context, u *User) error
+	MarkUserLastLogin(ctx context.Context, id string, lastLoginAtMs int64) error
+	SetUserMustChangePassword(ctx context.Context, id string, required bool, updatedAtMs int64) error
+	RotateUserPassword(ctx context.Context, id, passwordHash string, changedAtMs int64, mustChange bool) (int, error)
+	BumpUserAuthVersion(ctx context.Context, id string) (int, error)
 	DeleteUser(ctx context.Context, id string) error
+
+	RevokeToken(ctx context.Context, jti string, expiresAtSec, revokedAtMs int64) error
+	ListActiveRevokedTokens(ctx context.Context, nowSec int64) (map[string]int64, error)
+	CleanupExpiredRevokedTokens(ctx context.Context, nowSec int64) (int64, error)
 
 	ListSourceGrants(ctx context.Context, userID string) ([]SourceGrant, error)
 	ReplaceSourceGrants(ctx context.Context, userID string, sourceIDs []string, grantedBy string, nowMs int64) error

@@ -8,6 +8,7 @@ export interface ServerUser {
   email?: string;
   remark?: string;
   enabled: boolean;
+  mustChangePassword?: boolean;
   createdAt: number;
   updatedAt: number;
   lastLoginAt?: number;
@@ -19,6 +20,7 @@ export interface LoginResponse {
   expiresAt: number;
   user: ServerUser;
   operateSources: string[];
+  mustChangePassword?: boolean;
 }
 
 export interface AuthMeResponse {
@@ -26,6 +28,15 @@ export interface AuthMeResponse {
   authenticated: boolean;
   user?: ServerUser;
   operateSources?: string[];
+  mustChangePassword?: boolean;
+}
+
+export interface ChangePasswordResponse {
+  updated: boolean;
+  token?: string;
+  expiresAt?: number;
+  mustChangePassword?: boolean;
+  user?: ServerUser;
 }
 
 export interface HealthResponse {

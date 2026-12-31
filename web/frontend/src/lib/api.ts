@@ -19,20 +19,27 @@ export function clearStoredSession() {
 
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  errorCode?: string;
+  constructor(message: string, status: number, errorCode?: string) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.errorCode = errorCode;
   }
 }
 
 let unauthorizedHandler: (() => void) | null = null;
+let passwordChangeRequiredHandler: (() => void) | null = null;
 
 export function setUnauthorizedHandler(handler: (() => void) | null) {
   unauthorizedHandler = handler;
 }
 
-const SILENT_401_PATHS = ['/auth/login', '/auth/me'];
+export function setPasswordChangeRequiredHandler(handler: (() => void) | null) {
+  passwordChangeRequiredHandler = handler;
+}
+
+const SILENT_401_PATHS = ['/auth/login', '/auth/me', '/auth/logout'];
 
 interface RequestOptions {
   params?: Record<string, string | number | boolean | undefined | null>;
@@ -84,15 +91,22 @@ export async function apiRequest<T>(
     const data = isJson ? await res.json().catch(() => null) : await res.text().catch(() => '');
 
     if (!res.ok) {
+      const errorCode =
+        data && typeof data === 'object' && 'errorCode' in data
+          ? String((data as { errorCode: unknown }).errorCode)
+          : undefined;
       if (res.status === 401 && !SILENT_401_PATHS.some(p => path.includes(p))) {
         unauthorizedHandler?.();
+      }
+      if (res.status === 403 && errorCode === 'PASSWORD_CHANGE_REQUIRED') {
+        passwordChangeRequiredHandler?.();
       }
       const message =
         (data && typeof data === 'object' && 'error' in data && String((data as { error: unknown }).error)) ||
         (data && typeof data === 'object' && 'message' in data && String((data as { message: unknown }).message)) ||
         (typeof data === 'string' && data.trim()) ||
         `请求失败 (${res.status})`;
-      throw new ApiError(message, res.status);
+      throw new ApiError(message, res.status, errorCode);
     }
 
     return data as T;

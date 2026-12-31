@@ -14,6 +14,7 @@ import type {
   BatchSchemaRefreshResponse,
   BatchStatusResponse,
   CalendarDatesResponse,
+  ChangePasswordResponse,
   CleanupResult,
   CollectableTableView,
   Collection,
@@ -59,11 +60,12 @@ import type {
 export const authService = {
   login: (username: string, password: string) =>
     api.post<LoginResponse>('/auth/login', { username, password }),
+  logout: () => api.post<{ loggedOut: boolean }>('/auth/logout'),
   me: () => api.get<AuthMeResponse>('/auth/me'),
   updateProfile: (payload: { displayName?: string; email?: string; remark?: string }) =>
     api.put<ServerUser>('/auth/profile', payload),
   changePassword: (oldPassword: string, newPassword: string) =>
-    api.post<{ updated: boolean }>('/auth/change-password', { oldPassword, newPassword }),
+    api.post<ChangePasswordResponse>('/auth/change-password', { oldPassword, newPassword }),
 };
 
 export const systemService = {
@@ -393,8 +395,11 @@ export const userService = {
     payload: { role?: string; displayName?: string; email?: string; remark?: string; enabled?: boolean }
   ) => api.put<ServerUser>(`/users/${encodeURIComponent(id)}`, payload),
   remove: (id: string) => api.delete<{ deleted: boolean }>(`/users/${encodeURIComponent(id)}`),
-  resetPassword: (id: string, newPassword: string) =>
-    api.post<{ reset: boolean }>(`/users/${encodeURIComponent(id)}/reset-password`, { newPassword }),
+  resetPassword: (id: string, newPassword: string, mustChangePassword?: boolean) =>
+    api.post<{ reset: boolean; mustChangePassword?: boolean }>(
+      `/users/${encodeURIComponent(id)}/reset-password`,
+      mustChangePassword === undefined ? { newPassword } : { newPassword, mustChangePassword }
+    ),
   listGrants: async (id: string) =>
     (await api.get<{ grants?: SourceGrant[] }>(`/users/${encodeURIComponent(id)}/grants`)).grants || [],
   replaceGrants: async (id: string, sourceIds: string[]) =>
