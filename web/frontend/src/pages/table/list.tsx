@@ -689,7 +689,7 @@ export function TableListPage() {
         enableSorting: true,
         cell: ({ row }) => (
           <span
-            className="block max-w-44 truncate font-mono text-xs text-muted-foreground"
+            className="block max-w-[180px] truncate font-mono text-xs text-muted-foreground xl:max-w-[280px] 2xl:max-w-[420px]"
             title={row.original.filter || undefined}
           >
             {row.original.filter || '-'}
@@ -1010,7 +1010,7 @@ export function TableListPage() {
         <CardContent className="py-3">
           <div className="flex flex-wrap items-center gap-2.5">
             <form
-              className="relative flex w-full items-center sm:w-64"
+              className="relative flex w-full items-center sm:w-64 lg:w-72 xl:w-80 2xl:w-96"
               onSubmit={e => {
                 e.preventDefault();
                 applyFilters({ ...filters, q: keywordInput.trim() });

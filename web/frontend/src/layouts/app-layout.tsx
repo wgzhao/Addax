@@ -85,7 +85,7 @@ export function AppLayout() {
   return (
     <div className="flex min-h-screen flex-col bg-background text-foreground">
       <header className="sticky top-0 z-40 h-14 border-b border-border bg-card/95 backdrop-blur">
-        <div className="mx-auto flex h-full max-w-[1440px] items-center justify-between px-4 sm:px-6">
+        <div className="flex h-full w-full items-center justify-between px-4 sm:px-5 lg:px-6 2xl:px-8">
           <div className="flex items-center gap-5">
             <Button
               variant="ghost"
@@ -241,12 +241,12 @@ export function AppLayout() {
         </div>
       )}
 
-      <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-6 sm:px-6">
+      <main className="w-full flex-1 px-4 py-5 sm:px-5 lg:px-6 2xl:px-8">
         <Outlet />
       </main>
 
       <footer className="border-t border-border bg-card py-3">
-        <div className="mx-auto flex max-w-[1440px] items-center justify-between px-4 text-xs text-muted-foreground sm:px-6">
+        <div className="flex w-full items-center justify-between px-4 text-xs text-muted-foreground sm:px-5 lg:px-6 2xl:px-8">
           <div className="flex items-center gap-4">
             <Link to="/status" className="hover:text-foreground">系统状态</Link>
             <a href="https://github.com/wgzhao/Addax" target="_blank" rel="noreferrer" className="hover:text-foreground">
