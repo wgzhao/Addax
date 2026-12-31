@@ -114,7 +114,7 @@ func runServer() int {
 		workerToken          = flag.String("worker-token", "", "shared bearer token required for worker registration (fallback: ADDAX_WORKER_TOKEN)")
 		localWorker          = flag.Bool("local-worker", true, "start built-in local worker inside addax-server")
 		localWorkerID        = flag.String("local-worker-id", "local", "worker ID for built-in local worker")
-		localWorkerSlots     = flag.Int("local-worker-slots", 4, "max concurrent executions for built-in local worker")
+		localWorkerSlots     = flag.Int("local-worker-slots", 20, "max concurrent executions for built-in local worker")
 		localWorkerLabels    = flag.String("local-worker-labels", "local=true,zone=default", "comma-separated labels for built-in local worker")
 		addaxBin             = flag.String("addax-bin", "", "path to addax binary used by built-in local worker (auto-discovered if omitted)")
 		webDir               = flag.String("web-dir", "", "optional external directory serving frontend static files (overrides embedded UI)")

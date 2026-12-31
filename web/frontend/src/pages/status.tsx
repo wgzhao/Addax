@@ -32,7 +32,7 @@ export function StatusPage() {
   });
 
   const usedSlots = workers.reduce((s, w) => s + (w.activeSlots || 0), 0);
-  const totalSlots = workers.reduce((s, w) => s + (w.maxSlots || 0), 0);
+  const totalSlots = workers.reduce((s, w) => s + ((w.effectiveSlots && w.effectiveSlots > 0 ? w.effectiveSlots : w.maxSlots) || 0), 0);
 
   const filteredPlugins = useMemo(() => {
     const q = pluginFilter.trim().toLowerCase();
@@ -81,15 +81,26 @@ export function StatusPage() {
       id: 'slots',
       header: '槽位使用',
       cell: ({ row }) => {
-        const pct = row.original.maxSlots > 0 ? (row.original.activeSlots / row.original.maxSlots) * 100 : 0;
+        const eff = row.original.effectiveSlots && row.original.effectiveSlots > 0
+          ? row.original.effectiveSlots
+          : row.original.maxSlots;
+        const pct = eff > 0 ? Math.min(100, (row.original.activeSlots / eff) * 100) : 0;
+        const weight = row.original.weight ?? 1;
         return (
-          <div className="flex min-w-[140px] items-center gap-2">
-            <div className="h-2 flex-1 overflow-hidden rounded-full bg-secondary">
-              <div className="h-full rounded-full bg-primary transition-all" style={{ width: `${pct}%` }} />
+          <div className="min-w-[160px] space-y-1">
+            <div className="flex items-center gap-2">
+              <div className="h-2 flex-1 overflow-hidden rounded-full bg-secondary">
+                <div className="h-full rounded-full bg-primary transition-all" style={{ width: `${pct}%` }} />
+              </div>
+              <span className="font-mono text-xs tabular-nums">
+                {row.original.activeSlots}/{eff}
+              </span>
             </div>
-            <span className="font-mono text-xs tabular-nums">
-              {row.original.activeSlots}/{row.original.maxSlots}
-            </span>
+            {(weight < 1 || eff !== row.original.maxSlots) && (
+              <div className="text-[11px] text-muted-foreground tabular-nums">
+                权重 {weight} · 原始槽位 {row.original.maxSlots}
+              </div>
+            )}
           </div>
         );
       },

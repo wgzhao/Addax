@@ -80,7 +80,11 @@ func (s *Server) handleDashboardSummary(w http.ResponseWriter, r *http.Request) 
 	workers := s.scheduler.ListWorkers()
 	totalSlots, activeSlots := 0, 0
 	for _, wk := range workers {
-		totalSlots += wk.MaxSlots
+		slots := wk.EffectiveSlots
+		if slots <= 0 {
+			slots = wk.MaxSlots
+		}
+		totalSlots += slots
 		activeSlots += wk.ActiveSlots
 	}
 

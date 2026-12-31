@@ -17,7 +17,6 @@ const (
 	SettingSwitchTime           = "SWITCH_TIME"
 	SettingTimezone             = "TIMEZONE"
 	SettingSchemaRefreshTimeout = "SCHEMA_REFRESH_TIMEOUT"
-	SettingConcurrentLimit      = "CONCURRENT_LIMIT"
 	SettingNodeWeights          = "NODE_WEIGHTS"
 	SettingAddaxHome            = "ADDAX"
 )
@@ -27,7 +26,6 @@ const (
 	DefaultSwitchTime           = "16:30"
 	DefaultTimezone             = "Asia/Shanghai"
 	DefaultSchemaRefreshTimeout = 600
-	DefaultConcurrentLimit      = 20
 )
 
 // Day-cut refresh status constants.
