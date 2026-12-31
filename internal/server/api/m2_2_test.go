@@ -413,3 +413,46 @@ func TestM22EndToEndSchemaContractAndManagedDDL(t *testing.T) {
 		t.Fatalf("expected 409 Conflict on EXTERNAL apply, got %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestResolveTargetInspect_HiveRouting(t *testing.T) {
+	srv := &Server{}
+
+	// 1. HDFS writer with HiveServer2 URL routes exec-ddl / describe / schemas to hivereader (hive-go).
+	hdfsWithHive := &store.DataSource{
+		Name:         "hive-ods",
+		Plugin:       "hdfswriter",
+		TargetFamily: store.TargetFamilyHDFS,
+		Config:       json.RawMessage(`{"defaultFS":"hdfs://nn:8020","url":"jdbc:hive2://hive:10000/default","username":"hive","password":"secret"}`),
+	}
+	for _, action := range []string{"exec-ddl", "describe", "schemas", "tables"} {
+		plugin, param, err := srv.resolveTargetInspect(hdfsWithHive, action)
+		if err != nil {
+			t.Fatalf("resolveTargetInspect(%s) unexpected err: %v", action, err)
+		}
+		if plugin != "hivereader" {
+			t.Fatalf("resolveTargetInspect(%s) plugin = %q, want hivereader", action, plugin)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(param, &m); err != nil {
+			t.Fatalf("unmarshal hive param: %v", err)
+		}
+		if m["jdbcUrl"] != "jdbc:hive2://hive:10000/default" || m["username"] != "hive" || m["password"] != "secret" {
+			t.Fatalf("unexpected hive param for %s: %+v", action, m)
+		}
+	}
+
+	// 2. HDFS writer WITHOUT HiveServer2 URL returns a clear config error on exec-ddl.
+	hdfsNoHive := &store.DataSource{
+		Name:         "hdfs-raw",
+		Plugin:       "hdfswriter",
+		TargetFamily: store.TargetFamilyHDFS,
+		Config:       json.RawMessage(`{"defaultFS":"hdfs://nn:8020","path":"/warehouse"}`),
+	}
+	if _, _, err := srv.resolveTargetInspect(hdfsNoHive, "exec-ddl"); err == nil || !strings.Contains(err.Error(), "HiveServer2 JDBC URL") {
+		t.Fatalf("expected actionable HiveServer2 URL error on exec-ddl, got: %v", err)
+	}
+	// Pure HDFS describe without Hive URL still falls back to hdfswriter.
+	if plugin, _, err := srv.resolveTargetInspect(hdfsNoHive, "describe"); err != nil || plugin != "hdfswriter" {
+		t.Fatalf("expected fallback to hdfswriter for describe without hive url, got plugin=%q err=%v", plugin, err)
+	}
+}

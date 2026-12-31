@@ -85,9 +85,10 @@ export function DataSourceDialog({
   const [esEndpoint, setEsEndpoint] = useState('');
 
   const [hdfsDefaultFS, setHdfsDefaultFS] = useState('');
+  const [hdfsHiveUrl, setHdfsHiveUrl] = useState('');
   const [hdfsPath, setHdfsPath] = useState('');
   const [hdfsFileType, setHdfsFileType] = useState('orc');
-  const [hdfsCompress, setHdfsCompress] = useState('snappy');
+  const [hdfsCompress, setHdfsCompress] = useState('lz4');
   const [hdfsDelimiter, setHdfsDelimiter] = useState('\\t');
   const [hdfsSitePath, setHdfsSitePath] = useState('');
   const [haveKerberos, setHaveKerberos] = useState(false);
@@ -123,10 +124,12 @@ export function DataSourceDialog({
       setExtraOptionsText(Object.keys(rest).length ? prettyJSON(rest) : '');
     } else if (type === 'HDFS') {
       setHdfsDefaultFS(String(cfg.defaultFS || ''));
+      setHdfsHiveUrl(String(cfg.url || cfg.jdbcUrl || cfg.hiveUrl || ''));
       setHdfsPath(String(cfg.path || cfg.hdfsPrefix || ''));
       setUsername(String(cfg.username || cfg.hadoopUser || ''));
+      setPassword(String(cfg.password || ''));
       setHdfsFileType(String(cfg.fileType || cfg.storageFormat || 'orc'));
-      setHdfsCompress(String(cfg.compress || cfg.compressFormat || 'snappy'));
+      setHdfsCompress(String(cfg.compress || cfg.compressFormat || 'lz4'));
       setHdfsDelimiter(String(cfg.fieldDelimiter || '\\t'));
       setHdfsSitePath(String(cfg.hdfsSitePath || ''));
       setHaveKerberos(Boolean(cfg.haveKerberos ?? cfg.enableKerberos));
@@ -134,7 +137,8 @@ export function DataSourceDialog({
       setKrbKeytab(String(cfg.kerberosKeytabFilePath || ''));
       setKrbConf(String(cfg.kerberosKrb5ConfPath || ''));
       const {
-        defaultFS, path, hdfsPrefix: _hp, username: _n, hadoopUser,
+        defaultFS, url: _hu, jdbcUrl: _hju, hiveUrl: _hvu,
+        path, hdfsPrefix: _hp, username: _n, hadoopUser, password: _p,
         fileType, storageFormat: _sf, compress, compressFormat: _cf, fieldDelimiter,
         hdfsSitePath: _s, haveKerberos: _hk, enableKerberos: _ek,
         kerberosPrincipal, kerberosKeytabFilePath, kerberosKrb5ConfPath,
@@ -186,9 +190,10 @@ export function DataSourceDialog({
       setMongoAuthDb('admin');
       setEsEndpoint('');
       setHdfsDefaultFS('');
+      setHdfsHiveUrl('');
       setHdfsPath('');
       setHdfsFileType('orc');
-      setHdfsCompress('snappy');
+      setHdfsCompress('lz4');
       setHdfsDelimiter('\\t');
       setHdfsSitePath('');
       setHaveKerberos(false);
@@ -308,10 +313,14 @@ export function DataSourceDialog({
       const legacyHdfs =
         'storageFormat' in orig || 'compressFormat' in orig || 'enableKerberos' in orig || 'hdfsPrefix' in orig;
       const cfg: Record<string, any> = { ...extra, defaultFS: hdfsDefaultFS.trim() };
+      if (hdfsHiveUrl.trim()) {
+        cfg['jdbcUrl' in orig && !('url' in orig) ? 'jdbcUrl' : 'url'] = hdfsHiveUrl.trim();
+      }
       if (hdfsPath.trim()) {
         cfg[legacyHdfs && !('path' in orig) ? 'hdfsPrefix' : 'path'] = hdfsPath.trim();
       }
       if (username.trim()) cfg.username = username.trim();
+      if (password) cfg.password = password;
       if (kind === 'writer') {
         cfg[legacyHdfs && !('fileType' in orig) ? 'storageFormat' : 'fileType'] = hdfsFileType;
         if (hdfsCompress !== 'none') {
@@ -721,10 +730,6 @@ export function DataSourceDialog({
                     />
                   </div>
                   <div className="space-y-1.5">
-                    <Label>Hadoop 用户</Label>
-                    <Input value={username} onChange={e => setUsername(e.target.value)} placeholder="hdfs / hive" />
-                  </div>
-                  <div className="space-y-1.5 sm:col-span-2">
                     <Label>基础路径</Label>
                     <Input
                       className="font-mono text-xs"
@@ -733,6 +738,43 @@ export function DataSourceDialog({
                       placeholder="/user/hive/warehouse"
                     />
                   </div>
+                  {kind === 'writer' && (
+                    <div className="space-y-1.5 sm:col-span-2">
+                      <Label>HiveServer2 JDBC URL（平台建表 / 查表元数据）</Label>
+                      <Input
+                        className="font-mono text-xs"
+                        value={hdfsHiveUrl}
+                        onChange={e => setHdfsHiveUrl(e.target.value)}
+                        placeholder="jdbc:hive2://hive-host:10000/default"
+                      />
+                    </div>
+                  )}
+                  <div className="space-y-1.5">
+                    <Label>Hadoop / Hive 用户名</Label>
+                    <Input value={username} onChange={e => setUsername(e.target.value)} placeholder="hdfs / hive" />
+                  </div>
+                  {kind === 'writer' && (
+                    <div className="space-y-1.5">
+                      <Label>Hive 密码（可选）</Label>
+                      <div className="relative">
+                        <Input
+                          type={showPassword ? 'text' : 'password'}
+                          value={password}
+                          onChange={e => setPassword(e.target.value)}
+                          autoComplete="new-password"
+                          className="pr-9"
+                        />
+                        <button
+                          type="button"
+                          aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer text-muted-foreground hover:text-foreground"
+                          onClick={() => setShowPassword(v => !v)}
+                        >
+                          {showPassword ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   {kind === 'writer' && (
                     <>
                       <div className="space-y-1.5">

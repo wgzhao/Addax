@@ -14,7 +14,6 @@ import (
 
 	"github.com/wgzhao/addax/internal/server/scheduler"
 	"github.com/wgzhao/addax/internal/server/store"
-	"github.com/wgzhao/addax/internal/workerproto"
 )
 
 var (
@@ -111,16 +110,10 @@ func (s *Server) refreshCollectionForDayCut(ctx context.Context, col *store.Coll
 	if !strings.EqualFold(col.SchemaMode, store.SchemaModeExternal) && len(changes) > 0 {
 		ddlPlan := BuildEvolutionDDL(col, updatedMappings, partitions, targetMeta, targetDialect, dst.TargetFamily, dst.Config)
 		if len(ddlPlan.Statements) > 0 {
-			execRes := s.scheduler.Inspect(ctx, workerproto.InspectRequestPayload{
-				Action:     "exec-ddl",
-				Plugin:     dst.Plugin,
-				Param:      dst.Config,
-				Statements: ddlPlan.Statements,
-			}, dst.WorkerLabels)
-			if !execRes.OK {
+			if err := s.executeManagedDDL(ctx, dst, col.ID, ddlPlan.Statements); err != nil {
 				res.Status = "failed"
 				res.ContractOK = false
-				res.Error = fmt.Sprintf("apply managed ddl: %s", execRes.Error)
+				res.Error = fmt.Sprintf("apply managed ddl: %v", err)
 				return res
 			}
 			targetMeta, _ = s.describeTable(ctx, dst, col.TargetSchema, col.TargetTable)

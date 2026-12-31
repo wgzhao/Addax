@@ -13,7 +13,6 @@ import (
 	"github.com/wgzhao/addax/internal/server/scheduler"
 	"github.com/wgzhao/addax/internal/server/store"
 	"github.com/wgzhao/addax/internal/spi"
-	"github.com/wgzhao/addax/internal/workerproto"
 )
 
 // --- Recent Target Schemas ---
@@ -351,18 +350,13 @@ func (s *Server) handleCommitCollectionPlans(w http.ResponseWriter, r *http.Requ
 		if col.SchemaMode == store.SchemaModeManaged {
 			ddlExecuted := false
 			if ev.ddlPlan != nil && len(ev.ddlPlan.Statements) > 0 {
-				ddlRes := s.scheduler.Inspect(r.Context(), workerproto.InspectRequestPayload{
-					Action:     "exec-ddl",
-					Plugin:     dst.Plugin,
-					Param:      dst.Config,
-					Statements: ev.ddlPlan.Statements,
-				}, dst.WorkerLabels)
-				if !ddlRes.OK {
+				if err := s.executeManagedDDL(r.Context(), dst, col.ID, ev.ddlPlan.Statements); err != nil {
 					resItem.Status = "FAILED"
 					resItem.CollectionID = col.ID
 					resItem.CollectionStatus = store.CollectionStatusWaitSchema
-					resItem.Error = fmt.Sprintf("execute managed DDL: %s", ddlRes.Error)
+					resItem.Error = fmt.Sprintf("execute managed DDL: %v", err)
 					failedCount++
+					s.logf("ERROR: collection.plan.commit failed: %s.%s -> %s.%s (col=%s): %s", req.SourceSchema, col.SourceTable, req.TargetSchema, col.TargetTable, col.ID, resItem.Error)
 					s.recordAudit(r, "collection.plan.commit", "collection", col.ID, req.SourceID, store.AuditOutcomeFailed, map[string]any{
 						"sourceTable": col.SourceTable,
 						"targetTable": col.TargetTable,
@@ -419,6 +413,9 @@ func (s *Server) handleCommitCollectionPlans(w http.ResponseWriter, r *http.Requ
 		})
 		results = append(results, resItem)
 	}
+
+	s.logf("INFO: collection.plan.commit summary: source=%s.%s target=%s.%s total=%d created=%d failed=%d",
+		src.Name, req.SourceSchema, dst.Name, req.TargetSchema, len(results), createdCount, failedCount)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"sourceId":     req.SourceID,

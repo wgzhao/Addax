@@ -495,10 +495,17 @@ func higherWatermark(fresh any, cached string) any {
 	return fresh
 }
 
-// resolveMaxValueInspectTarget routes HDFS/Hive targets that carry a HiveServer2
-// JDBC URL (`url` or `jdbcUrl`) to `hivereader` so HiveServer2 SQL execution
-// reuses hive.Dialect + rdbms.Introspector and `hdfs` stays pure-HDFS.
-func resolveMaxValueInspectTarget(dst *store.DataSource) (plugin string, param json.RawMessage, viaHive bool) {
+// IsHDFSWriterTarget reports whether a datasource represents an HDFS/Hive writer target.
+func IsHDFSWriterTarget(plugin, targetFamily string) bool {
+	return isHDFSWriter(plugin, targetFamily)
+}
+
+// ResolveHiveInspectTarget routes HDFS/Hive targets that carry a HiveServer2
+// JDBC URL (`url`, `jdbcUrl`, `hiveUrl`, `hiveServer2Url`, or `connection[0].jdbcUrl`)
+// to `hivereader` so HiveServer2 SQL execution (DDL, DESCRIBE, SHOW DATABASES/TABLES,
+// MAX) reuses hive.Dialect + rdbms.Introspector (backed by hive-go) while `hdfs`
+// stays pure-HDFS.
+func ResolveHiveInspectTarget(dst *store.DataSource) (plugin string, param json.RawMessage, viaHive bool) {
 	if dst == nil {
 		return "", nil, false
 	}
@@ -506,15 +513,7 @@ func resolveMaxValueInspectTarget(dst *store.DataSource) (plugin string, param j
 		return dst.Plugin, dst.Config, false
 	}
 	cfg := cloneJSONMap(dst.Config)
-	hiveURL := ""
-	for _, key := range []string{"url", "jdbcUrl"} {
-		if s, ok := cfg[key].(string); ok {
-			if trimmed := strings.TrimSpace(s); trimmed != "" {
-				hiveURL = trimmed
-				break
-			}
-		}
-	}
+	hiveURL := extractHiveJDBCURL(cfg)
 	if hiveURL == "" {
 		return dst.Plugin, dst.Config, false
 	}
@@ -537,6 +536,39 @@ func resolveMaxValueInspectTarget(dst *store.DataSource) (plugin string, param j
 		return dst.Plugin, dst.Config, false
 	}
 	return "hivereader", json.RawMessage(raw), true
+}
+
+func extractHiveJDBCURL(cfg map[string]any) string {
+	for _, key := range []string{"url", "jdbcUrl", "hiveUrl", "hiveServer2Url"} {
+		if s, ok := cfg[key].(string); ok {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	if conns, ok := cfg["connection"].([]any); ok && len(conns) > 0 {
+		if first, ok := conns[0].(map[string]any); ok {
+			switch u := first["jdbcUrl"].(type) {
+			case string:
+				if trimmed := strings.TrimSpace(u); trimmed != "" {
+					return trimmed
+				}
+			case []any:
+				if len(u) > 0 {
+					if s, ok := u[0].(string); ok {
+						if trimmed := strings.TrimSpace(s); trimmed != "" {
+							return trimmed
+						}
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func resolveMaxValueInspectTarget(dst *store.DataSource) (plugin string, param json.RawMessage, viaHive bool) {
+	return ResolveHiveInspectTarget(dst)
 }
 
 func isZeroNumeric(val any) bool {

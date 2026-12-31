@@ -190,6 +190,7 @@ func runServer() int {
 		JWTSecret:         effectiveJWT,
 		SecretKey:         effectiveSecret,
 		PreviousSecretKey: effectivePrevSecret,
+		Logger:            logger,
 	})
 
 	ln, err := net.Listen("tcp", *listenAddr)

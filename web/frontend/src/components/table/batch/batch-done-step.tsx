@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom';
 import { AlertCircle, CheckCircle2, ExternalLink, PlusCircle, RotateCcw } from 'lucide-react';
+import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
@@ -18,10 +19,25 @@ export function BatchDoneStep({
   onStartOver,
 }: BatchDoneStepProps) {
   const createdCount = results.filter(r => r.status === 'CREATED').length;
-  const failedCount = results.filter(r => r.status === 'FAILED').length;
+  const failedItems = results.filter(r => r.status === 'FAILED');
+  const failedCount = failedItems.length;
 
   return (
     <div className="space-y-4">
+      {failedCount > 0 && (
+        <Alert variant="destructive">
+          <div className="space-y-1">
+            <div className="font-medium">
+              共 {failedCount} 张表创建或建表失败，请查看下方明细并排查目标端配置或服务端日志。
+            </div>
+            {failedItems[0]?.error && (
+              <div className="font-mono text-xs break-all">
+                {failedItems[0].sourceTable}: {failedItems[0].error}
+              </div>
+            )}
+          </div>
+        </Alert>
+      )}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <div className="rounded-lg border border-border bg-card p-4">
           <div className="text-xs text-muted-foreground">提交总数</div>
@@ -93,7 +109,11 @@ export function BatchDoneStep({
                     {r.ddlExecuted && <Badge variant="info">已执行 DDL</Badge>}
                   </div>
                 </TableCell>
-                <TableCell className="max-w-md text-xs text-muted-foreground">
+                <TableCell
+                  className={`max-w-md text-xs break-all ${
+                    r.status === 'FAILED' ? 'font-mono text-destructive' : 'text-muted-foreground'
+                  }`}
+                >
                   {r.status === 'CREATED'
                     ? `已初始化采集定义与字段映射${r.ddlExecuted ? '，目标表 DDL 执行成功' : ''}`
                     : r.error || '创建失败'}
