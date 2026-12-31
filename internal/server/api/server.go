@@ -106,10 +106,13 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/datasources/{id}/enable", s.handleSetDataSourceEnabled(true))
 	s.mux.HandleFunc("POST /api/v1/datasources/{id}/disable", s.handleSetDataSourceEnabled(false))
 	s.mux.HandleFunc("POST /api/v1/datasources/{id}/collectable-tables", s.handleCollectableTables)
+	s.mux.HandleFunc("GET /api/v1/datasources/{id}/recent-target-schemas", s.handleRecentTargetSchemas)
 
 	// Collection definitions & route lifecycle.
 	s.mux.HandleFunc("GET /api/v1/collections", s.handleListCollections)
 	s.mux.HandleFunc("POST /api/v1/collections", s.handleCreateCollection)
+	s.mux.HandleFunc("POST /api/v1/collections/plans/preview", s.handlePreviewCollectionPlans)
+	s.mux.HandleFunc("POST /api/v1/collections/plans/commit", s.handleCommitCollectionPlans)
 	s.mux.HandleFunc("GET /api/v1/collections/{id}", s.handleGetCollection)
 	s.mux.HandleFunc("PUT /api/v1/collections/{id}", s.handleUpdateCollection)
 	s.mux.HandleFunc("POST /api/v1/collections/{id}/retire", s.handleRetireCollection)

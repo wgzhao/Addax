@@ -327,6 +327,8 @@ type Store interface {
 	GetCollection(ctx context.Context, id string) (*Collection, error)
 	GetCollectionByRoute(ctx context.Context, sourceID, sourceSchema, sourceTable, targetID, targetSchema string) (*Collection, error)
 	ListCollectionsByRoutePrefix(ctx context.Context, sourceID, sourceSchema, targetID, targetSchema string) ([]Collection, error)
+	FindActiveCollectionByTargetSlot(ctx context.Context, targetID, targetSchema, targetTable string, caseInsensitive bool) (*Collection, error)
+	ListRecentTargetSchemas(ctx context.Context, sourceID, targetID string, limit int) ([]string, error)
 	CreateCollection(ctx context.Context, col *Collection) error
 	UpdateCollection(ctx context.Context, col *Collection) error
 	SetCollectionRetired(ctx context.Context, id string, retiredAt int64, retiredBy string, updatedAt int64) error
