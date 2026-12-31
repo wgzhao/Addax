@@ -145,7 +145,7 @@ export function BatchConfigStep({
   );
 
   const compressOptions =
-    HDFS_COMPRESS_FORMATS[config.hdfs.storageFormat] || ['SNAPPY', 'NONE'];
+    HDFS_COMPRESS_FORMATS[config.hdfs.storageFormat] || ['LZ4', 'SNAPPY', 'NONE'];
 
   const updatePartition = (idx: number, patch: Partial<PartitionBinding>) => {
     const next = config.partitions.map((p, i) => (i === idx ? { ...p, ...patch } : p));
@@ -709,7 +709,7 @@ export function BatchConfigStep({
         <CardHeader className="border-b border-border py-3">
           <CardTitle className="text-sm">采集与调度参数</CardTitle>
         </CardHeader>
-        <CardContent className="grid grid-cols-1 gap-3 py-4 sm:grid-cols-4">
+        <CardContent className="grid grid-cols-1 gap-3 py-4 sm:grid-cols-3">
           <div className="space-y-1.5">
             <Label>写入模式</Label>
             <NativeSelect
@@ -720,15 +720,6 @@ export function BatchConfigStep({
               <option value="append">append（追加）</option>
               <option value="nonConflict">nonConflict（防冲突）</option>
             </NativeSelect>
-          </div>
-          <div className="space-y-1.5">
-            <Label>并发通道数</Label>
-            <Input
-              type="number"
-              min={1}
-              value={config.parallelism}
-              onChange={e => onChange({ ...config, parallelism: Math.max(1, Number(e.target.value) || 1) })}
-            />
           </div>
           <div className="space-y-1.5">
             <Label>覆盖调度时间（可选）</Label>

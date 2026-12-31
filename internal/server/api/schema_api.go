@@ -325,13 +325,15 @@ func (s *Server) handlePreviewSchemaPlan(w http.ResponseWriter, r *http.Request)
 
 	var targetMeta *spi.TableMetadata
 	targetFamily := ""
+	var dstConfig json.RawMessage
 	if dst != nil {
 		targetFamily = dst.TargetFamily
+		dstConfig = dst.Config
 		targetMeta, _ = s.describeTable(r.Context(), dst, col.TargetSchema, col.TargetTable)
 	}
 
 	contract := ValidateTargetContract(col, mappings, partitions, targetMeta, targetDialect, targetFamily)
-	ddlPlan := BuildEvolutionDDL(col, mappings, partitions, targetMeta, targetDialect, targetFamily)
+	ddlPlan := BuildEvolutionDDL(col, mappings, partitions, targetMeta, targetDialect, targetFamily, dstConfig)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"collectionId": col.ID,
@@ -392,7 +394,7 @@ func (s *Server) handleApplySchemaPlan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	targetMeta, _ := s.describeTable(r.Context(), dst, col.TargetSchema, col.TargetTable)
-	ddlPlan := BuildEvolutionDDL(col, mappings, partitions, targetMeta, targetDialect, dst.TargetFamily)
+	ddlPlan := BuildEvolutionDDL(col, mappings, partitions, targetMeta, targetDialect, dst.TargetFamily, dst.Config)
 
 	if len(ddlPlan.Statements) > 0 {
 		res := s.scheduler.Inspect(r.Context(), workerproto.InspectRequestPayload{

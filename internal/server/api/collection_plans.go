@@ -772,7 +772,7 @@ func (s *Server) evaluateSinglePlanItem(
 		ev.contract = &contract
 		ev.preview.TargetSchemaFingerprint = contract.Fingerprint
 
-		ddlPlan := BuildEvolutionDDL(&col, mappings, partitions, targetMeta, targetDialect, dst.TargetFamily)
+		ddlPlan := BuildEvolutionDDL(&col, mappings, partitions, targetMeta, targetDialect, dst.TargetFamily, dst.Config)
 		ev.ddlPlan = &ddlPlan
 		ev.preview.DDLPlan = &ddlPlan
 

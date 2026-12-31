@@ -31,7 +31,6 @@ export interface BatchConfigState {
   schemaMode: 'MANAGED' | 'EXTERNAL';
   tableNameTemplate: string;
   writeMode: string;
-  parallelism: number;
   scheduleCron: string;
   filter: string;
   hdfs: HdfsOptionsState;
@@ -43,9 +42,9 @@ export interface BatchConfigState {
 export const HDFS_STORAGE_FORMATS = ['ORC', 'PARQUET', 'TEXT'] as const;
 
 export const HDFS_COMPRESS_FORMATS: Record<string, string[]> = {
-  ORC: ['SNAPPY', 'ZLIB', 'NONE'],
-  PARQUET: ['SNAPPY', 'GZIP', 'NONE'],
-  TEXT: ['NONE', 'GZIP', 'BZIP2'],
+  ORC: ['LZ4', 'SNAPPY', 'ZLIB', 'ZSTD', 'NONE'],
+  PARQUET: ['LZ4', 'SNAPPY', 'GZIP', 'ZSTD', 'NONE'],
+  TEXT: ['NONE', 'GZIP', 'BZIP2', 'LZ4'],
 };
 
 export const PARTITION_VALUE_TYPES = [
@@ -103,7 +102,7 @@ export function inheritHdfsDefaults(target?: DataSource | null): {
     ? rawFormat
     : 'ORC';
   const rawCompress = String(cfg.compress || cfg.compressFormat || '').toUpperCase();
-  const allowed = HDFS_COMPRESS_FORMATS[storageFormat] || ['SNAPPY', 'NONE'];
+  const allowed = HDFS_COMPRESS_FORMATS[storageFormat] || ['LZ4', 'SNAPPY', 'NONE'];
   const compressFormat = allowed.includes(rawCompress) ? rawCompress : allowed[0];
   return { storageFormat, compressFormat };
 }
@@ -118,7 +117,6 @@ export function createInitialBatchConfig(
     schemaMode: 'MANAGED',
     tableNameTemplate: '${table}',
     writeMode: 'overwrite',
-    parallelism: 1,
     scheduleCron: '',
     filter: defaultFilterForSource(source),
     hdfs: {

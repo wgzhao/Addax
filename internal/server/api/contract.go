@@ -581,6 +581,8 @@ func typesCompatible(src, dst string) bool {
 
 // BuildEvolutionDDL produces CREATE TABLE or ALTER TABLE DDL statements for a
 // MANAGED collection. EXTERNAL collections never produce DDL.
+// Optional dstConfig carries the target DataSource.Config JSON (used e.g. for
+// Hive/HDFS default storageFormat and compressFormat).
 func BuildEvolutionDDL(
 	col *store.Collection,
 	mappings []store.ColumnMapping,
@@ -588,6 +590,7 @@ func BuildEvolutionDDL(
 	targetMeta *spi.TableMetadata,
 	targetDialect string,
 	targetFamily string,
+	dstConfig ...json.RawMessage,
 ) DDLPlan {
 	mode := strings.ToUpper(strings.TrimSpace(col.SchemaMode))
 	if mode == store.SchemaModeExternal {
@@ -616,6 +619,11 @@ func BuildEvolutionDDL(
 	isHive := d == "hive" || strings.EqualFold(targetFamily, store.TargetFamilyHDFS)
 	qualified := quoteTargetTable(d, col.TargetSchema, col.TargetTable)
 
+	var rawDstCfg json.RawMessage
+	if len(dstConfig) > 0 {
+		rawDstCfg = dstConfig[0]
+	}
+
 	// Target table does not exist -> CREATE TABLE.
 	if targetMeta == nil || len(targetMeta.Columns) == 0 {
 		if d == "doris" {
@@ -633,7 +641,7 @@ func BuildEvolutionDDL(
 				Statements: []string{stmt},
 			}
 		}
-		stmt := buildCreateTableDDL(d, isHive, qualified, col, active, partitions)
+		stmt := buildCreateTableDDL(d, isHive, qualified, col, active, partitions, rawDstCfg)
 		return DDLPlan{
 			Action:     "CREATE_TABLE",
 			Summary:    fmt.Sprintf("create target table %s with %d columns", qualified, len(active)),
@@ -925,6 +933,7 @@ func buildCreateTableDDL(
 	col *store.Collection,
 	mappings []store.ColumnMapping,
 	partitions []store.PartitionBinding,
+	dstConfig json.RawMessage,
 ) string {
 	rdbmsOpts := store.ParseRDBMSTableOptions(col.TargetOptions)
 	bizCol := ""
@@ -962,9 +971,12 @@ func buildCreateTableDDL(
 	}
 
 	var b strings.Builder
-	if dialect == "oracle" || dialect == "sqlserver" {
+	switch {
+	case isHive:
+		fmt.Fprintf(&b, "CREATE EXTERNAL TABLE IF NOT EXISTS %s (\n%s\n)", qualified, strings.Join(colDefs, ",\n"))
+	case dialect == "oracle" || dialect == "sqlserver":
 		fmt.Fprintf(&b, "CREATE TABLE %s (\n%s\n)", qualified, strings.Join(colDefs, ",\n"))
-	} else {
+	default:
 		fmt.Fprintf(&b, "CREATE TABLE IF NOT EXISTS %s (\n%s\n)", qualified, strings.Join(colDefs, ",\n"))
 	}
 
@@ -980,20 +992,76 @@ func buildCreateTableDDL(
 			}
 			fmt.Fprintf(&b, "\nPARTITIONED BY (%s)", strings.Join(pdefs, ", "))
 		}
-		storageFormat := extractHDFSStorageFormat(col.TargetOptions)
+		storageFormat, compressFormat := resolveHiveDDLOptions(col, dstConfig)
 		fmt.Fprintf(&b, "\nSTORED AS %s", storageFormat)
+
+		compEsc := escapeHiveLiteral(compressFormat)
+		if len(partitions) > 0 {
+			fmt.Fprintf(&b, "\nTBLPROPERTIES ('external.table.purge'='true', 'discover.partitions'='true', 'orc.compress'='%s', 'snappy.compress'='%s')", compEsc, compEsc)
+		} else {
+			fmt.Fprintf(&b, "\nTBLPROPERTIES ('external.table.purge'='true', 'orc.compress'='%s', 'snappy.compress'='%s')", compEsc, compEsc)
+		}
 	} else if dialect == "mysql" {
 		fmt.Fprintf(&b, " ENGINE=InnoDB")
 	}
 	return b.String()
 }
 
-func extractHDFSStorageFormat(raw json.RawMessage) string {
-	opts, err := store.ParseHDFSTableOptions(raw)
-	if err == nil && opts.StorageFormat != "" {
-		return strings.ToUpper(opts.StorageFormat)
+func resolveHiveDDLOptions(col *store.Collection, dstConfig json.RawMessage) (storageFormat, compressFormat string) {
+	var cfg map[string]any
+	if len(dstConfig) > 0 {
+		_ = json.Unmarshal(dstConfig, &cfg)
 	}
-	return "ORC"
+	var ovr map[string]any
+	if col != nil && len(col.WriterOverrides) > 0 {
+		_ = json.Unmarshal(col.WriterOverrides, &ovr)
+	}
+
+	readStr := func(m map[string]any, keys ...string) string {
+		for _, k := range keys {
+			if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		}
+		return ""
+	}
+
+	if col != nil {
+		if opts, err := store.ParseHDFSTableOptions(col.TargetOptions); err == nil {
+			storageFormat = opts.StorageFormat
+			compressFormat = opts.CompressFormat
+		}
+	}
+	if storageFormat == "" {
+		storageFormat = readStr(ovr, "storageFormat", "fileType")
+	}
+	if storageFormat == "" {
+		storageFormat = readStr(cfg, "storageFormat", "fileType")
+	}
+	storageFormat = strings.ToUpper(strings.TrimSpace(storageFormat))
+	if storageFormat == "" {
+		storageFormat = "ORC"
+	} else if storageFormat == "TEXT" {
+		storageFormat = "TEXTFILE"
+	}
+
+	if compressFormat == "" {
+		compressFormat = readStr(ovr, "compressFormat", "compress")
+	}
+	if compressFormat == "" {
+		compressFormat = readStr(cfg, "compressFormat", "compress")
+	}
+	compressFormat = strings.ToLower(strings.TrimSpace(compressFormat))
+	if compressFormat == "" {
+		compressFormat = "lz4"
+	}
+
+	return storageFormat, compressFormat
+}
+
+func escapeHiveLiteral(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	return strings.ReplaceAll(s, `'`, `\'`)
 }
 
 func resolveMappingTargetType(m store.ColumnMapping, dialect string) string {

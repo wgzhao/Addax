@@ -109,7 +109,7 @@ func (s *Server) refreshCollectionForDayCut(ctx context.Context, col *store.Coll
 	targetMeta, _ := s.describeTable(ctx, dst, col.TargetSchema, col.TargetTable)
 	// EXTERNAL collections never execute DDL — only validate target contract.
 	if !strings.EqualFold(col.SchemaMode, store.SchemaModeExternal) && len(changes) > 0 {
-		ddlPlan := BuildEvolutionDDL(col, updatedMappings, partitions, targetMeta, targetDialect, dst.TargetFamily)
+		ddlPlan := BuildEvolutionDDL(col, updatedMappings, partitions, targetMeta, targetDialect, dst.TargetFamily, dst.Config)
 		if len(ddlPlan.Statements) > 0 {
 			execRes := s.scheduler.Inspect(ctx, workerproto.InspectRequestPayload{
 				Action:     "exec-ddl",

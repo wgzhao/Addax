@@ -285,7 +285,6 @@ export function BatchAddPage() {
         targetSchema: targetSchema.trim(),
         writeMode: config.writeMode,
         schemaMode: config.schemaMode,
-        parallelism: config.parallelism,
         scheduleCron: config.scheduleCron.trim() || undefined,
         targetOptions,
         partitions: partitions.length > 0 ? partitions : undefined,

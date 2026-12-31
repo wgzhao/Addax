@@ -59,16 +59,47 @@ func TestM22DialectMappingAndDDLGeneration(t *testing.T) {
 		{OrdinalNo: 1, PartitionName: "pt", PartitionType: "string", ValueType: store.PartitionValueBizDate, DateFormat: "yyyyMMdd"},
 	}
 
-	// 1. Hive CREATE TABLE with PARTITIONED BY + STORED AS PARQUET.
-	plan := BuildEvolutionDDL(col, mappings, parts, nil, "hive", store.TargetFamilyHDFS)
+	// 1. Hive CREATE EXTERNAL TABLE with PARTITIONED BY + STORED AS + TBLPROPERTIES (no LOCATION).
+	plan := BuildEvolutionDDL(col, mappings, parts, nil, "hive", store.TargetFamilyHDFS, json.RawMessage(`{"compressFormat":"lz4"}`))
 	if plan.Action != "CREATE_TABLE" || len(plan.Statements) != 1 {
 		t.Fatalf("unexpected hive CREATE plan: %+v", plan)
 	}
 	ddl := plan.Statements[0]
-	for _, substr := range []string{"CREATE TABLE IF NOT EXISTS `ods`.`ods_orders`", "PARTITIONED BY (`pt` STRING)", "STORED AS PARQUET"} {
+	for _, substr := range []string{
+		"CREATE EXTERNAL TABLE IF NOT EXISTS `ods`.`ods_orders`",
+		"PARTITIONED BY (`pt` STRING)",
+		"STORED AS PARQUET",
+		"TBLPROPERTIES ('external.table.purge'='true', 'discover.partitions'='true', 'orc.compress'='lz4', 'snappy.compress'='lz4')",
+	} {
 		if !strings.Contains(ddl, substr) {
 			t.Errorf("expected hive DDL to contain %q, got:\n%s", substr, ddl)
 		}
+	}
+	if strings.Contains(ddl, "LOCATION") {
+		t.Errorf("hive DDL should omit LOCATION so Hive derives path from database location, got:\n%s", ddl)
+	}
+
+	// Non-partitioned Hive table uses default ORC + lz4 compression without discover.partitions.
+	nonPartCol := &store.Collection{
+		ID: "col-hive-nopart", TargetSchema: "ods", TargetTable: "dim_users",
+		SchemaMode: store.SchemaModeManaged,
+	}
+	nonPartPlan := BuildEvolutionDDL(nonPartCol, mappings, nil, nil, "hive", store.TargetFamilyHDFS)
+	if nonPartPlan.Action != "CREATE_TABLE" || len(nonPartPlan.Statements) != 1 {
+		t.Fatalf("unexpected non-partitioned hive CREATE plan: %+v", nonPartPlan)
+	}
+	nonPartDDL := nonPartPlan.Statements[0]
+	for _, substr := range []string{
+		"CREATE EXTERNAL TABLE IF NOT EXISTS `ods`.`dim_users`",
+		"STORED AS ORC",
+		"TBLPROPERTIES ('external.table.purge'='true', 'orc.compress'='lz4', 'snappy.compress'='lz4')",
+	} {
+		if !strings.Contains(nonPartDDL, substr) {
+			t.Errorf("expected non-partitioned hive DDL to contain %q, got:\n%s", substr, nonPartDDL)
+		}
+	}
+	if strings.Contains(nonPartDDL, "discover.partitions") || strings.Contains(nonPartDDL, "LOCATION") {
+		t.Errorf("non-partitioned hive DDL should not include discover.partitions or LOCATION, got:\n%s", nonPartDDL)
 	}
 
 	// 2. Hive ALTER TABLE ADD COLUMNS when 1 column is missing.
