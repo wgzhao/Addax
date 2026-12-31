@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wgzhao/addax/internal/server/scheduler"
 	"github.com/wgzhao/addax/internal/server/store"
 	"github.com/wgzhao/addax/internal/spi"
 	"github.com/wgzhao/addax/internal/workerproto"
@@ -325,13 +326,15 @@ func (s *Server) handlePreviewSchemaPlan(w http.ResponseWriter, r *http.Request)
 
 	var targetMeta *spi.TableMetadata
 	targetFamily := ""
+	var dstConfig json.RawMessage
 	if dst != nil {
 		targetFamily = dst.TargetFamily
+		dstConfig = dst.Config
 		targetMeta, _ = s.describeTable(r.Context(), dst, col.TargetSchema, col.TargetTable)
 	}
 
 	contract := ValidateTargetContract(col, mappings, partitions, targetMeta, targetDialect, targetFamily)
-	ddlPlan := BuildEvolutionDDL(col, mappings, partitions, targetMeta, targetDialect, targetFamily)
+	ddlPlan := BuildEvolutionDDL(col, mappings, partitions, targetMeta, targetDialect, targetFamily, dstConfig)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"collectionId": col.ID,
@@ -392,17 +395,11 @@ func (s *Server) handleApplySchemaPlan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	targetMeta, _ := s.describeTable(r.Context(), dst, col.TargetSchema, col.TargetTable)
-	ddlPlan := BuildEvolutionDDL(col, mappings, partitions, targetMeta, targetDialect, dst.TargetFamily)
+	ddlPlan := BuildEvolutionDDL(col, mappings, partitions, targetMeta, targetDialect, dst.TargetFamily, dst.Config)
 
 	if len(ddlPlan.Statements) > 0 {
-		res := s.scheduler.Inspect(r.Context(), workerproto.InspectRequestPayload{
-			Action:     "exec-ddl",
-			Plugin:     dst.Plugin,
-			Param:      dst.Config,
-			Statements: ddlPlan.Statements,
-		}, dst.WorkerLabels)
-		if !res.OK {
-			writeError(w, http.StatusBadRequest, fmt.Sprintf("execute ddl: %s", res.Error))
+		if err := s.executeManagedDDL(r.Context(), dst, col.ID, ddlPlan.Statements); err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("execute ddl: %v", err))
 			return
 		}
 	}
@@ -453,14 +450,60 @@ func (s *Server) loadCollectionEndpoints(ctx context.Context, colID string) (*st
 	return col, src, dst, nil
 }
 
+func (s *Server) resolveTargetInspect(ds *store.DataSource, action string) (string, json.RawMessage, error) {
+	if ds == nil {
+		return "", nil, errors.New("datasource is nil")
+	}
+	plugin, param, viaHive := scheduler.ResolveHiveInspectTarget(ds)
+	if viaHive {
+		return plugin, param, nil
+	}
+	if action == "exec-ddl" && scheduler.IsHDFSWriterTarget(ds.Plugin, ds.TargetFamily) {
+		name := strings.TrimSpace(ds.Name)
+		if name == "" {
+			name = ds.Plugin
+		}
+		return "", nil, fmt.Errorf("HDFS/Hive target %q has no HiveServer2 JDBC URL configured (set 'url' or 'jdbcUrl' on the target datasource to execute Hive DDL via hive-go)", name)
+	}
+	return ds.Plugin, ds.Config, nil
+}
+
+func (s *Server) executeManagedDDL(ctx context.Context, dst *store.DataSource, collectionID string, statements []string) error {
+	if len(statements) == 0 {
+		return nil
+	}
+	plugin, param, err := s.resolveTargetInspect(dst, "exec-ddl")
+	if err != nil {
+		s.logf("ERROR: exec-ddl aborted: collection=%s target=%s(%s) err=%v", collectionID, dst.Name, dst.Plugin, err)
+		return err
+	}
+	s.logf("INFO: exec-ddl start: collection=%s target=%s(%s->%s) statements=%d", collectionID, dst.Name, dst.Plugin, plugin, len(statements))
+	res := s.scheduler.Inspect(ctx, workerproto.InspectRequestPayload{
+		Action:     "exec-ddl",
+		Plugin:     plugin,
+		Param:      param,
+		Statements: statements,
+	}, dst.WorkerLabels)
+	if !res.OK {
+		s.logf("ERROR: exec-ddl failed: collection=%s target=%s(%s->%s) err=%s sql=%q", collectionID, dst.Name, dst.Plugin, plugin, res.Error, strings.Join(statements, "; "))
+		return errors.New(res.Error)
+	}
+	s.logf("INFO: exec-ddl succeeded: collection=%s target=%s(%s->%s) statements=%d", collectionID, dst.Name, dst.Plugin, plugin, len(statements))
+	return nil
+}
+
 func (s *Server) describeTable(ctx context.Context, ds *store.DataSource, schema, table string) (*spi.TableMetadata, error) {
 	if ds == nil {
 		return nil, errors.New("datasource is nil")
 	}
+	plugin, param, err := s.resolveTargetInspect(ds, "describe")
+	if err != nil {
+		return nil, err
+	}
 	res := s.scheduler.Inspect(ctx, workerproto.InspectRequestPayload{
 		Action: "describe",
-		Plugin: ds.Plugin,
-		Param:  ds.Config,
+		Plugin: plugin,
+		Param:  param,
 		Schema: strings.TrimSpace(schema),
 		Table:  strings.TrimSpace(table),
 	}, ds.WorkerLabels)

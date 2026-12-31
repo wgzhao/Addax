@@ -3,6 +3,8 @@
 package api
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -10,6 +12,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
+	"net"
 	"net/http"
 	"os"
 	"path"
@@ -33,6 +37,7 @@ type Options struct {
 	JWTTTL            time.Duration
 	SecretKey         string
 	PreviousSecretKey string
+	Logger            *log.Logger
 }
 
 // Server wires HTTP routes to the backing Store and Scheduler.
@@ -40,6 +45,7 @@ type Server struct {
 	store     store.Store
 	scheduler *scheduler.Scheduler
 	opts      Options
+	logger    *log.Logger
 	startedAt time.Time
 	mux       *http.ServeMux
 	jwt       *JWTManager
@@ -49,12 +55,17 @@ type Server struct {
 
 // NewServer builds an http.Handler serving the API, Worker WebSocket, and UI.
 func NewServer(st store.Store, sched *scheduler.Scheduler, opts Options) *Server {
+	logger := opts.Logger
+	if logger == nil {
+		logger = log.New(os.Stderr, "[addax-server] ", log.LstdFlags)
+	}
 	secrets := NewSecretBox(opts.SecretKey, opts.PreviousSecretKey)
 	alerts := NewAlertEngine(st, secrets, nil)
 	s := &Server{
 		store:     st,
 		scheduler: sched,
 		opts:      opts,
+		logger:    logger,
 		startedAt: time.Now(),
 		mux:       http.NewServeMux(),
 		jwt:       NewJWTManager(opts.JWTSecret, opts.JWTTTL),
@@ -71,6 +82,12 @@ func NewServer(st store.Store, sched *scheduler.Scheduler, opts Options) *Server
 	return s
 }
 
+func (s *Server) logf(format string, args ...any) {
+	if s != nil && s.logger != nil {
+		s.logger.Printf(format, args...)
+	}
+}
+
 // Alerts returns the control-plane alert engine.
 func (s *Server) Alerts() *AlertEngine {
 	return s.alerts
@@ -83,8 +100,65 @@ func (s *Server) StartBackground(ctx context.Context) {
 	}
 }
 
+type apiResponseRecorder struct {
+	http.ResponseWriter
+	status int
+	errBuf bytes.Buffer
+}
+
+func (rr *apiResponseRecorder) WriteHeader(code int) {
+	rr.status = code
+	rr.ResponseWriter.WriteHeader(code)
+}
+
+func (rr *apiResponseRecorder) Write(b []byte) (int, error) {
+	if rr.status == 0 {
+		rr.status = http.StatusOK
+	}
+	if rr.status >= 400 && rr.errBuf.Len() < 512 {
+		rem := 512 - rr.errBuf.Len()
+		if len(b) > rem {
+			rr.errBuf.Write(b[:rem])
+		} else {
+			rr.errBuf.Write(b)
+		}
+	}
+	return rr.ResponseWriter.Write(b)
+}
+
+func (rr *apiResponseRecorder) Flush() {
+	if f, ok := rr.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (rr *apiResponseRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := rr.ResponseWriter.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, errors.New("hijack not supported")
+}
+
+func (rr *apiResponseRecorder) Unwrap() http.ResponseWriter {
+	return rr.ResponseWriter
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	s.serveWithAuth(w, r)
+	if !strings.HasPrefix(r.URL.Path, "/api/") {
+		s.serveWithAuth(w, r)
+		return
+	}
+	start := time.Now()
+	rec := &apiResponseRecorder{ResponseWriter: w, status: http.StatusOK}
+	s.serveWithAuth(rec, r)
+	dur := time.Since(start).Round(time.Millisecond)
+	if rec.status >= 500 {
+		s.logf("ERROR: %s %s -> %d (%s) %s", r.Method, r.URL.Path, rec.status, dur, strings.TrimSpace(rec.errBuf.String()))
+	} else if rec.status >= 400 {
+		s.logf("WARN: %s %s -> %d (%s) %s", r.Method, r.URL.Path, rec.status, dur, strings.TrimSpace(rec.errBuf.String()))
+	} else if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+		s.logf("INFO: %s %s -> %d (%s)", r.Method, r.URL.Path, rec.status, dur)
+	}
 }
 
 func (s *Server) registerRoutes() {
@@ -317,8 +391,12 @@ func (s *Server) handleCreateDataSource(w http.ResponseWriter, r *http.Request) 
 			req.Kind = "reader"
 		}
 	}
-	if req.Kind == "writer" && strings.TrimSpace(req.TargetFamily) == "" {
-		req.TargetFamily = inferTargetFamily(req.Plugin)
+	if req.Kind == "writer" {
+		if strings.TrimSpace(req.TargetFamily) == "" {
+			req.TargetFamily = inferTargetFamily(req.Plugin)
+		}
+	} else {
+		req.IsDefault = false
 	}
 	if len(req.Config) == 0 {
 		req.Config = json.RawMessage(`{}`)
@@ -356,7 +434,8 @@ func (s *Server) handleUpdateDataSource(w http.ResponseWriter, r *http.Request) 
 
 	var body struct {
 		store.DataSource
-		Enabled *bool `json:"enabled"`
+		Enabled   *bool `json:"enabled"`
+		IsDefault *bool `json:"isDefault"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -370,6 +449,10 @@ func (s *Server) handleUpdateDataSource(w http.ResponseWriter, r *http.Request) 
 	if body.Enabled != nil {
 		req.Enabled = *body.Enabled
 	}
+	req.IsDefault = existing.IsDefault
+	if body.IsDefault != nil {
+		req.IsDefault = *body.IsDefault
+	}
 	if strings.TrimSpace(req.Name) == "" {
 		req.Name = existing.Name
 	}
@@ -380,6 +463,9 @@ func (s *Server) handleUpdateDataSource(w http.ResponseWriter, r *http.Request) 
 	}
 	if strings.TrimSpace(req.Kind) == "" {
 		req.Kind = existing.Kind
+	}
+	if req.Kind != "writer" {
+		req.IsDefault = false
 	}
 	if strings.TrimSpace(req.TargetFamily) == "" {
 		req.TargetFamily = existing.TargetFamily
@@ -445,6 +531,7 @@ func (s *Server) handleInspect(w http.ResponseWriter, r *http.Request) {
 		Param        json.RawMessage   `json:"param"`
 		Schema       string            `json:"schema"`
 		Table        string            `json:"table"`
+		Statements   []string          `json:"statements"`
 		WorkerLabels map[string]string `json:"workerLabels"`
 		TimeoutSec   int               `json:"timeoutSec"`
 	}
@@ -456,6 +543,8 @@ func (s *Server) handleInspect(w http.ResponseWriter, r *http.Request) {
 	pluginName := body.Plugin
 	param := body.Param
 	labels := body.WorkerLabels
+	targetFamily := ""
+	dsName := body.DataSourceID
 
 	if strings.TrimSpace(body.DataSourceID) != "" {
 		ds, err := s.store.GetDataSource(r.Context(), body.DataSourceID)
@@ -467,6 +556,8 @@ func (s *Server) handleInspect(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		dsName = ds.Name
+		targetFamily = ds.TargetFamily
 		if pluginName == "" {
 			pluginName = ds.Plugin
 		}
@@ -482,16 +573,37 @@ func (s *Server) handleInspect(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Route Hive/HDFS SQL-backed inspection actions (schemas, tables, describe,
+	// exec-ddl, max-value) through hivereader (hive-go) when HiveServer2 URL is set.
+	if action == "schemas" || action == "tables" || action == "describe" || action == "exec-ddl" || action == "max-value" {
+		resolvedPlugin, resolvedParam, err := s.resolveTargetInspect(&store.DataSource{
+			Name:         dsName,
+			Plugin:       pluginName,
+			TargetFamily: targetFamily,
+			Config:       param,
+		}, action)
+		if err != nil {
+			s.logf("WARN: inspect resolve failed: action=%s plugin=%s ds=%s err=%v", action, pluginName, dsName, err)
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		pluginName = resolvedPlugin
+		param = resolvedParam
+	}
+
 	res := s.scheduler.Inspect(r.Context(), workerproto.InspectRequestPayload{
 		Action:     action,
 		Plugin:     pluginName,
 		Param:      param,
 		Schema:     body.Schema,
 		Table:      body.Table,
+		Statements: body.Statements,
 		TimeoutSec: body.TimeoutSec,
 	}, labels)
 
 	if !res.OK {
+		s.logf("WARN: inspect failed: action=%s plugin=%s ds=%s schema=%s table=%s err=%s",
+			action, pluginName, dsName, body.Schema, body.Table, res.Error)
 		writeError(w, http.StatusBadRequest, res.Error)
 		return
 	}

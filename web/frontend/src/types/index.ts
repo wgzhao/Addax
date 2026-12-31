@@ -76,6 +76,7 @@ export interface DataSource {
   workerLabels?: Record<string, string>;
   description?: string;
   enabled: boolean;
+  isDefault?: boolean;
   targetFamily?: 'HDFS' | 'RDBMS' | string;
   scheduleCron?: string;
   calendar?: string;
@@ -92,6 +93,7 @@ export interface DataSourcePayload {
   workerLabels?: Record<string, string>;
   description?: string;
   enabled?: boolean;
+  isDefault?: boolean;
   targetFamily?: string;
   scheduleCron?: string;
   calendar?: string;
@@ -103,6 +105,7 @@ export interface TableBrief {
   name: string;
   type?: string;
   comment?: string;
+  approxRowCount?: number;
 }
 
 export interface ColumnMetadata {
@@ -111,6 +114,8 @@ export interface ColumnMetadata {
   canonicalType: string;
   nullable: boolean;
   primaryKey?: boolean;
+  autoIncrement?: boolean;
+  defaultValue?: string;
   length?: number;
   precision?: number;
   scale?: number;
@@ -123,6 +128,7 @@ export interface TableMetadata {
   type?: string;
   comment?: string;
   columns: ColumnMetadata[];
+  partitions?: ColumnMetadata[];
   primaryKeys?: string[];
 }
 
@@ -130,6 +136,7 @@ export interface CollectableTableView {
   name: string;
   type?: string;
   comment?: string;
+  approxRowCount?: number;
   state: 'AVAILABLE' | 'RETIRED' | 'COLLECTED' | string;
   collectionId?: string;
   paused?: boolean;
@@ -282,6 +289,107 @@ export interface SchemaPlanPreview {
   partitions: PartitionBinding[];
   contract: TargetContractReport;
   ddlPlan: DDLPlan;
+}
+
+export interface CollectionPlanItemRequest {
+  sourceTable: string;
+  targetTable?: string;
+  name?: string;
+  description?: string;
+  writeMode?: string;
+  schemaMode?: 'MANAGED' | 'EXTERNAL' | string;
+  splitPk?: string;
+  filter?: string;
+  parallelism?: number;
+  scheduleCron?: string;
+  calendar?: string;
+  timeoutSec?: number;
+  targetOptions?: Record<string, any>;
+  readerOverrides?: Record<string, any>;
+  writerOverrides?: Record<string, any>;
+  workerLabels?: Record<string, string>;
+  columnMappings?: ColumnMapping[];
+  partitions?: PartitionBinding[];
+  targetSchemaFingerprint?: string;
+}
+
+export interface CollectionPlanRequest {
+  sourceId: string;
+  sourceSchema?: string;
+  targetId: string;
+  targetSchema?: string;
+  writeMode?: string;
+  schemaMode?: 'MANAGED' | 'EXTERNAL' | string;
+  parallelism?: number;
+  scheduleCron?: string;
+  calendar?: string;
+  timeoutSec?: number;
+  targetOptions?: Record<string, any>;
+  readerOverrides?: Record<string, any>;
+  writerOverrides?: Record<string, any>;
+  workerLabels?: Record<string, string>;
+  partitions?: PartitionBinding[];
+  items: CollectionPlanItemRequest[];
+}
+
+export interface CollectionPlanPreviewItem {
+  sourceTable: string;
+  targetTable: string;
+  name: string;
+  schemaMode: 'MANAGED' | 'EXTERNAL' | string;
+  writeMode: string;
+  status: 'READY' | 'WARNING' | 'ERROR';
+  canCommit: boolean;
+  existingCollectionId?: string;
+  conflictCollectionId?: string;
+  targetExists: boolean;
+  targetSchemaFingerprint?: string;
+  sourceTableMeta?: TableMetadata;
+  targetTableMeta?: TableMetadata;
+  mappings?: ColumnMapping[];
+  partitions?: PartitionBinding[];
+  ddlPlan?: DDLPlan;
+  findings: ContractFinding[];
+}
+
+export interface CollectionPlanPreviewResponse {
+  sourceId: string;
+  sourceSchema?: string;
+  targetId: string;
+  targetSchema?: string;
+  targetFamily?: string;
+  targetDialect?: string;
+  total: number;
+  readyCount: number;
+  warningCount: number;
+  errorCount: number;
+  canCommitCount: number;
+  items: CollectionPlanPreviewItem[];
+}
+
+export interface CollectionPlanCommitItem {
+  sourceTable: string;
+  targetTable: string;
+  name?: string;
+  schemaMode?: string;
+  status: 'CREATED' | 'FAILED';
+  collectionId?: string;
+  collectionStatus?: string;
+  ddlExecuted?: boolean;
+  targetSchemaFingerprint?: string;
+  error?: string;
+  findings?: ContractFinding[];
+}
+
+export interface CollectionPlanCommitResponse {
+  sourceId: string;
+  sourceSchema?: string;
+  targetId: string;
+  targetSchema?: string;
+  total: number;
+  createdCount: number;
+  failedCount: number;
+  items: CollectionPlanCommitItem[];
 }
 
 export interface JobPreviewResponse {

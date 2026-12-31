@@ -498,6 +498,7 @@ func migrateTargets(ctx context.Context, srcDB *sql.DB, dst *sqlStore, cipher *A
 			Config:       json.RawMessage(cfgBytes),
 			Description:  asString(m["remark"]),
 			Enabled:      asBool(m["enabled"], true),
+			IsDefault:    asBool(m["is_default"], false),
 			TargetFamily: family,
 			CreatedAt:    nowMs,
 			UpdatedAt:    nowMs,
@@ -1216,12 +1217,13 @@ func copyTableToLegacy(
 // --- Upsert Helpers ---
 
 func upsertDataSource(ctx context.Context, dst *sqlStore, ds *DataSource) error {
+	isDefault := ds.Kind == "writer" && ds.IsDefault
 	_, err := dst.exec(ctx, `
 		INSERT INTO datasources (
 			id, name, plugin, kind, config_json, worker_labels_json, description,
-			enabled, target_family, schedule_cron, calendar, max_concurrency,
+			enabled, is_default, target_family, schedule_cron, calendar, max_concurrency,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (id) DO UPDATE SET
 			name = excluded.name,
 			plugin = excluded.plugin,
@@ -1229,13 +1231,14 @@ func upsertDataSource(ctx context.Context, dst *sqlStore, ds *DataSource) error 
 			config_json = excluded.config_json,
 			description = excluded.description,
 			enabled = excluded.enabled,
+			is_default = excluded.is_default,
 			target_family = excluded.target_family,
 			schedule_cron = excluded.schedule_cron,
 			calendar = excluded.calendar,
 			max_concurrency = excluded.max_concurrency,
 			updated_at = excluded.updated_at
 	`, ds.ID, ds.Name, ds.Plugin, ds.Kind, migJSONStr(ds.Config, "{}"), migLabelsStr(ds.WorkerLabels),
-		ds.Description, boolToInt(ds.Enabled), ds.TargetFamily, ds.ScheduleCron, ds.Calendar, ds.MaxConcurrency,
+		ds.Description, boolToInt(ds.Enabled), boolToInt(isDefault), ds.TargetFamily, ds.ScheduleCron, ds.Calendar, ds.MaxConcurrency,
 		ds.CreatedAt, ds.UpdatedAt)
 	return err
 }

@@ -738,10 +738,12 @@ func (s *Scheduler) Inspect(ctx context.Context, req workerproto.InspectRequestP
 	}()
 
 	if err := s.sendEnvelope(wc.conn, workerproto.TypeInspectRequest, req.RequestID, req); err != nil {
+		errMsg := fmt.Sprintf("send inspect request to worker %s: %v", wc.info.WorkerID, err)
+		s.logger.Printf("ERROR: inspect action=%s plugin=%s failed: %s", req.Action, req.Plugin, errMsg)
 		return workerproto.InspectResultPayload{
 			RequestID: req.RequestID,
 			OK:        false,
-			Error:     fmt.Sprintf("send inspect request to worker %s: %v", wc.info.WorkerID, err),
+			Error:     errMsg,
 		}
 	}
 
@@ -753,11 +755,14 @@ func (s *Scheduler) Inspect(ctx context.Context, req workerproto.InspectRequestP
 	case res := <-ch:
 		return res
 	case <-ctx.Done():
+		s.logger.Printf("WARN: inspect action=%s plugin=%s cancelled: %v", req.Action, req.Plugin, ctx.Err())
 		return workerproto.InspectResultPayload{RequestID: req.RequestID, Error: ctx.Err().Error()}
 	case <-time.After(timeout):
+		errMsg := fmt.Sprintf("inspect request timed out waiting for worker %s", wc.info.WorkerID)
+		s.logger.Printf("ERROR: inspect action=%s plugin=%s: %s", req.Action, req.Plugin, errMsg)
 		return workerproto.InspectResultPayload{
 			RequestID: req.RequestID,
-			Error:     fmt.Sprintf("inspect request timed out waiting for worker %s", wc.info.WorkerID),
+			Error:     errMsg,
 		}
 	}
 }

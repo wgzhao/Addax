@@ -82,6 +82,7 @@ type DataSource struct {
 	WorkerLabels   map[string]string `json:"workerLabels,omitempty"`
 	Description    string            `json:"description,omitempty"`
 	Enabled        bool              `json:"enabled"`
+	IsDefault      bool              `json:"isDefault"`
 	TargetFamily   string            `json:"targetFamily,omitempty"` // "HDFS" | "RDBMS" (for writer)
 	ScheduleCron   string            `json:"scheduleCron,omitempty"` // default schedule ("HH:mm" or 5-field cron)
 	Calendar       string            `json:"calendar,omitempty"`     // "" (natural), "WORK_DAY", "TRADE_DAY"

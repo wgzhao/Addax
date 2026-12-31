@@ -245,3 +245,69 @@ func TestFillbackAndCollectedDates(t *testing.T) {
 		t.Fatalf("expected synced succeeded status, got %+v", gotItems[0])
 	}
 }
+
+func TestDataSourceDefaultTargetUniqueness(t *testing.T) {
+	ctx := context.Background()
+	st, err := OpenSQLite(filepath.Join(t.TempDir(), "default_target.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	// Reader cannot be marked default.
+	reader := &DataSource{
+		ID: "ds-r1", Name: "mysql-src", Plugin: "mysqlreader", Kind: "reader",
+		Config: json.RawMessage(`{}`), Enabled: true, IsDefault: true, CreatedAt: 1, UpdatedAt: 1,
+	}
+	if err := st.CreateDataSource(ctx, reader); err != nil {
+		t.Fatalf("CreateDataSource reader: %v", err)
+	}
+	gotReader, err := st.GetDataSource(ctx, reader.ID)
+	if err != nil {
+		t.Fatalf("GetDataSource reader: %v", err)
+	}
+	if gotReader.IsDefault {
+		t.Fatalf("reader datasource must never be default")
+	}
+
+	// First writer marked default.
+	w1 := &DataSource{
+		ID: "ds-w1", Name: "hive-dw", Plugin: "hdfswriter", Kind: "writer",
+		TargetFamily: TargetFamilyHDFS, Config: json.RawMessage(`{}`), Enabled: true, IsDefault: true,
+		CreatedAt: 2, UpdatedAt: 2,
+	}
+	if err := st.CreateDataSource(ctx, w1); err != nil {
+		t.Fatalf("CreateDataSource w1: %v", err)
+	}
+	gotW1, _ := st.GetDataSource(ctx, w1.ID)
+	if !gotW1.IsDefault {
+		t.Fatalf("expected w1 to be default")
+	}
+
+	// Second writer created as default clears w1.
+	w2 := &DataSource{
+		ID: "ds-w2", Name: "pg-dw", Plugin: "postgresqlwriter", Kind: "writer",
+		TargetFamily: TargetFamilyRDBMS, Config: json.RawMessage(`{}`), Enabled: true, IsDefault: true,
+		CreatedAt: 3, UpdatedAt: 3,
+	}
+	if err := st.CreateDataSource(ctx, w2); err != nil {
+		t.Fatalf("CreateDataSource w2: %v", err)
+	}
+	gotW1, _ = st.GetDataSource(ctx, w1.ID)
+	gotW2, _ := st.GetDataSource(ctx, w2.ID)
+	if gotW1.IsDefault || !gotW2.IsDefault {
+		t.Fatalf("expected only w2 default, got w1=%v w2=%v", gotW1.IsDefault, gotW2.IsDefault)
+	}
+
+	// Updating w1 back to default clears w2.
+	w1.IsDefault = true
+	w1.UpdatedAt = 4
+	if err := st.UpdateDataSource(ctx, w1); err != nil {
+		t.Fatalf("UpdateDataSource w1: %v", err)
+	}
+	gotW1, _ = st.GetDataSource(ctx, w1.ID)
+	gotW2, _ = st.GetDataSource(ctx, w2.ID)
+	if !gotW1.IsDefault || gotW2.IsDefault {
+		t.Fatalf("expected only w1 default after update, got w1=%v w2=%v", gotW1.IsDefault, gotW2.IsDefault)
+	}
+}

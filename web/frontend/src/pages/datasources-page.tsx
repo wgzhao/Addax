@@ -118,7 +118,12 @@ export function DataSourcesPage({ kind }: { kind: 'reader' | 'writer' }) {
         header: '名称 / ID',
         cell: ({ row }) => (
           <div>
-            <div className="font-medium">{row.original.name}</div>
+            <div className="flex items-center gap-1.5 font-medium">
+              <span>{row.original.name}</span>
+              {kind === 'writer' && row.original.isDefault && (
+                <Badge variant="info" className="text-[10px]">默认</Badge>
+              )}
+            </div>
             <div className="font-mono text-xs text-muted-foreground">{row.original.id}</div>
           </div>
         ),

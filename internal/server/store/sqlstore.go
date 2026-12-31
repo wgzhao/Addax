@@ -73,6 +73,7 @@ func (s *sqlStore) migrate() error {
 			worker_labels_json TEXT NOT NULL DEFAULT '{}',
 			description TEXT NOT NULL DEFAULT '',
 			enabled INTEGER NOT NULL DEFAULT 1,
+			is_default INTEGER NOT NULL DEFAULT 0,
 			target_family TEXT NOT NULL DEFAULT '',
 			schedule_cron TEXT NOT NULL DEFAULT '',
 			calendar TEXT NOT NULL DEFAULT '',
@@ -259,6 +260,7 @@ func (s *sqlStore) migrate() error {
 		def   string
 	}{
 		{"datasources", "enabled", "INTEGER NOT NULL DEFAULT 1"},
+		{"datasources", "is_default", "INTEGER NOT NULL DEFAULT 0"},
 		{"datasources", "target_family", "TEXT NOT NULL DEFAULT ''"},
 		{"datasources", "schedule_cron", "TEXT NOT NULL DEFAULT ''"},
 		{"datasources", "calendar", "TEXT NOT NULL DEFAULT ''"},
@@ -334,7 +336,7 @@ func (s *sqlStore) hasColumn(table, col string) (bool, error) {
 // --- DataSources ---
 
 const dataSourceSelectCols = `id, name, plugin, kind, config_json, worker_labels_json, description,
-	enabled, target_family, schedule_cron, calendar, max_concurrency, created_at, updated_at`
+	enabled, is_default, target_family, schedule_cron, calendar, max_concurrency, created_at, updated_at`
 
 func (s *sqlStore) ListDataSources(ctx context.Context) ([]DataSource, error) {
 	rows, err := s.query(ctx, `SELECT `+dataSourceSelectCols+` FROM datasources ORDER BY updated_at DESC, name ASC`)
@@ -369,15 +371,31 @@ func (s *sqlStore) CreateDataSource(ctx context.Context, ds *DataSource) error {
 		return err
 	}
 	cfgJSON := normalizeJSON(ds.Config)
-	_, err = s.exec(ctx, `
+	isDefault := ds.Kind == "writer" && ds.IsDefault
+	ds.IsDefault = isDefault
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if isDefault {
+		if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE datasources SET is_default = 0 WHERE kind = 'writer' AND is_default = 1`)); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, s.rebind(`
 		INSERT INTO datasources (
 			id, name, plugin, kind, config_json, worker_labels_json, description,
-			enabled, target_family, schedule_cron, calendar, max_concurrency, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, ds.ID, ds.Name, ds.Plugin, ds.Kind, cfgJSON, labelsJSON, ds.Description,
-		boolToInt(ds.Enabled), ds.TargetFamily, ds.ScheduleCron, ds.Calendar, ds.MaxConcurrency,
-		ds.CreatedAt, ds.UpdatedAt)
-	return err
+			enabled, is_default, target_family, schedule_cron, calendar, max_concurrency, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`), ds.ID, ds.Name, ds.Plugin, ds.Kind, cfgJSON, labelsJSON, ds.Description,
+		boolToInt(ds.Enabled), boolToInt(isDefault), ds.TargetFamily, ds.ScheduleCron, ds.Calendar, ds.MaxConcurrency,
+		ds.CreatedAt, ds.UpdatedAt); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *sqlStore) UpdateDataSource(ctx context.Context, ds *DataSource) error {
@@ -386,13 +404,27 @@ func (s *sqlStore) UpdateDataSource(ctx context.Context, ds *DataSource) error {
 		return err
 	}
 	cfgJSON := normalizeJSON(ds.Config)
-	res, err := s.exec(ctx, `
+	isDefault := ds.Kind == "writer" && ds.IsDefault
+	ds.IsDefault = isDefault
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if isDefault {
+		if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE datasources SET is_default = 0 WHERE kind = 'writer' AND id <> ? AND is_default = 1`), ds.ID); err != nil {
+			return err
+		}
+	}
+	res, err := tx.ExecContext(ctx, s.rebind(`
 		UPDATE datasources
 		SET name = ?, plugin = ?, kind = ?, config_json = ?, worker_labels_json = ?, description = ?,
-		    enabled = ?, target_family = ?, schedule_cron = ?, calendar = ?, max_concurrency = ?, updated_at = ?
+		    enabled = ?, is_default = ?, target_family = ?, schedule_cron = ?, calendar = ?, max_concurrency = ?, updated_at = ?
 		WHERE id = ?
-	`, ds.Name, ds.Plugin, ds.Kind, cfgJSON, labelsJSON, ds.Description,
-		boolToInt(ds.Enabled), ds.TargetFamily, ds.ScheduleCron, ds.Calendar, ds.MaxConcurrency,
+	`), ds.Name, ds.Plugin, ds.Kind, cfgJSON, labelsJSON, ds.Description,
+		boolToInt(ds.Enabled), boolToInt(isDefault), ds.TargetFamily, ds.ScheduleCron, ds.Calendar, ds.MaxConcurrency,
 		ds.UpdatedAt, ds.ID)
 	if err != nil {
 		return err
@@ -401,7 +433,7 @@ func (s *sqlStore) UpdateDataSource(ctx context.Context, ds *DataSource) error {
 	if n == 0 {
 		return ErrNotFound
 	}
-	return nil
+	return tx.Commit()
 }
 
 func (s *sqlStore) DeleteDataSource(ctx context.Context, id string) error {
@@ -1352,14 +1384,15 @@ type rowScanner interface {
 
 func scanDataSource(r rowScanner) (*DataSource, error) {
 	var (
-		ds         DataSource
-		cfgText    string
-		labelsText string
-		enabledInt int
+		ds           DataSource
+		cfgText      string
+		labelsText   string
+		enabledInt   int
+		isDefaultInt int
 	)
 	if err := r.Scan(
 		&ds.ID, &ds.Name, &ds.Plugin, &ds.Kind, &cfgText, &labelsText, &ds.Description,
-		&enabledInt, &ds.TargetFamily, &ds.ScheduleCron, &ds.Calendar, &ds.MaxConcurrency,
+		&enabledInt, &isDefaultInt, &ds.TargetFamily, &ds.ScheduleCron, &ds.Calendar, &ds.MaxConcurrency,
 		&ds.CreatedAt, &ds.UpdatedAt,
 	); err != nil {
 		return nil, err
@@ -1367,6 +1400,7 @@ func scanDataSource(r rowScanner) (*DataSource, error) {
 	ds.Config = json.RawMessage(cfgText)
 	ds.WorkerLabels = unmarshalLabels(labelsText)
 	ds.Enabled = enabledInt != 0
+	ds.IsDefault = isDefaultInt != 0
 	return &ds, nil
 }
 
