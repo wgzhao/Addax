@@ -317,8 +317,12 @@ func (s *Server) handleCreateDataSource(w http.ResponseWriter, r *http.Request) 
 			req.Kind = "reader"
 		}
 	}
-	if req.Kind == "writer" && strings.TrimSpace(req.TargetFamily) == "" {
-		req.TargetFamily = inferTargetFamily(req.Plugin)
+	if req.Kind == "writer" {
+		if strings.TrimSpace(req.TargetFamily) == "" {
+			req.TargetFamily = inferTargetFamily(req.Plugin)
+		}
+	} else {
+		req.IsDefault = false
 	}
 	if len(req.Config) == 0 {
 		req.Config = json.RawMessage(`{}`)
@@ -356,7 +360,8 @@ func (s *Server) handleUpdateDataSource(w http.ResponseWriter, r *http.Request) 
 
 	var body struct {
 		store.DataSource
-		Enabled *bool `json:"enabled"`
+		Enabled   *bool `json:"enabled"`
+		IsDefault *bool `json:"isDefault"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -370,6 +375,10 @@ func (s *Server) handleUpdateDataSource(w http.ResponseWriter, r *http.Request) 
 	if body.Enabled != nil {
 		req.Enabled = *body.Enabled
 	}
+	req.IsDefault = existing.IsDefault
+	if body.IsDefault != nil {
+		req.IsDefault = *body.IsDefault
+	}
 	if strings.TrimSpace(req.Name) == "" {
 		req.Name = existing.Name
 	}
@@ -380,6 +389,9 @@ func (s *Server) handleUpdateDataSource(w http.ResponseWriter, r *http.Request) 
 	}
 	if strings.TrimSpace(req.Kind) == "" {
 		req.Kind = existing.Kind
+	}
+	if req.Kind != "writer" {
+		req.IsDefault = false
 	}
 	if strings.TrimSpace(req.TargetFamily) == "" {
 		req.TargetFamily = existing.TargetFamily

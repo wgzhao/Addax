@@ -62,6 +62,7 @@ export function DataSourceDialog({
   const [calendar, setCalendar] = useState('');
   const [maxConcurrency, setMaxConcurrency] = useState(0);
   const [enabled, setEnabled] = useState(true);
+  const [isDefault, setIsDefault] = useState(false);
   const [description, setDescription] = useState('');
 
   const [connectionType, setConnectionType] = useState<ConnectionType>('JDBC');
@@ -156,6 +157,7 @@ export function DataSourceDialog({
       setCalendar(item.calendar || '');
       setMaxConcurrency(item.maxConcurrency || 0);
       setEnabled(item.enabled !== false);
+      setIsDefault(Boolean(item.isDefault));
       setDescription(item.description || '');
       setSelectedLabels(labelsToList(item.workerLabels));
       const inferred = inferConnectionTypeFromPlugin(item.plugin, kind, item.config);
@@ -169,6 +171,7 @@ export function DataSourceDialog({
       setCalendar('');
       setMaxConcurrency(0);
       setEnabled(true);
+      setIsDefault(false);
       setDescription('');
       setSelectedLabels([]);
       setConnectionType('JDBC');
@@ -413,6 +416,7 @@ export function DataSourceDialog({
       workerLabels: parseLabelsList(selectedLabels),
       description: description.trim() || undefined,
       enabled,
+      isDefault: kind === 'writer' ? isDefault : false,
       targetFamily: kind === 'writer' ? (connectionType === 'HDFS' ? 'HDFS' : 'RDBMS') : undefined,
       scheduleCron: scheduleCron.trim() || undefined,
       calendar: calendar || undefined,
@@ -488,6 +492,15 @@ export function DataSourceDialog({
                   <Label>备注说明</Label>
                   <Input value={description} onChange={e => setDescription(e.target.value)} />
                 </div>
+                {kind === 'writer' && (
+                  <div className="flex items-center gap-2 sm:col-span-12">
+                    <Switch checked={isDefault} onCheckedChange={setIsDefault} id="ds-is-default" />
+                    <Label htmlFor="ds-is-default">设为默认目标端</Label>
+                    <span className="text-xs text-muted-foreground">
+                      （新增采集表时将默认选中此目标端，同一时间仅支持一个默认目标端）
+                    </span>
+                  </div>
+                )}
               </div>
             </section>
 

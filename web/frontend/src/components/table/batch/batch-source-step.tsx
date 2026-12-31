@@ -158,6 +158,7 @@ export function BatchSourceStep({
               </div>
               {selectedTarget && (
                 <div className="flex items-center gap-1.5">
+                  {selectedTarget.isDefault && <Badge variant="success">默认</Badge>}
                   <Badge variant="outline">{targetKind}</Badge>
                   <Badge variant="info">{selectedTarget.plugin}</Badge>
                 </div>
@@ -174,7 +175,7 @@ export function BatchSourceStep({
                 <option value="">请选择目标端</option>
                 {writerTargets.map(ds => (
                   <option key={ds.id} value={ds.id}>
-                    {ds.name} ({ds.plugin} · {resolveTargetKind(ds)})
+                    {ds.name}{ds.isDefault ? ' [默认]' : ''} ({ds.plugin} · {resolveTargetKind(ds)})
                   </option>
                 ))}
               </NativeSelect>

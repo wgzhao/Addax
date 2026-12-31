@@ -76,6 +76,7 @@ export interface DataSource {
   workerLabels?: Record<string, string>;
   description?: string;
   enabled: boolean;
+  isDefault?: boolean;
   targetFamily?: 'HDFS' | 'RDBMS' | string;
   scheduleCron?: string;
   calendar?: string;
@@ -92,6 +93,7 @@ export interface DataSourcePayload {
   workerLabels?: Record<string, string>;
   description?: string;
   enabled?: boolean;
+  isDefault?: boolean;
   targetFamily?: string;
   scheduleCron?: string;
   calendar?: string;

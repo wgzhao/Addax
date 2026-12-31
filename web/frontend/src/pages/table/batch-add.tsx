@@ -82,11 +82,12 @@ export function BatchAddPage() {
   const [sourceSchemas, setSourceSchemas] = useState<string[]>([]);
   const [loadingSourceSchemas, setLoadingSourceSchemas] = useState(false);
 
-  const [targetId, setTargetId] = useState<string>('');
+  const [targetId, setTargetId] = useState<string>(searchParams.get('targetId') || '');
   const [targetSchema, setTargetSchema] = useState<string>('');
   const [targetSchemas, setTargetSchemas] = useState<string[]>([]);
   const [recentTargetSchemas, setRecentTargetSchemas] = useState<string[]>([]);
   const [loadingTargetSchemas, setLoadingTargetSchemas] = useState(false);
+  const targetManualRef = useRef(Boolean(searchParams.get('targetId')));
   const targetSchemaManualRef = useRef(false);
 
   const selectedSource = useMemo(
@@ -186,6 +187,15 @@ export function BatchAddPage() {
         : prev.rdbms,
     }));
   }, [selectedSource]);
+
+  // Auto-select the configured default writer target on initial load.
+  useEffect(() => {
+    if (targetManualRef.current || targetId || writerTargets.length === 0) return;
+    const defaultTarget = writerTargets.find(d => d.isDefault);
+    if (defaultTarget) {
+      setTargetId(defaultTarget.id);
+    }
+  }, [writerTargets, targetId]);
 
   // Inherit HDFS defaults & reset partitions when selectedTarget changes.
   useEffect(() => {
@@ -559,6 +569,7 @@ export function BatchAddPage() {
           }}
           onRefreshSourceSchemas={() => void fetchSourceSchemas(sourceId)}
           onTargetChange={id => {
+            targetManualRef.current = true;
             setTargetId(id);
             setTargetSchemas([]);
             targetSchemaManualRef.current = false;
