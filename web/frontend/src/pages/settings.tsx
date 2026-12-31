@@ -320,7 +320,7 @@ function GeneralSettingsTab({ isAdmin }: { isAdmin: boolean }) {
 
       <Card>
         <CardHeader className="border-b border-border py-3">
-          <CardTitle className="text-sm">节点并发权重（NODE_WEIGHTS）</CardTitle>
+          <CardTitle className="text-sm">节点并发权重</CardTitle>
           <p className="mt-0.5 text-xs text-muted-foreground">
             单机最大物理并发由 Worker 启动参数 <code>--max-slots</code>（内置 Worker 为 <code>--local-worker-slots</code>，默认 20）决定。
             此处按主机名（或 Worker ID）设置权重（0.0 ~ 1.0），实际有效槽位 = max(1, floor(最大槽位 × 权重))；
