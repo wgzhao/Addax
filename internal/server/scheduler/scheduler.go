@@ -75,6 +75,12 @@ type Scheduler struct {
 	snapshotRetentionCount int
 	snapshotPurgeLastDate  string
 
+	retentionMu          sync.Mutex
+	logRetentionDays     int
+	logPurgeLastDate     string
+	failureRetentionDays int
+	failurePurgeLastDate string
+
 	hookMu          sync.RWMutex
 	dayCutRefreshFn DayCutRefreshTableFunc
 	dayCutOutcomeFn DayCutOutcomeHook
@@ -125,6 +131,8 @@ func New(st store.Store, workerToken string, logger *log.Logger) *Scheduler {
 		cronFired:              make(map[string]string),
 		calendar:               NewCalendarService(st, logger),
 		snapshotRetentionCount: DefaultSnapshotRetentionCount,
+		logRetentionDays:       DefaultLogRetentionDays,
+		failureRetentionDays:   DefaultFailureRetentionDays,
 		pendingInspect:         make(map[string]chan workerproto.InspectResultPayload),
 		subs:                   make(map[string]map[chan StreamEvent]struct{}),
 	}

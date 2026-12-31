@@ -125,6 +125,8 @@ func runServer() int {
 		adminUser         = flag.String("admin-user", "admin", "initial admin username when --auth is enabled and users table is empty (fallback: ADDAX_ADMIN_USER)")
 		adminPassword     = flag.String("admin-password", "", "initial admin password when --auth is enabled and users table is empty (fallback: ADDAX_ADMIN_PASSWORD, default admin123)")
 		snapshotRetention = flag.Int("snapshot-retention-count", scheduler.DefaultSnapshotRetentionCount, "number of most recent execution job snapshots kept per collection/job (fallback: ADDAX_SNAPSHOT_RETENTION_COUNT; <1 disables purge)")
+		logRetentionDays  = flag.Int("log-retention-days", scheduler.DefaultLogRetentionDays, "number of days to retain raw execution logs (fallback: ADDAX_LOG_RETENTION_DAYS; <1 disables purge)")
+		failureRetention  = flag.Int("failure-retention-days", scheduler.DefaultFailureRetentionDays, "number of days to retain failure facts (fallback: ADDAX_FAILURE_RETENTION_DAYS; <1 disables purge; min 30)")
 	)
 	flag.Parse()
 
@@ -168,6 +170,25 @@ func runServer() int {
 		logger.Printf("WARN: execution snapshot retention is %d; automatic snapshot purge is disabled", effectiveRetention)
 	} else if effectiveRetention != scheduler.DefaultSnapshotRetentionCount {
 		logger.Printf("INFO: execution snapshot retention set to %d per collection/job", effectiveRetention)
+	}
+
+	effectiveLogRetention := resolveIntSetting("ADDAX_LOG_RETENTION_DAYS", "log-retention-days", *logRetentionDays, logger)
+	sched.SetLogRetentionDays(effectiveLogRetention)
+	if effectiveLogRetention < 1 {
+		logger.Printf("WARN: execution log retention is %d; automatic log purge is disabled", effectiveLogRetention)
+	} else if effectiveLogRetention != scheduler.DefaultLogRetentionDays {
+		logger.Printf("INFO: execution log retention set to %d days", effectiveLogRetention)
+	}
+
+	effectiveFailureRetention := resolveIntSetting("ADDAX_FAILURE_RETENTION_DAYS", "failure-retention-days", *failureRetention, logger)
+	sched.SetFailureRetentionDays(effectiveFailureRetention)
+	if effectiveFailureRetention < 1 {
+		logger.Printf("WARN: failure fact retention is %d; automatic failure purge is disabled", effectiveFailureRetention)
+	} else if effectiveFailureRetention < scheduler.MinFailureRetentionDays {
+		logger.Printf("WARN: failure fact retention %d is below minimum %d days; automatic purge will clamp to %d days",
+			effectiveFailureRetention, scheduler.MinFailureRetentionDays, scheduler.MinFailureRetentionDays)
+	} else if effectiveFailureRetention != scheduler.DefaultFailureRetentionDays {
+		logger.Printf("INFO: failure fact retention set to %d days", effectiveFailureRetention)
 	}
 
 	effectiveAuth := *authEnabled || strings.EqualFold(strings.TrimSpace(os.Getenv("ADDAX_AUTH_ENABLED")), "true")
@@ -330,4 +351,15 @@ func flagWasSet(name string) bool {
 		}
 	})
 	return found
+}
+
+func resolveIntSetting(envKey, flagName string, defaultVal int, logger *log.Logger) int {
+	if raw := strings.TrimSpace(os.Getenv(envKey)); raw != "" && !flagWasSet(flagName) {
+		if parsed, err := strconv.Atoi(raw); err == nil {
+			return parsed
+		} else {
+			logger.Printf("WARN: invalid %s=%q, using default %d", envKey, raw, defaultVal)
+		}
+	}
+	return defaultVal
 }

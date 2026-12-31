@@ -107,6 +107,14 @@ type FailureFilter struct {
 	Limit        int
 }
 
+// FailureCleanupFilter narrows manual or scheduled failure-fact cleanup.
+type FailureCleanupFilter struct {
+	BeforeMs     int64
+	CollectionID string
+	SourceID     string
+	Stage        string
+}
+
 // FailureAggregate groups repeated failures by normalized error fingerprint.
 type FailureAggregate struct {
 	Fingerprint         string `json:"fingerprint"`
@@ -259,6 +267,7 @@ type M3Store interface {
 	GetFailureFact(ctx context.Context, id string) (*FailureFact, error)
 	ListFailureFacts(ctx context.Context, filter FailureFilter) ([]FailureFact, error)
 	AggregateFailureFacts(ctx context.Context, filter FailureFilter) ([]FailureAggregate, error)
+	CleanupFailureFacts(ctx context.Context, filter FailureCleanupFilter, dryRun bool) (matched, deleted int64, err error)
 
 	// Alert Channels, Rules, Silences, Events & Deliveries
 	ListAlertChannels(ctx context.Context) ([]AlertChannel, error)

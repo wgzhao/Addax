@@ -242,10 +242,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/executions/{id}/rerun", s.handleRerunExecution)
 	s.mux.HandleFunc("GET /api/v1/executions/{id}/logs", s.handleListExecutionLogs)
 	s.mux.HandleFunc("GET /api/v1/executions/{id}/stream", s.handleStreamExecution)
+	s.mux.HandleFunc("POST /api/v1/logs/cleanup", s.handleCleanupExecutionLogs)
 
 	// M3: Failure facts & Error Center.
 	s.mux.HandleFunc("GET /api/v1/failures", s.handleListFailures)
 	s.mux.HandleFunc("GET /api/v1/failures/aggregate", s.handleAggregateFailures)
+	s.mux.HandleFunc("POST /api/v1/failures/cleanup", s.handleCleanupFailures)
 	s.mux.HandleFunc("GET /api/v1/failures/{id}", s.handleGetFailure)
 
 	// M3: Multi-channel alerting, rules, silences, events & deliveries.

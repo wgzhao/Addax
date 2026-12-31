@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Copy, RefreshCw, RotateCcw, Square } from 'lucide-react';
+import { Copy, RefreshCw, RotateCcw, Square, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
+import { HistoryCleanupDialog } from '@/components/common/history-cleanup-dialog';
 import { PageHeader } from '@/components/common/page-header';
 import { StatusBadge } from '@/components/common/status-badge';
 import { Alert } from '@/components/ui/alert';
@@ -28,6 +29,7 @@ export function LogsPage() {
   const [streamState, setStreamState] = useState<'idle' | 'connecting' | 'streaming' | 'closed' | 'error'>('idle');
   const [streamError, setStreamError] = useState('');
   const [acting, setActing] = useState(false);
+  const [cleanupOpen, setCleanupOpen] = useState(false);
 
   const esRef = useRef<EventSource | null>(null);
   const lastSeqRef = useRef(0);
@@ -194,6 +196,11 @@ export function LogsPage() {
         subtitle="通过 SSE 流实时查看执行状态与 stdout/stderr 输出，支持取消与重跑。"
         actions={
           <>
+            {isAdmin && (
+              <Button variant="outline" size="sm" onClick={() => setCleanupOpen(true)}>
+                <Trash2 />清理历史日志
+              </Button>
+            )}
             <Button variant="outline" size="sm" onClick={() => void loadOptions()}>
               <RefreshCw />刷新列表
             </Button>
@@ -277,6 +284,16 @@ export function LogsPage() {
           ))
         )}
       </div>
+
+      <HistoryCleanupDialog
+        mode="logs"
+        open={cleanupOpen}
+        onOpenChange={setCleanupOpen}
+        onCleaned={() => {
+          void loadOptions();
+          if (execId) void openStream(execId, true);
+        }}
+      />
     </div>
   );
 }
