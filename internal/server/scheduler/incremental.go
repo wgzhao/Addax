@@ -349,7 +349,10 @@ func (s *Scheduler) LookupIncrementalRenderOptions(
 	// Explicit override via vars (useful for tests or manual reruns).
 	if extraVars != nil {
 		if v, ok := extraVars["__max_value__"]; ok && strings.TrimSpace(v) != "" {
-			return RenderOptions{MaxValue: strings.TrimSpace(v), HasMaxValue: true}
+			val := strings.TrimSpace(v)
+			s.logger.Printf("INFO: collection %s (%s): incremental column %q using explicit __max_value__ override=%s",
+				col.ID, col.Name, srcCol, val)
+			return RenderOptions{MaxValue: val, HasMaxValue: true}
 		}
 	}
 
@@ -363,7 +366,9 @@ func (s *Scheduler) LookupIncrementalRenderOptions(
 	lastDate := s.findPreviousCollectedDate(ctx, col.ID, triggerType, bizDate)
 	if lastDate == "" {
 		// First collection has no prior position; run without lower bound.
-		return RenderOptions{}
+		msg := fmt.Sprintf("no prior succeeded execution before bizDate=%s for incremental column %q; using default filter", bizDate, srcCol)
+		s.logger.Printf("INFO: collection %s (%s): %s", col.ID, col.Name, msg)
+		return RenderOptions{IncrementalWarning: msg}
 	}
 
 	var cached *store.CollectionWatermark
@@ -377,6 +382,8 @@ func (s *Scheduler) LookupIncrementalRenderOptions(
 
 	// Same business-date cycle cache hit: avoid re-querying HiveServer2 / HDFS / RDBMS.
 	if !forceRefresh && cached != nil && cachedVal != "" && cached.LastBizDate == lastDate {
+		s.logger.Printf("INFO: collection %s (%s): incremental column %q cache hit (lastBizDate=%s, maxValue=%s)",
+			col.ID, col.Name, srcCol, lastDate, cachedVal)
 		return RenderOptions{
 			MaxValue:    cachedVal,
 			HasMaxValue: true,
@@ -386,6 +393,8 @@ func (s *Scheduler) LookupIncrementalRenderOptions(
 	fallbackToCacheOrDefault := func(warnMsg string) RenderOptions {
 		s.logger.Printf("WARN: collection %s (%s): %s", col.ID, col.Name, warnMsg)
 		if cachedVal != "" {
+			s.logger.Printf("INFO: collection %s (%s): reusing cached watermark=%s for incremental column %q",
+				col.ID, col.Name, cachedVal, srcCol)
 			return RenderOptions{
 				MaxValue:           cachedVal,
 				HasMaxValue:        true,
@@ -403,6 +412,8 @@ func (s *Scheduler) LookupIncrementalRenderOptions(
 	partFilter := buildTargetPartitionFilter(partitions, lastDate)
 
 	inspectPlugin, inspectParam, viaHive := resolveMaxValueInspectTarget(dst)
+	s.logger.Printf("INFO: collection %s (%s): querying target max value plugin=%s table=%s.%s column=%s filter=%q lastBizDate=%s forceRefresh=%t",
+		col.ID, col.Name, inspectPlugin, col.TargetSchema, col.TargetTable, targetCol, partFilter, lastDate, forceRefresh)
 	res := s.Inspect(ctx, workerproto.InspectRequestPayload{
 		Action: "max-value",
 		Plugin: inspectPlugin,
@@ -436,6 +447,8 @@ func (s *Scheduler) LookupIncrementalRenderOptions(
 
 	watermark := higherWatermark(payload.Value, cachedVal)
 	watermarkStr := strings.TrimSpace(fmt.Sprint(watermark))
+	s.logger.Printf("INFO: collection %s (%s): resolved target max value plugin=%s table=%s.%s column=%s fresh=%v cached=%q watermark=%s lastBizDate=%s",
+		col.ID, col.Name, inspectPlugin, col.TargetSchema, col.TargetTable, targetCol, payload.Value, cachedVal, watermarkStr, lastDate)
 	if s.store != nil && watermarkStr != "" && (cached == nil || cachedVal != watermarkStr || cached.LastBizDate != lastDate) {
 		if err := s.store.UpsertCollectionWatermark(ctx, &store.CollectionWatermark{
 			CollectionID: col.ID,
