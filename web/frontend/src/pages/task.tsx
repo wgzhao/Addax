@@ -2,9 +2,10 @@ import { useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { ColumnDef } from '@tanstack/react-table';
-import { CalendarSync, FileText, RefreshCw, RotateCcw, Square } from 'lucide-react';
+import { CalendarSync, FileJson, FileText, RefreshCw, RotateCcw, Square } from 'lucide-react';
 import { toast } from 'sonner';
 import { DataTable } from '@/components/common/data-table';
+import { ExecutionJobDialog } from '@/components/common/execution-job-dialog';
 import { PageHeader } from '@/components/common/page-header';
 import { StatusBadge } from '@/components/common/status-badge';
 import { Badge } from '@/components/ui/badge';
@@ -38,6 +39,7 @@ export function TaskPage() {
 
   const [detail, setDetail] = useState<FillbackDetail | null>(null);
   const [cancellingBatch, setCancellingBatch] = useState(false);
+  const [snapshotExec, setSnapshotExec] = useState<{ id: string; collectionId?: string } | null>(null);
 
   const { data: dayCutStatus } = useQuery({
     queryKey: ['day-cut-status'],
@@ -212,6 +214,16 @@ export function TaskPage() {
         const ex = row.original;
         return (
           <div className="flex items-center justify-end gap-0.5">
+            {ex.hasJobSnapshot && canOpExec(ex) && (
+              <Button
+                variant="ghost"
+                size="icon"
+                title="查看任务 JSON 快照"
+                onClick={() => setSnapshotExec({ id: ex.id, collectionId: ex.collectionId })}
+              >
+                <FileJson className="text-muted-foreground" />
+              </Button>
+            )}
             <Button variant="ghost" size="icon" title="实时日志" asChild>
               <Link to={`/logs?executionId=${encodeURIComponent(ex.id)}`}><FileText className="text-primary" /></Link>
             </Button>
@@ -450,6 +462,13 @@ export function TaskPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <ExecutionJobDialog
+        open={Boolean(snapshotExec)}
+        onOpenChange={open => { if (!open) setSnapshotExec(null); }}
+        executionId={snapshotExec?.id || ''}
+        collectionId={snapshotExec?.collectionId}
+      />
     </div>
   );
 }

@@ -202,6 +202,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/collections/{id}/job-preview", s.handlePreviewCollectionJob)
 	s.mux.HandleFunc("POST /api/v1/collections/{id}/run", s.handleRunCollection)
 	s.mux.HandleFunc("GET /api/v1/collections/{id}/executions", s.handleListCollectionExecutions)
+	s.mux.HandleFunc("GET /api/v1/collections/{id}/executions/{execId}/job", s.handleGetCollectionExecutionJob)
 	s.mux.HandleFunc("GET /api/v1/collections/{id}/collected-dates", s.handleListCollectedDates)
 
 	// Column mappings, partition bindings, target contract & DDL evolution (M2.2).
@@ -236,6 +237,7 @@ func (s *Server) registerRoutes() {
 	// Executions, control, historical logs, and SSE live streaming.
 	s.mux.HandleFunc("GET /api/v1/executions", s.handleListExecutions)
 	s.mux.HandleFunc("GET /api/v1/executions/{id}", s.handleGetExecution)
+	s.mux.HandleFunc("GET /api/v1/executions/{id}/job", s.handleGetExecutionJob)
 	s.mux.HandleFunc("POST /api/v1/executions/{id}/cancel", s.handleCancelExecution)
 	s.mux.HandleFunc("POST /api/v1/executions/{id}/rerun", s.handleRerunExecution)
 	s.mux.HandleFunc("GET /api/v1/executions/{id}/logs", s.handleListExecutionLogs)
@@ -798,6 +800,10 @@ func (s *Server) handleRunJob(w http.ResponseWriter, r *http.Request) {
 
 	ex, err := s.scheduler.TriggerJob(r.Context(), job, body.Vars)
 	if err != nil {
+		if strings.Contains(err.Error(), "job snapshot is unavailable") {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
@@ -913,11 +919,117 @@ func (s *Server) handleRerunExecution(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		if strings.Contains(err.Error(), "job snapshot is unavailable") {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
 	s.recordAudit(r, "execution.rerun", "execution", ex.ID, s.executionSourceID(r.Context(), ex), store.AuditOutcomeSuccess, map[string]any{"parentExecutionId": id})
 	writeJSON(w, http.StatusAccepted, ex)
+}
+
+const errNoJobSnapshot = "该次执行没有保存任务快照"
+
+func (s *Server) actorName(r *http.Request) string {
+	if p := principalFromContext(r.Context()); p != nil {
+		return p.Username
+	}
+	if !s.opts.AuthEnabled {
+		return "system"
+	}
+	return "anonymous"
+}
+
+// handleGetCollectionExecutionJob returns the redacted job JSON for a single
+// execution scoped to a collection. Table OPERATE permission is checked before
+// looking up execId so callers cannot probe executions across collections.
+func (s *Server) handleGetCollectionExecutionJob(w http.ResponseWriter, r *http.Request) {
+	colID := r.PathValue("id")
+	execID := r.PathValue("execId")
+	col, err := s.store.GetCollection(r.Context(), colID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "collection not found")
+		return
+	}
+	if err != nil {
+		s.logf("ERROR: execution.job_snapshot.load_collection_failed: collection=%s err=%v", colID, err)
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !s.requireSourceOperate(w, r, col.SourceID) {
+		return
+	}
+	ex, err := s.store.GetExecution(r.Context(), execID)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && ex.CollectionID != col.ID) {
+		s.logf("WARN: execution.job_snapshot.not_found: actor=%s collection=%s execution=%s", s.actorName(r), col.ID, execID)
+		writeError(w, http.StatusNotFound, errNoJobSnapshot)
+		return
+	}
+	if err != nil {
+		s.logf("ERROR: execution.job_snapshot.load_failed: collection=%s execution=%s err=%v", col.ID, execID, err)
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.writeExecutionJobSnapshot(w, r, ex)
+}
+
+// handleGetExecutionJob returns the redacted job JSON for an execution gated by
+// source-level OPERATE permission (or admin for standalone jobs without a source).
+func (s *Server) handleGetExecutionJob(w http.ResponseWriter, r *http.Request) {
+	execID := r.PathValue("id")
+	ex, err := s.store.GetExecution(r.Context(), execID)
+	if errors.Is(err, store.ErrNotFound) {
+		s.logf("WARN: execution.job_snapshot.not_found: actor=%s execution=%s", s.actorName(r), execID)
+		writeError(w, http.StatusNotFound, errNoJobSnapshot)
+		return
+	}
+	if err != nil {
+		s.logf("ERROR: execution.job_snapshot.load_failed: execution=%s err=%v", execID, err)
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !s.requireExecutionOperate(w, r, ex) {
+		return
+	}
+	s.writeExecutionJobSnapshot(w, r, ex)
+}
+
+func (s *Server) writeExecutionJobSnapshot(w http.ResponseWriter, r *http.Request, ex *store.Execution) {
+	if !scheduler.HasJobSnapshot(ex.JobSnapshot) {
+		s.logf("INFO: execution.job_snapshot.empty: actor=%s collection=%s execution=%s", s.actorName(r), ex.CollectionID, ex.ID)
+		writeError(w, http.StatusNotFound, errNoJobSnapshot)
+		return
+	}
+	wasUnredacted := scheduler.HasUnredactedSecrets(ex.JobSnapshot)
+	redacted, err := scheduler.RedactJobJSON(ex.JobSnapshot)
+	if err != nil {
+		s.logf("ERROR: execution.job_snapshot.redact_failed: collection=%s execution=%s err=%v", ex.CollectionID, ex.ID, err)
+		writeError(w, http.StatusInternalServerError, "failed to redact execution job snapshot")
+		return
+	}
+	if wasUnredacted {
+		s.logf("WARN: execution.job_snapshot.legacy_unredacted: collection=%s execution=%s (redacted on read)", ex.CollectionID, ex.ID)
+	}
+	digest := strings.TrimSpace(ex.JobDigest)
+	if digest == "" || wasUnredacted {
+		digest = scheduler.JobSnapshotDigest(redacted)
+	}
+	s.recordAudit(r, "execution.job_snapshot.view", "execution", ex.ID, s.executionSourceID(r.Context(), ex), store.AuditOutcomeSuccess, map[string]any{
+		"collectionId": ex.CollectionID,
+		"jobDigest":    digest,
+	})
+	s.logf("INFO: execution.job_snapshot.view: actor=%s collection=%s execution=%s digest=%s",
+		s.actorName(r), ex.CollectionID, ex.ID, scheduler.ShortDigest(digest))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"executionId":  ex.ID,
+		"collectionId": ex.CollectionID,
+		"jobId":        ex.JobID,
+		"bizDate":      ex.BizDate,
+		"jobDigest":    digest,
+		"jobSnapshot":  redacted,
+	})
 }
 
 func (s *Server) handleListExecutionLogs(w http.ResponseWriter, r *http.Request) {

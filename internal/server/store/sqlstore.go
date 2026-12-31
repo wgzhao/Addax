@@ -143,6 +143,7 @@ func (s *sqlStore) migrate() error {
 			fillback_batch_id TEXT NOT NULL DEFAULT '',
 			status TEXT NOT NULL,
 			worker_id TEXT NOT NULL DEFAULT '',
+			job_digest TEXT NOT NULL DEFAULT '',
 			job_snapshot_json TEXT NOT NULL DEFAULT '{}',
 			definition_snapshot_json TEXT NOT NULL DEFAULT '{}',
 			exit_code INTEGER NOT NULL DEFAULT 0,
@@ -273,6 +274,7 @@ func (s *sqlStore) migrate() error {
 		{"executions", "trigger_type", "TEXT NOT NULL DEFAULT 'manual'"},
 		{"executions", "biz_date", "TEXT NOT NULL DEFAULT ''"},
 		{"executions", "fillback_batch_id", "TEXT NOT NULL DEFAULT ''"},
+		{"executions", "job_digest", "TEXT NOT NULL DEFAULT ''"},
 		{"executions", "definition_snapshot_json", "TEXT NOT NULL DEFAULT '{}'"},
 	}
 	for _, ac := range alterColumns {
@@ -1204,10 +1206,30 @@ func (s *sqlStore) DeleteJob(ctx context.Context, id string) error {
 
 const executionSelectCols = `
 	id, job_id, job_name, collection_id, trigger_type, biz_date, fillback_batch_id,
-	status, worker_id, job_snapshot_json, definition_snapshot_json, exit_code, error_message,
+	status, worker_id, job_digest, job_snapshot_json, definition_snapshot_json, exit_code, error_message,
 	total_rows, failed_rows, total_bytes, splits_done, splits_total, rows_per_sec, mb_per_sec,
 	last_log_seq, created_at, started_at, finished_at
 `
+
+// executionListSelectCols omits the potentially large job_snapshot_json payload
+// on list queries and returns only the has_job_snapshot flag.
+const executionListSelectCols = `
+	id, job_id, job_name, collection_id, trigger_type, biz_date, fillback_batch_id,
+	status, worker_id, job_digest,
+	CASE WHEN TRIM(job_snapshot_json) NOT IN ('', '{}', 'null') THEN 1 ELSE 0 END,
+	definition_snapshot_json, exit_code, error_message,
+	total_rows, failed_rows, total_bytes, splits_done, splits_total, rows_per_sec, mb_per_sec,
+	last_log_seq, created_at, started_at, finished_at
+`
+
+const snapshotClearBatchSize = 5000
+
+// HasNonEmptyJobSnapshotText reports whether a stored job_snapshot_json value
+// contains a real snapshot rather than an empty/placeholder sentinel.
+func HasNonEmptyJobSnapshotText(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	return trimmed != "" && trimmed != "{}" && trimmed != "null"
+}
 
 func (s *sqlStore) ListExecutions(ctx context.Context, jobID string, limit int) ([]Execution, error) {
 	if limit <= 0 || limit > 500 {
@@ -1218,9 +1240,9 @@ func (s *sqlStore) ListExecutions(ctx context.Context, jobID string, limit int) 
 		err  error
 	)
 	if strings.TrimSpace(jobID) != "" {
-		rows, err = s.query(ctx, `SELECT `+executionSelectCols+` FROM executions WHERE job_id = ? ORDER BY created_at DESC LIMIT ?`, jobID, limit)
+		rows, err = s.query(ctx, `SELECT `+executionListSelectCols+` FROM executions WHERE job_id = ? ORDER BY created_at DESC LIMIT ?`, jobID, limit)
 	} else {
-		rows, err = s.query(ctx, `SELECT `+executionSelectCols+` FROM executions ORDER BY created_at DESC LIMIT ?`, limit)
+		rows, err = s.query(ctx, `SELECT `+executionListSelectCols+` FROM executions ORDER BY created_at DESC LIMIT ?`, limit)
 	}
 	if err != nil {
 		return nil, err
@@ -1229,7 +1251,7 @@ func (s *sqlStore) ListExecutions(ctx context.Context, jobID string, limit int) 
 
 	out := []Execution{}
 	for rows.Next() {
-		ex, err := scanExecution(rows)
+		ex, err := scanExecutionSummary(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -1242,7 +1264,7 @@ func (s *sqlStore) ListExecutionsByCollection(ctx context.Context, collectionID 
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.query(ctx, `SELECT `+executionSelectCols+` FROM executions WHERE collection_id = ? ORDER BY created_at DESC LIMIT ?`, collectionID, limit)
+	rows, err := s.query(ctx, `SELECT `+executionListSelectCols+` FROM executions WHERE collection_id = ? ORDER BY created_at DESC LIMIT ?`, collectionID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1250,7 +1272,7 @@ func (s *sqlStore) ListExecutionsByCollection(ctx context.Context, collectionID 
 
 	out := []Execution{}
 	for rows.Next() {
-		ex, err := scanExecution(rows)
+		ex, err := scanExecutionSummary(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -1275,18 +1297,63 @@ func (s *sqlStore) CreateExecution(ctx context.Context, ex *Execution) error {
 	if triggerType == "" {
 		triggerType = TriggerManual
 	}
+	ex.HasJobSnapshot = HasNonEmptyJobSnapshotText(snapJSON)
 	_, err := s.exec(ctx, `
 		INSERT INTO executions (
 			id, job_id, job_name, collection_id, trigger_type, biz_date, fillback_batch_id,
-			status, worker_id, job_snapshot_json, definition_snapshot_json, exit_code, error_message,
+			status, worker_id, job_digest, job_snapshot_json, definition_snapshot_json, exit_code, error_message,
 			total_rows, failed_rows, total_bytes, splits_done, splits_total, rows_per_sec, mb_per_sec,
 			last_log_seq, created_at, started_at, finished_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, ex.ID, ex.JobID, ex.JobName, ex.CollectionID, triggerType, ex.BizDate, ex.FillbackBatchID,
-		ex.Status, ex.WorkerID, snapJSON, defSnapJSON, ex.ExitCode, ex.ErrorMessage,
+		ex.Status, ex.WorkerID, ex.JobDigest, snapJSON, defSnapJSON, ex.ExitCode, ex.ErrorMessage,
 		ex.TotalRows, ex.FailedRows, ex.TotalBytes, ex.SplitsDone, ex.SplitsTotal, ex.RowsPerSec, ex.MBPerSec,
 		ex.LastLogSeq, ex.CreatedAt, ex.StartedAt, ex.FinishedAt)
 	return err
+}
+
+// PurgeOldJobSnapshots clears job_snapshot_json beyond the newest keepPerEntity
+// snapshots per collection (or per standalone job when collection_id is empty).
+// Execution rows and job_digest are preserved so history and audit links stay intact.
+func (s *sqlStore) PurgeOldJobSnapshots(ctx context.Context, keepPerEntity int) (int64, error) {
+	if keepPerEntity < 1 {
+		return 0, fmt.Errorf("snapshot retention count must be >= 1, got %d", keepPerEntity)
+	}
+	// Run bounded autocommit batches so a large backlog never holds one long
+	// write transaction/WAL lock. The window rank is recomputed per iteration
+	// because cleared rows no longer match the WHERE filter.
+	var cleared int64
+	for {
+		res, err := s.exec(ctx, `
+			UPDATE executions
+			SET job_snapshot_json = ''
+			WHERE id IN (
+				SELECT id FROM (
+					SELECT id,
+					       ROW_NUMBER() OVER (
+					           PARTITION BY CASE WHEN collection_id <> '' THEN 'col:' || collection_id ELSE 'job:' || job_id END
+					           ORDER BY CASE WHEN started_at > 0 THEN started_at ELSE created_at END DESC, created_at DESC, id DESC
+					       ) AS rn
+					FROM executions
+					WHERE TRIM(job_snapshot_json) NOT IN ('', '{}', 'null')
+				) ranked
+				WHERE rn > ?
+				LIMIT ?
+			)
+		`, keepPerEntity, snapshotClearBatchSize)
+		if err != nil {
+			return cleared, err
+		}
+		batch, err := res.RowsAffected()
+		if err != nil {
+			return cleared, err
+		}
+		cleared += batch
+		if batch < snapshotClearBatchSize {
+			break
+		}
+	}
+	return cleared, nil
 }
 
 func (s *sqlStore) UpdateExecution(ctx context.Context, ex *Execution) error {
@@ -1679,13 +1746,33 @@ func scanExecution(r rowScanner) (*Execution, error) {
 	)
 	if err := r.Scan(
 		&ex.ID, &ex.JobID, &ex.JobName, &ex.CollectionID, &ex.TriggerType, &ex.BizDate, &ex.FillbackBatchID,
-		&ex.Status, &ex.WorkerID, &snapText, &defSnapText, &ex.ExitCode, &ex.ErrorMessage,
+		&ex.Status, &ex.WorkerID, &ex.JobDigest, &snapText, &defSnapText, &ex.ExitCode, &ex.ErrorMessage,
 		&ex.TotalRows, &ex.FailedRows, &ex.TotalBytes, &ex.SplitsDone, &ex.SplitsTotal, &ex.RowsPerSec, &ex.MBPerSec,
 		&ex.LastLogSeq, &ex.CreatedAt, &ex.StartedAt, &ex.FinishedAt,
 	); err != nil {
 		return nil, err
 	}
 	ex.JobSnapshot = json.RawMessage(snapText)
+	ex.HasJobSnapshot = HasNonEmptyJobSnapshotText(snapText)
+	ex.DefinitionSnapshot = json.RawMessage(defSnapText)
+	return &ex, nil
+}
+
+func scanExecutionSummary(r rowScanner) (*Execution, error) {
+	var (
+		ex          Execution
+		hasSnap     int
+		defSnapText string
+	)
+	if err := r.Scan(
+		&ex.ID, &ex.JobID, &ex.JobName, &ex.CollectionID, &ex.TriggerType, &ex.BizDate, &ex.FillbackBatchID,
+		&ex.Status, &ex.WorkerID, &ex.JobDigest, &hasSnap, &defSnapText, &ex.ExitCode, &ex.ErrorMessage,
+		&ex.TotalRows, &ex.FailedRows, &ex.TotalBytes, &ex.SplitsDone, &ex.SplitsTotal, &ex.RowsPerSec, &ex.MBPerSec,
+		&ex.LastLogSeq, &ex.CreatedAt, &ex.StartedAt, &ex.FinishedAt,
+	); err != nil {
+		return nil, err
+	}
+	ex.HasJobSnapshot = hasSnap > 0
 	ex.DefinitionSnapshot = json.RawMessage(defSnapText)
 	return &ex, nil
 }

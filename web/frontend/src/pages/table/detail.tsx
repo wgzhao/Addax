@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { ArrowLeft, BookOpen, Database, Play, Plus, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
+import { ArrowLeft, BookOpen, Database, FileJson, Play, Plus, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { ConfirmDialog } from '@/components/common/confirm-dialog';
+import { ExecutionJobDialog } from '@/components/common/execution-job-dialog';
 import { PageHeader } from '@/components/common/page-header';
 import { CollectionStatusBadge, StatusBadge } from '@/components/common/status-badge';
 import { VariableHelpDialog } from '@/components/common/variable-help-dialog';
@@ -28,6 +29,7 @@ import {
   parseLabelsList,
   prettyJSON,
   resolveBizDate,
+  shortDigest,
 } from '@/lib/format';
 import { collectionService, dataSourceService, dayCutService } from '@/services';
 import type { Collection, ColumnMapping, DDLPlan, Execution, PartitionBinding, TargetContractReport } from '@/types';
@@ -61,6 +63,7 @@ export function TableDetailPage() {
   const [runBizDate, setRunBizDate] = useState('');
   const [running, setRunning] = useState(false);
   const [varHelpOpen, setVarHelpOpen] = useState(false);
+  const [snapshotExecId, setSnapshotExecId] = useState('');
 
   // Basic form state
   const [name, setName] = useState('');
@@ -662,12 +665,14 @@ export function TableDetailPage() {
                       <TableHead>行数 / 字节</TableHead>
                       <TableHead>耗时</TableHead>
                       <TableHead>创建时间</TableHead>
+                      <TableHead>作业摘要</TableHead>
+                      <TableHead>任务 JSON</TableHead>
                       <TableHead className="text-right">日志</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
                     {executions.length === 0 ? (
-                      <TableRow><TableCell colSpan={8} className="h-24 text-center text-muted-foreground">暂无执行记录</TableCell></TableRow>
+                      <TableRow><TableCell colSpan={10} className="h-24 text-center text-muted-foreground">暂无执行记录</TableCell></TableRow>
                     ) : executions.map(ex => (
                       <TableRow key={ex.id}>
                         <TableCell className="font-mono text-xs">{ex.id}</TableCell>
@@ -677,6 +682,28 @@ export function TableDetailPage() {
                         <TableCell className="font-mono text-xs">{formatNumber(ex.totalRows)} / {formatBytes(ex.totalBytes)}</TableCell>
                         <TableCell className="font-mono text-xs">{formatDuration(ex.startedAt, ex.finishedAt)}</TableCell>
                         <TableCell className="text-xs text-muted-foreground">{formatTimestamp(ex.createdAt)}</TableCell>
+                        <TableCell className="font-mono text-xs text-muted-foreground" title={ex.jobDigest || ''}>
+                          {shortDigest(ex.jobDigest)}
+                        </TableCell>
+                        <TableCell>
+                          {ex.hasJobSnapshot && canOperate ? (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="h-7 gap-1 px-2 text-xs"
+                              onClick={() => setSnapshotExecId(ex.id)}
+                            >
+                              <FileJson className="h-3.5 w-3.5" />查看
+                            </Button>
+                          ) : (
+                            <span
+                              className="text-xs text-muted-foreground"
+                              title={ex.hasJobSnapshot ? '需要该采集源的操作权限' : '已按保留策略清理或生成阶段失败'}
+                            >
+                              -
+                            </span>
+                          )}
+                        </TableCell>
                         <TableCell className="text-right">
                           <Button variant="link" size="sm" asChild>
                             <Link to={`/logs?executionId=${encodeURIComponent(ex.id)}`}>查看</Link>
@@ -718,6 +745,13 @@ export function TableDetailPage() {
       />
 
       <VariableHelpDialog open={varHelpOpen} onOpenChange={setVarHelpOpen} />
+
+      <ExecutionJobDialog
+        open={Boolean(snapshotExecId)}
+        onOpenChange={open => { if (!open) setSnapshotExecId(''); }}
+        executionId={snapshotExecId}
+        collectionId={id}
+      />
     </div>
   );
 }

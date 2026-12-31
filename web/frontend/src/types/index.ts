@@ -498,6 +498,8 @@ export interface Execution {
   fillbackBatchId?: string;
   status: string;
   workerId?: string;
+  jobDigest?: string;
+  hasJobSnapshot?: boolean;
   exitCode: number;
   errorMessage?: string;
   totalRows: number;
@@ -511,6 +513,15 @@ export interface Execution {
   createdAt: number;
   startedAt?: number;
   finishedAt?: number;
+}
+
+export interface ExecutionJobSnapshotResponse {
+  executionId: string;
+  collectionId?: string;
+  jobId: string;
+  bizDate?: string;
+  jobDigest?: string;
+  jobSnapshot: Record<string, any>;
 }
 
 export interface LogEntry {

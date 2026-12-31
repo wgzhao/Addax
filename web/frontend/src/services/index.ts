@@ -29,6 +29,7 @@ import type {
   DayCutStatus,
   DDLPlan,
   Execution,
+  ExecutionJobSnapshotResponse,
   FailureAggregate,
   FailureFact,
   FillbackBatch,
@@ -161,6 +162,10 @@ export const collectionService = {
   executions: async (id: string, limit = 50) =>
     (await api.get<{ executions?: Execution[] }>(`/collections/${encodeURIComponent(id)}/executions`, { limit }))
       .executions || [],
+  executionJob: (collectionId: string, executionId: string) =>
+    api.get<ExecutionJobSnapshotResponse>(
+      `/collections/${encodeURIComponent(collectionId)}/executions/${encodeURIComponent(executionId)}/job`
+    ),
   listMappings: async (id: string) =>
     (await api.get<{ mappings?: ColumnMapping[] }>(`/collections/${encodeURIComponent(id)}/column-mappings`))
       .mappings || [],
@@ -221,6 +226,8 @@ export const taskService = {
   listExecutions: async (params: { collectionId?: string; jobId?: string; limit?: number } = {}) =>
     (await api.get<{ executions?: Execution[] }>('/executions', params)).executions || [],
   getExecution: (id: string) => api.get<Execution>(`/executions/${encodeURIComponent(id)}`),
+  executionJob: (id: string) =>
+    api.get<ExecutionJobSnapshotResponse>(`/executions/${encodeURIComponent(id)}/job`),
   cancelExecution: (id: string) => api.post<Execution>(`/executions/${encodeURIComponent(id)}/cancel`),
   rerunExecution: (id: string) => api.post<Execution>(`/executions/${encodeURIComponent(id)}/rerun`),
   buildStreamURL: (executionId: string, afterSeq = 0, token?: string | null) => {
