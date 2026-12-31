@@ -544,6 +544,59 @@ func (s *sqlStore) ListCollectionsByRoutePrefix(ctx context.Context, sourceID, s
 	return out, rows.Err()
 }
 
+func (s *sqlStore) FindActiveCollectionByTargetSlot(ctx context.Context, targetID, targetSchema, targetTable string, caseInsensitive bool) (*Collection, error) {
+	var query string
+	if caseInsensitive {
+		query = collectionSelectJoined + `
+			WHERE c.retired_at = 0 AND c.target_id = ? AND LOWER(c.target_schema) = LOWER(?) AND LOWER(c.target_table) = LOWER(?)
+			LIMIT 1
+		`
+	} else {
+		query = collectionSelectJoined + `
+			WHERE c.retired_at = 0 AND c.target_id = ? AND c.target_schema = ? AND c.target_table = ?
+			LIMIT 1
+		`
+	}
+	row := s.queryRow(ctx, query, strings.TrimSpace(targetID), strings.TrimSpace(targetSchema), strings.TrimSpace(targetTable))
+	col, err := scanCollection(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return col, err
+}
+
+func (s *sqlStore) ListRecentTargetSchemas(ctx context.Context, sourceID, targetID string, limit int) ([]string, error) {
+	if limit <= 0 || limit > 50 {
+		limit = 10
+	}
+	conds := []string{"target_schema <> ''"}
+	var args []any
+	if v := strings.TrimSpace(sourceID); v != "" {
+		conds = append(conds, "source_id = ?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(targetID); v != "" {
+		conds = append(conds, "target_id = ?")
+		args = append(args, v)
+	}
+	args = append(args, limit)
+	query := "SELECT target_schema FROM collections WHERE " + strings.Join(conds, " AND ") + " GROUP BY target_schema ORDER BY MAX(updated_at) DESC LIMIT ?"
+	rows, err := s.query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var schema string
+		if err := rows.Scan(&schema); err != nil {
+			return nil, err
+		}
+		out = append(out, schema)
+	}
+	return out, rows.Err()
+}
+
 func (s *sqlStore) CreateCollection(ctx context.Context, col *Collection) error {
 	if existing, err := s.GetCollectionByRoute(ctx, col.SourceID, col.SourceSchema, col.SourceTable, col.TargetID, col.TargetSchema); err == nil && existing != nil {
 		return fmt.Errorf("%w: existing id=%s retired=%v", ErrRouteExists, existing.ID, existing.RetiredAt > 0)

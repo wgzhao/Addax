@@ -47,15 +47,26 @@ func (s *Server) handleSetDataSourceEnabled(enabled bool) http.HandlerFunc {
 	}
 }
 
+func isCaseInsensitiveTarget(dst *store.DataSource) bool {
+	if dst == nil {
+		return false
+	}
+	if strings.EqualFold(dst.TargetFamily, store.TargetFamilyHDFS) {
+		return true
+	}
+	return ResolveTargetDialect(dst) == "hive"
+}
+
 type collectableTableView struct {
-	Name         string `json:"name"`
-	Type         string `json:"type,omitempty"`
-	Comment      string `json:"comment,omitempty"`
-	State        string `json:"state"` // AVAILABLE | RETIRED | COLLECTED
-	CollectionID string `json:"collectionId,omitempty"`
-	Paused       bool   `json:"paused,omitempty"`
-	RetiredAt    int64  `json:"retiredAt,omitempty"`
-	RetiredBy    string `json:"retiredBy,omitempty"`
+	Name           string `json:"name"`
+	Type           string `json:"type,omitempty"`
+	Comment        string `json:"comment,omitempty"`
+	ApproxRowCount *int64 `json:"approxRowCount,omitempty"`
+	State          string `json:"state"` // AVAILABLE | RETIRED | COLLECTED
+	CollectionID   string `json:"collectionId,omitempty"`
+	Paused         bool   `json:"paused,omitempty"`
+	RetiredAt      int64  `json:"retiredAt,omitempty"`
+	RetiredBy      string `json:"retiredBy,omitempty"`
 }
 
 func (s *Server) handleCollectableTables(w http.ResponseWriter, r *http.Request) {
@@ -83,11 +94,15 @@ func (s *Server) handleCollectableTables(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
+	reqSchema := strings.TrimSpace(req.Schema)
+	reqTargetID := strings.TrimSpace(req.TargetID)
+	reqTargetSchema := strings.TrimSpace(req.TargetSchema)
+
 	res := s.scheduler.Inspect(r.Context(), workerproto.InspectRequestPayload{
 		Action:     "tables",
 		Plugin:     src.Plugin,
 		Param:      src.Config,
-		Schema:     strings.TrimSpace(req.Schema),
+		Schema:     reqSchema,
 		TimeoutSec: req.TimeoutSec,
 	}, src.WorkerLabels)
 	if !res.OK {
@@ -103,17 +118,41 @@ func (s *Server) handleCollectableTables(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	existing, err := s.store.ListCollectionsByRoutePrefix(
-		r.Context(),
-		sourceID,
-		strings.TrimSpace(req.Schema),
-		strings.TrimSpace(req.TargetID),
-		strings.TrimSpace(req.TargetSchema),
-	)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+	var dst *store.DataSource
+	if reqTargetID != "" {
+		dst, _ = s.store.GetDataSource(r.Context(), reqTargetID)
 	}
+
+	var existing []store.Collection
+	if isCaseInsensitiveTarget(dst) {
+		allCols, err := s.store.ListCollections(r.Context(), store.CollectionFilter{
+			Scope:    store.ScopeAll,
+			SourceID: sourceID,
+			TargetID: reqTargetID,
+		})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		for _, c := range allCols {
+			if c.SourceSchema == reqSchema && strings.EqualFold(c.TargetSchema, reqTargetSchema) {
+				existing = append(existing, c)
+			}
+		}
+	} else {
+		existing, err = s.store.ListCollectionsByRoutePrefix(
+			r.Context(),
+			sourceID,
+			reqSchema,
+			reqTargetID,
+			reqTargetSchema,
+		)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+
 	byTable := make(map[string]store.Collection, len(existing))
 	for _, c := range existing {
 		byTable[c.SourceTable] = c
@@ -122,10 +161,11 @@ func (s *Server) handleCollectableTables(w http.ResponseWriter, r *http.Request)
 	out := make([]collectableTableView, 0, len(inspectOut.Tables))
 	for _, tbl := range inspectOut.Tables {
 		item := collectableTableView{
-			Name:    tbl.Name,
-			Type:    tbl.Type,
-			Comment: tbl.Comment,
-			State:   "AVAILABLE",
+			Name:           tbl.Name,
+			Type:           tbl.Type,
+			Comment:        tbl.Comment,
+			ApproxRowCount: tbl.ApproxRowCount,
+			State:          "AVAILABLE",
 		}
 		if col, ok := byTable[tbl.Name]; ok {
 			item.CollectionID = col.ID
@@ -206,8 +246,13 @@ func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	var (
+		dst *store.DataSource
+		err error
+	)
 	if req.TargetID != "" {
-		if _, err := s.store.GetDataSource(r.Context(), req.TargetID); errors.Is(err, store.ErrNotFound) {
+		dst, err = s.store.GetDataSource(r.Context(), req.TargetID)
+		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusBadRequest, "target datasource not found")
 			return
 		} else if err != nil {
@@ -224,6 +269,15 @@ func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) 
 
 	if req.TargetTable == "" {
 		req.TargetTable = req.SourceTable
+	}
+	if req.TargetID != "" {
+		if conflict, err := s.store.FindActiveCollectionByTargetSlot(r.Context(), req.TargetID, req.TargetSchema, req.TargetTable, isCaseInsensitiveTarget(dst)); err == nil && conflict != nil {
+			writeError(w, http.StatusConflict, fmt.Sprintf("target table %s.%s is already occupied by active collection %s (%s)", req.TargetSchema, req.TargetTable, conflict.ID, conflict.Name))
+			return
+		} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
 	if req.Name == "" {
 		if req.SourceSchema != "" {
@@ -372,6 +426,17 @@ func (s *Server) handleUpdateCollection(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
+	if existing.RetiredAt == 0 && req.TargetID != "" {
+		dst, _ := s.store.GetDataSource(r.Context(), req.TargetID)
+		if conflict, err := s.store.FindActiveCollectionByTargetSlot(r.Context(), req.TargetID, req.TargetSchema, req.TargetTable, isCaseInsensitiveTarget(dst)); err == nil && conflict != nil && conflict.ID != id {
+			writeError(w, http.StatusConflict, fmt.Sprintf("target table %s.%s is already occupied by active collection %s (%s)", req.TargetSchema, req.TargetTable, conflict.ID, conflict.Name))
+			return
+		} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+
 	if err := s.store.UpdateCollection(r.Context(), &req); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -437,6 +502,16 @@ func (s *Server) handleRestoreCollection(w http.ResponseWriter, r *http.Request)
 	}
 	if !s.requireSourceOperate(w, r, existing.SourceID) {
 		return
+	}
+	if existing.TargetID != "" {
+		dst, _ := s.store.GetDataSource(r.Context(), existing.TargetID)
+		if conflict, err := s.store.FindActiveCollectionByTargetSlot(r.Context(), existing.TargetID, existing.TargetSchema, existing.TargetTable, isCaseInsensitiveTarget(dst)); err == nil && conflict != nil && conflict.ID != id {
+			writeError(w, http.StatusConflict, fmt.Sprintf("cannot restore: target table %s.%s is already occupied by active collection %s (%s)", existing.TargetSchema, existing.TargetTable, conflict.ID, conflict.Name))
+			return
+		} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
 	// Restore clears only the retired flag; table-level pause and source-level
 	// disabled states remain untouched per domain invariants.

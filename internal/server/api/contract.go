@@ -434,22 +434,91 @@ func ValidateTargetContract(
 		}
 	}
 
-	// Flag unmapped NOT NULL target columns that may reject writes.
+	// Validate HDFS/Hive external partition keys when target partition metadata is available.
+	if mode == store.SchemaModeExternal && isHiveContract && len(targetMeta.Partitions) > 0 {
+		expectedNames := make([]string, len(targetMeta.Partitions))
+		for i, p := range targetMeta.Partitions {
+			expectedNames[i] = strings.ToLower(strings.TrimSpace(p.Name))
+		}
+		actualNames := make([]string, len(partitions))
+		for i, p := range partitions {
+			actualNames[i] = strings.ToLower(strings.TrimSpace(p.PartitionName))
+		}
+		mismatch := len(expectedNames) != len(actualNames)
+		if !mismatch {
+			for i := range expectedNames {
+				if expectedNames[i] != actualNames[i] {
+					mismatch = true
+					break
+				}
+			}
+		}
+		if mismatch {
+			report.Findings = append(report.Findings, ContractFinding{
+				Severity: "ERROR",
+				Code:     "PARTITION_KEYS_MISMATCH",
+				Expected: strings.Join(expectedNames, ", "),
+				Actual:   strings.Join(actualNames, ", "),
+				Message:  fmt.Sprintf("configured partition keys (%s) do not match external target table partitions (%s)", strings.Join(actualNames, ", "), strings.Join(expectedNames, ", ")),
+			})
+		}
+	}
+
+	// Flag unmapped target columns and validate RDBMS businessDateColumn in EXTERNAL mode.
 	partSet := make(map[string]bool, len(partitions))
 	for _, p := range partitions {
 		partSet[strings.ToLower(strings.TrimSpace(p.PartitionName))] = true
 	}
+	bizDateColName := ""
 	bizDateColKey := ""
 	if !isHiveContract {
 		rdbmsOpts := store.ParseRDBMSTableOptions(col.TargetOptions)
-		bizDateColKey = strings.ToLower(strings.TrimSpace(rdbmsOpts.BusinessDateColumn))
+		bizDateColName = strings.TrimSpace(rdbmsOpts.BusinessDateColumn)
+		bizDateColKey = strings.ToLower(bizDateColName)
+		if mode == store.SchemaModeExternal && bizDateColKey != "" && !mappedTargets[bizDateColKey] {
+			tc, exists := targetCols[bizDateColKey]
+			if !exists {
+				report.Findings = append(report.Findings, ContractFinding{
+					Severity: "ERROR",
+					Code:     "TARGET_BUSINESS_DATE_COLUMN_MISSING",
+					Column:   bizDateColName,
+					Message:  fmt.Sprintf("configured businessDateColumn %q does not exist in external target table", bizDateColName),
+				})
+			} else if broad := normalizeBroadType(tc.CanonicalType, tc.RawType); broad != "STRING" {
+				report.Findings = append(report.Findings, ContractFinding{
+					Severity: "ERROR",
+					Code:     "TARGET_BUSINESS_DATE_TYPE_INCOMPATIBLE",
+					Column:   tc.Name,
+					Expected: "STRING",
+					Actual:   broad,
+					Message:  fmt.Sprintf("businessDateColumn %q has incompatible type %s (%s); expected string-compatible column", tc.Name, broad, tc.RawType),
+				})
+			}
+		}
 	}
 	for _, tc := range targetMeta.Columns {
 		key := strings.ToLower(strings.TrimSpace(tc.Name))
 		if mappedTargets[key] || partSet[key] || (bizDateColKey != "" && key == bizDateColKey) {
 			continue
 		}
-		if !tc.Nullable && !tc.PrimaryKey {
+		isRequired := !tc.Nullable && !tc.PrimaryKey && !tc.AutoIncrement && strings.TrimSpace(tc.DefaultValue) == ""
+		if mode == store.SchemaModeExternal {
+			if isRequired {
+				report.Findings = append(report.Findings, ContractFinding{
+					Severity: "ERROR",
+					Code:     "TARGET_REQUIRED_COLUMN_UNMAPPED",
+					Column:   tc.Name,
+					Message:  fmt.Sprintf("target column %q is NOT NULL with no default value and is unmapped", tc.Name),
+				})
+			} else {
+				report.Findings = append(report.Findings, ContractFinding{
+					Severity: "WARNING",
+					Code:     "TARGET_EXTRA_COLUMN",
+					Column:   tc.Name,
+					Message:  fmt.Sprintf("target column %q is not mapped by any source column", tc.Name),
+				})
+			}
+		} else if isRequired {
 			report.Findings = append(report.Findings, ContractFinding{
 				Severity: "WARNING",
 				Code:     "UNMAPPED_NOT_NULL_COLUMN",
@@ -913,6 +982,8 @@ func buildCreateTableDDL(
 		}
 		storageFormat := extractHDFSStorageFormat(col.TargetOptions)
 		fmt.Fprintf(&b, "\nSTORED AS %s", storageFormat)
+	} else if dialect == "mysql" {
+		fmt.Fprintf(&b, " ENGINE=InnoDB")
 	}
 	return b.String()
 }

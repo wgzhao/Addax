@@ -9,10 +9,11 @@ import (
 
 // TableBrief is a lightweight summary returned by Introspector.ListTables.
 type TableBrief struct {
-	Schema  string `json:"schema,omitempty"`
-	Name    string `json:"name"`
-	Type    string `json:"type,omitempty"` // e.g. "TABLE", "VIEW", "COLLECTION", "FILE", "DIR"
-	Comment string `json:"comment,omitempty"`
+	Schema         string `json:"schema,omitempty"`
+	Name           string `json:"name"`
+	Type           string `json:"type,omitempty"` // e.g. "TABLE", "VIEW", "COLLECTION", "FILE", "DIR"
+	Comment        string `json:"comment,omitempty"`
+	ApproxRowCount *int64 `json:"approxRowCount,omitempty"`
 }
 
 // ColumnMetadata describes a single column discovered by Introspector.DescribeTable.
@@ -22,6 +23,8 @@ type ColumnMetadata struct {
 	CanonicalType string `json:"canonicalType"` // columnar.DataType.String()
 	Nullable      bool   `json:"nullable"`
 	PrimaryKey    bool   `json:"primaryKey,omitempty"`
+	AutoIncrement bool   `json:"autoIncrement,omitempty"`
+	DefaultValue  string `json:"defaultValue,omitempty"`
 	Length        int64  `json:"length,omitempty"`
 	Precision     int64  `json:"precision,omitempty"`
 	Scale         int64  `json:"scale,omitempty"`
@@ -36,6 +39,7 @@ type TableMetadata struct {
 	Comment     string           `json:"comment,omitempty"`
 	Columns     []ColumnMetadata `json:"columns"`
 	PrimaryKeys []string         `json:"primaryKeys,omitempty"`
+	Partitions  []ColumnMetadata `json:"partitions,omitempty"`
 }
 
 // Introspector provides control-plane metadata discovery reusing the plugin's
