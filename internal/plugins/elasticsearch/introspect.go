@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -190,11 +191,17 @@ func (i *Introspector) ListTables(ctx context.Context, rawParam json.RawMessage,
 		if r.Health != "" || r.DocsCount != "" {
 			comment = fmt.Sprintf("health=%s docs=%s", r.Health, r.DocsCount)
 		}
-		out = append(out, spi.TableBrief{
+		brief := spi.TableBrief{
 			Name:    name,
 			Type:    "INDEX",
 			Comment: comment,
-		})
+		}
+		if dc := strings.TrimSpace(r.DocsCount); dc != "" {
+			if n, err := strconv.ParseInt(dc, 10, 64); err == nil && n >= 0 {
+				brief.ApproxRowCount = &n
+			}
+		}
+		out = append(out, brief)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
