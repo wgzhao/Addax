@@ -186,6 +186,95 @@ export interface Collection {
   targetPlugin?: string;
   targetFamily?: string;
   targetEnabled: boolean;
+  lastDurationSec?: number | null;
+  lastFinishedAt?: number;
+}
+
+export interface CollectionListParams {
+  scope?: string;
+  sourceId?: string;
+  sourceIds?: string[];
+  targetId?: string;
+  targetIds?: string[];
+  sourceEnabled?: 'ANY' | 'true' | 'false';
+  targetEnabled?: 'ANY' | 'true' | 'false';
+  targetDb?: string;
+  status?: string;
+  statuses?: string[];
+  writeModes?: string[];
+  schemaModes?: string[];
+  durationFrom?: string;
+  durationTo?: string;
+  endFrom?: string;
+  endTo?: string;
+  createdFrom?: string;
+  createdTo?: string;
+  updatedFrom?: string;
+  updatedTo?: string;
+  q?: string;
+  sortField?: string;
+  sortOrder?: 'asc' | 'desc';
+}
+
+export interface BatchItemOutcome {
+  collectionId: string;
+  name?: string;
+  status: 'ok' | 'submitted' | 'skipped' | 'failed' | string;
+  executionId?: string;
+  error?: string;
+}
+
+export interface BatchRunResponse {
+  total: number;
+  submitted: number;
+  skipped: number;
+  failed: number;
+  items: BatchItemOutcome[];
+}
+
+export interface BatchStatusResponse {
+  total: number;
+  updated: number;
+  skipped: number;
+}
+
+export interface BatchPauseResponse {
+  total: number;
+  updated: number;
+  skipped: number;
+  items: BatchItemOutcome[];
+}
+
+export interface BatchRetireResponse {
+  total: number;
+  updated: number;
+  skipped: number;
+}
+
+export interface BatchRestoreResponse {
+  total: number;
+  restored: number;
+  skipped: number;
+  failed: number;
+  items: BatchItemOutcome[];
+}
+
+export interface BatchSchemaRefreshItem {
+  collectionId: string;
+  name?: string;
+  status: 'refreshed' | 'changed' | 'skipped' | 'failed' | string;
+  changes?: number;
+  error?: string;
+}
+
+export interface BatchSchemaRefreshResponse {
+  mode: 'need' | 'all' | string;
+  total: number;
+  refreshed: number;
+  changed: number;
+  failed: number;
+  skipped: number;
+  items: BatchSchemaRefreshItem[];
 }
 
 export interface CollectionPayload {

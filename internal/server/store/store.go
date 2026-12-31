@@ -132,22 +132,42 @@ type Collection struct {
 	UpdatedAt               int64             `json:"updatedAt"`
 
 	// Enriched read-only fields populated on list/get queries.
-	SourceName    string `json:"sourceName,omitempty"`
-	SourcePlugin  string `json:"sourcePlugin,omitempty"`
-	SourceEnabled bool   `json:"sourceEnabled"`
-	TargetName    string `json:"targetName,omitempty"`
-	TargetPlugin  string `json:"targetPlugin,omitempty"`
-	TargetFamily  string `json:"targetFamily,omitempty"`
-	TargetEnabled bool   `json:"targetEnabled"`
+	SourceName      string `json:"sourceName,omitempty"`
+	SourcePlugin    string `json:"sourcePlugin,omitempty"`
+	SourceEnabled   bool   `json:"sourceEnabled"`
+	TargetName      string `json:"targetName,omitempty"`
+	TargetPlugin    string `json:"targetPlugin,omitempty"`
+	TargetFamily    string `json:"targetFamily,omitempty"`
+	TargetEnabled   bool   `json:"targetEnabled"`
+	LastDurationSec *int64 `json:"lastDurationSec,omitempty"`
+	LastFinishedAt  int64  `json:"lastFinishedAt,omitempty"`
 }
 
 // CollectionFilter narrows ListCollections queries.
 type CollectionFilter struct {
-	Scope    string // active (default) | paused | retired | all
-	SourceID string
-	TargetID string
-	Status   string // N | W | R | Y | E | U | X
-	Query    string
+	Scope         string // active (default) | paused | retired | all
+	SourceID      string
+	SourceIDs     []string
+	TargetID      string
+	TargetIDs     []string
+	SourceEnabled *bool
+	TargetEnabled *bool
+	TargetDB      string
+	Status        string // N | W | R | Y | E | U | X
+	Statuses      []string
+	WriteModes    []string
+	SchemaModes   []string
+	DurationFrom  *int64
+	DurationTo    *int64
+	EndFromMs     *int64
+	EndToMs       *int64
+	CreatedFromMs *int64
+	CreatedToMs   *int64
+	UpdatedFromMs *int64
+	UpdatedToMs   *int64
+	Query         string
+	SortField     string
+	SortOrder     string // asc | desc
 }
 
 // Job represents a standalone saved Addax batch job definition (M1 compatible).
@@ -340,6 +360,7 @@ type Store interface {
 	UpdateCollectionRunState(ctx context.Context, id, execStatus, execID, bizDate string, runAt int64, isManual bool) error
 	SetCollectionWaitSchema(ctx context.Context, id string, updatedAt int64) error
 	ClearCollectionWaitSchema(ctx context.Context, id string, updatedAt int64) error
+	BatchUpdateCollectionStatus(ctx context.Context, ids []string, status *string, retryCount *int, updatedAt int64) (int64, error)
 	GetCollectionWatermark(ctx context.Context, collectionID, columnName string) (*CollectionWatermark, error)
 	UpsertCollectionWatermark(ctx context.Context, wm *CollectionWatermark) error
 

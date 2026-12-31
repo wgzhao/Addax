@@ -7,9 +7,16 @@ import type {
   AlertSilence,
   AuditEvent,
   AuthMeResponse,
+  BatchPauseResponse,
+  BatchRestoreResponse,
+  BatchRetireResponse,
+  BatchRunResponse,
+  BatchSchemaRefreshResponse,
+  BatchStatusResponse,
   CalendarDatesResponse,
   CollectableTableView,
   Collection,
+  CollectionListParams,
   CollectionPayload,
   CollectionPlanCommitResponse,
   CollectionPlanPreviewResponse,
@@ -99,8 +106,34 @@ export const dataSourceService = {
 };
 
 export const collectionService = {
-  list: async (params: { scope?: string; sourceId?: string; targetId?: string; status?: string; q?: string } = {}) =>
-    (await api.get<{ collections?: Collection[] }>('/collections', params)).collections || [],
+  list: async (params: CollectionListParams = {}) => {
+    const query: Record<string, string | undefined> = {
+      scope: params.scope,
+      sourceId: params.sourceId,
+      sourceIds: params.sourceIds?.length ? params.sourceIds.join(',') : undefined,
+      targetId: params.targetId,
+      targetIds: params.targetIds?.length ? params.targetIds.join(',') : undefined,
+      sourceEnabled: params.sourceEnabled && params.sourceEnabled !== 'ANY' ? params.sourceEnabled : undefined,
+      targetEnabled: params.targetEnabled && params.targetEnabled !== 'ANY' ? params.targetEnabled : undefined,
+      targetDb: params.targetDb || undefined,
+      status: params.status || undefined,
+      statuses: params.statuses?.length ? params.statuses.join(',') : undefined,
+      writeModes: params.writeModes?.length ? params.writeModes.join(',') : undefined,
+      schemaModes: params.schemaModes?.length ? params.schemaModes.join(',') : undefined,
+      durationFrom: params.durationFrom || undefined,
+      durationTo: params.durationTo || undefined,
+      endFrom: params.endFrom || undefined,
+      endTo: params.endTo || undefined,
+      createdFrom: params.createdFrom || undefined,
+      createdTo: params.createdTo || undefined,
+      updatedFrom: params.updatedFrom || undefined,
+      updatedTo: params.updatedTo || undefined,
+      q: params.q || undefined,
+      sortField: params.sortField || undefined,
+      sortOrder: params.sortOrder || undefined,
+    };
+    return (await api.get<{ collections?: Collection[] }>('/collections', query)).collections || [];
+  },
   get: (id: string) => api.get<Collection>(`/collections/${encodeURIComponent(id)}`),
   create: (payload: CollectionPayload) => api.post<Collection>('/collections', payload),
   update: (id: string, payload: CollectionPayload) =>
@@ -109,6 +142,18 @@ export const collectionService = {
   resume: (id: string) => api.post<Collection>(`/collections/${encodeURIComponent(id)}/resume`),
   retire: (id: string) => api.post<Collection>(`/collections/${encodeURIComponent(id)}/retire`, {}),
   restore: (id: string) => api.post<Collection>(`/collections/${encodeURIComponent(id)}/restore`),
+  batchRun: (collectionIds: string[], bizDate?: string) =>
+    api.post<BatchRunResponse>('/collections/batch-run', { collectionIds, bizDate: bizDate || '' }),
+  batchUpdateStatus: (payload: { collectionIds: string[]; status?: string; retryCount?: number }) =>
+    api.post<BatchStatusResponse>('/collections/batch-status', payload),
+  batchSetPaused: (collectionIds: string[], paused: boolean) =>
+    api.post<BatchPauseResponse>('/collections/batch-pause', { collectionIds, paused }),
+  batchRetire: (collectionIds: string[]) =>
+    api.post<BatchRetireResponse>('/collections/batch-retire', { collectionIds }),
+  batchRestore: (collectionIds: string[]) =>
+    api.post<BatchRestoreResponse>('/collections/batch-restore', { collectionIds }),
+  batchRefreshSchema: (payload: { mode: 'need' | 'all'; collectionIds?: string[] }) =>
+    api.post<BatchSchemaRefreshResponse>('/collections/schema/refresh-batch', payload, { timeoutMs: 180000 }),
   previewJob: (id: string, bizDate?: string) =>
     api.get<JobPreviewResponse>(`/collections/${encodeURIComponent(id)}/job-preview`, { bizDate }),
   run: (id: string, bizDate?: string) =>

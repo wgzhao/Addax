@@ -450,6 +450,8 @@ func (s *sqlStore) DeleteDataSource(ctx context.Context, id string) error {
 
 // --- Collections ---
 
+const lastDurationExpr = `CASE WHEN le.finished_at > 0 AND le.started_at > 0 AND le.finished_at >= le.started_at THEN (le.finished_at - le.started_at) / 1000 ELSE NULL END`
+
 const collectionSelectJoined = `
 	SELECT c.id, c.name, c.description, c.source_id, c.source_schema, c.source_table,
 	       c.target_id, c.target_schema, c.target_table, c.paused, c.retired_at, c.retired_by,
@@ -460,11 +462,80 @@ const collectionSelectJoined = `
 	       c.collection_status, c.retry_count, c.max_retries,
 	       c.created_at, c.updated_at,
 	       COALESCE(src.name, ''), COALESCE(src.plugin, ''), COALESCE(src.enabled, 1),
-	       COALESCE(dst.name, ''), COALESCE(dst.plugin, ''), COALESCE(dst.target_family, ''), COALESCE(dst.enabled, 1)
+	       COALESCE(dst.name, ''), COALESCE(dst.plugin, ''), COALESCE(dst.target_family, ''), COALESCE(dst.enabled, 1),
+	       ` + lastDurationExpr + `, COALESCE(le.finished_at, 0)
 	FROM collections c
 	LEFT JOIN datasources src ON src.id = c.source_id
 	LEFT JOIN datasources dst ON dst.id = c.target_id
+	LEFT JOIN executions le ON le.id = c.last_exec_id
 `
+
+func escapeLikePattern(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
+}
+
+func uniqueNonEmpty(single string, many []string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" || seen[v] {
+			return
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	add(single)
+	for _, v := range many {
+		add(v)
+	}
+	return out
+}
+
+func makePlaceholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	ph := make([]string, n)
+	for i := range ph {
+		ph[i] = "?"
+	}
+	return strings.Join(ph, ",")
+}
+
+func collectionOrderBy(sortField, sortOrder string) string {
+	dir := "DESC"
+	if strings.EqualFold(strings.TrimSpace(sortOrder), "asc") {
+		dir = "ASC"
+	}
+	switch strings.TrimSpace(sortField) {
+	case "id":
+		return fmt.Sprintf("c.id %s", dir)
+	case "sourceTable":
+		return fmt.Sprintf("c.source_schema %s, c.source_table %s, c.id DESC", dir, dir)
+	case "targetTable":
+		return fmt.Sprintf("c.target_schema %s, c.target_table %s, c.id DESC", dir, dir)
+	case "sourceName":
+		return fmt.Sprintf("COALESCE(src.name, '') %s, c.source_schema ASC, c.source_table ASC, c.id DESC", dir)
+	case "filter":
+		return fmt.Sprintf("c.filter %s, c.id DESC", dir)
+	case "status":
+		return fmt.Sprintf("CASE WHEN c.paused = 1 THEN 'X' ELSE c.collection_status END %s, c.id DESC", dir)
+	case "duration":
+		return fmt.Sprintf("CASE WHEN %s IS NULL THEN 1 ELSE 0 END ASC, %s %s, c.id DESC", lastDurationExpr, lastDurationExpr, dir)
+	case "endTime":
+		return fmt.Sprintf("COALESCE(NULLIF(le.finished_at, 0), c.last_run_at) %s, c.id DESC", dir)
+	case "createdAt":
+		return fmt.Sprintf("c.created_at %s, c.id DESC", dir)
+	case "updatedAt":
+		return fmt.Sprintf("c.updated_at %s, c.id DESC", dir)
+	default:
+		return "c.updated_at DESC, c.name ASC"
+	}
+}
 
 func (s *sqlStore) ListCollections(ctx context.Context, filter CollectionFilter) ([]Collection, error) {
 	scope := strings.ToLower(strings.TrimSpace(filter.Scope))
@@ -488,35 +559,124 @@ func (s *sqlStore) ListCollections(ctx context.Context, filter CollectionFilter)
 		conds = append(conds, "c.retired_at = 0")
 	}
 
-	if v := strings.TrimSpace(filter.SourceID); v != "" {
-		conds = append(conds, "c.source_id = ?")
-		args = append(args, v)
-	}
-	if v := strings.TrimSpace(filter.TargetID); v != "" {
-		conds = append(conds, "c.target_id = ?")
-		args = append(args, v)
-	}
-	if st := strings.ToUpper(strings.TrimSpace(filter.Status)); st != "" {
-		switch st {
-		case CollectionStatusPaused:
-			conds = append(conds, "c.paused = 1")
-		case CollectionStatusNotCollected, CollectionStatusWaiting, CollectionStatusRunning,
-			CollectionStatusCollected, CollectionStatusFailed, CollectionStatusWaitSchema:
-			conds = append(conds, "c.paused = 0 AND c.collection_status = ?")
-			args = append(args, st)
+	if ids := uniqueNonEmpty(filter.SourceID, filter.SourceIDs); len(ids) > 0 {
+		conds = append(conds, "c.source_id IN ("+makePlaceholders(len(ids))+")")
+		for _, id := range ids {
+			args = append(args, id)
 		}
 	}
+	if ids := uniqueNonEmpty(filter.TargetID, filter.TargetIDs); len(ids) > 0 {
+		conds = append(conds, "c.target_id IN ("+makePlaceholders(len(ids))+")")
+		for _, id := range ids {
+			args = append(args, id)
+		}
+	}
+	if filter.SourceEnabled != nil {
+		conds = append(conds, "COALESCE(src.enabled, 1) = ?")
+		args = append(args, boolToInt(*filter.SourceEnabled))
+	}
+	if filter.TargetEnabled != nil {
+		if *filter.TargetEnabled {
+			conds = append(conds, "c.target_id <> '' AND COALESCE(dst.enabled, 1) = 1")
+		} else {
+			conds = append(conds, "(c.target_id = '' OR COALESCE(dst.enabled, 1) = 0)")
+		}
+	}
+	if v := strings.ToLower(strings.TrimSpace(filter.TargetDB)); v != "" {
+		like := "%" + escapeLikePattern(v) + "%"
+		conds = append(conds, `LOWER(c.target_schema) LIKE ? ESCAPE '\'`)
+		args = append(args, like)
+	}
+
+	rawStatuses := uniqueNonEmpty(filter.Status, filter.Statuses)
+	if len(rawStatuses) > 0 {
+		includePaused := false
+		var normal []string
+		seenSt := make(map[string]bool)
+		for _, raw := range rawStatuses {
+			st := strings.ToUpper(strings.TrimSpace(raw))
+			if seenSt[st] {
+				continue
+			}
+			seenSt[st] = true
+			switch st {
+			case CollectionStatusPaused:
+				includePaused = true
+			case CollectionStatusNotCollected, CollectionStatusWaiting, CollectionStatusRunning,
+				CollectionStatusCollected, CollectionStatusFailed, CollectionStatusWaitSchema:
+				normal = append(normal, st)
+			}
+		}
+		if includePaused && len(normal) > 0 {
+			conds = append(conds, "(c.paused = 1 OR (c.paused = 0 AND c.collection_status IN ("+makePlaceholders(len(normal))+")))")
+			for _, st := range normal {
+				args = append(args, st)
+			}
+		} else if includePaused {
+			conds = append(conds, "c.paused = 1")
+		} else if len(normal) > 0 {
+			conds = append(conds, "c.paused = 0 AND c.collection_status IN ("+makePlaceholders(len(normal))+")")
+			for _, st := range normal {
+				args = append(args, st)
+			}
+		}
+	}
+
+	if wms := uniqueNonEmpty("", filter.WriteModes); len(wms) > 0 {
+		conds = append(conds, "LOWER(c.write_mode) IN ("+makePlaceholders(len(wms))+")")
+		for _, wm := range wms {
+			args = append(args, strings.ToLower(wm))
+		}
+	}
+	if sms := uniqueNonEmpty("", filter.SchemaModes); len(sms) > 0 {
+		conds = append(conds, "UPPER(c.schema_mode) IN ("+makePlaceholders(len(sms))+")")
+		for _, sm := range sms {
+			args = append(args, strings.ToUpper(sm))
+		}
+	}
+	if filter.DurationFrom != nil {
+		conds = append(conds, fmt.Sprintf("COALESCE(%s, 0) >= ?", lastDurationExpr))
+		args = append(args, *filter.DurationFrom)
+	}
+	if filter.DurationTo != nil {
+		conds = append(conds, fmt.Sprintf("COALESCE(%s, 0) <= ?", lastDurationExpr))
+		args = append(args, *filter.DurationTo)
+	}
+	if filter.EndFromMs != nil {
+		conds = append(conds, "COALESCE(NULLIF(le.finished_at, 0), c.last_run_at) >= ?")
+		args = append(args, *filter.EndFromMs)
+	}
+	if filter.EndToMs != nil {
+		conds = append(conds, "COALESCE(NULLIF(le.finished_at, 0), c.last_run_at) > 0 AND COALESCE(NULLIF(le.finished_at, 0), c.last_run_at) <= ?")
+		args = append(args, *filter.EndToMs)
+	}
+	if filter.CreatedFromMs != nil {
+		conds = append(conds, "c.created_at >= ?")
+		args = append(args, *filter.CreatedFromMs)
+	}
+	if filter.CreatedToMs != nil {
+		conds = append(conds, "c.created_at <= ?")
+		args = append(args, *filter.CreatedToMs)
+	}
+	if filter.UpdatedFromMs != nil {
+		conds = append(conds, "c.updated_at >= ?")
+		args = append(args, *filter.UpdatedFromMs)
+	}
+	if filter.UpdatedToMs != nil {
+		conds = append(conds, "c.updated_at <= ?")
+		args = append(args, *filter.UpdatedToMs)
+	}
 	if q := strings.ToLower(strings.TrimSpace(filter.Query)); q != "" {
-		like := "%" + q + "%"
-		conds = append(conds, "(LOWER(c.name) LIKE ? OR LOWER(c.source_table) LIKE ? OR LOWER(c.target_table) LIKE ? OR LOWER(c.source_schema) LIKE ? OR LOWER(c.target_schema) LIKE ?)")
-		args = append(args, like, like, like, like, like)
+		like := "%" + escapeLikePattern(q) + "%"
+		conds = append(conds, `(LOWER(c.id) LIKE ? ESCAPE '\' OR LOWER(c.name) LIKE ? ESCAPE '\' OR LOWER(c.description) LIKE ? ESCAPE '\' OR LOWER(c.source_table) LIKE ? ESCAPE '\' OR LOWER(c.target_table) LIKE ? ESCAPE '\' OR LOWER(c.source_schema) LIKE ? ESCAPE '\' OR LOWER(c.target_schema) LIKE ? ESCAPE '\' OR LOWER(COALESCE(src.name, '')) LIKE ? ESCAPE '\' OR LOWER(COALESCE(dst.name, '')) LIKE ? ESCAPE '\')`)
+		args = append(args, like, like, like, like, like, like, like, like, like)
 	}
 
 	query := collectionSelectJoined
 	if len(conds) > 0 {
 		query += " WHERE " + strings.Join(conds, " AND ")
 	}
-	query += " ORDER BY c.updated_at DESC, c.name ASC"
+	query += " ORDER BY " + collectionOrderBy(filter.SortField, filter.SortOrder)
 
 	rows, err := s.query(ctx, query, args...)
 	if err != nil {
@@ -869,6 +1029,57 @@ func (s *sqlStore) ClearCollectionWaitSchema(ctx context.Context, id string, upd
 		WHERE id = ? AND paused = 0 AND collection_status = 'U'
 	`, updatedAt, id)
 	return err
+}
+
+// BatchUpdateCollectionStatus atomically updates status/paused and/or retry
+// budget across active (non-retired) collections. Setting status to 'X' sets
+// paused=1 while preserving collection_status; any other status clears paused.
+func (s *sqlStore) BatchUpdateCollectionStatus(ctx context.Context, ids []string, status *string, retryCount *int, updatedAt int64) (int64, error) {
+	cleaned := uniqueNonEmpty("", ids)
+	if len(cleaned) == 0 || (status == nil && retryCount == nil) {
+		return 0, nil
+	}
+	var setClauses []string
+	var args []any
+	if status != nil {
+		st := strings.ToUpper(strings.TrimSpace(*status))
+		if st == CollectionStatusPaused {
+			setClauses = append(setClauses, "paused = 1")
+		} else {
+			setClauses = append(setClauses, "paused = 0", "collection_status = ?")
+			args = append(args, st)
+		}
+	}
+	if retryCount != nil {
+		setClauses = append(setClauses, "retry_count = ?")
+		args = append(args, *retryCount)
+	}
+	setClauses = append(setClauses, "updated_at = ?")
+	args = append(args, updatedAt)
+	for _, id := range cleaned {
+		args = append(args, id)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	query := fmt.Sprintf(
+		"UPDATE collections SET %s WHERE retired_at = 0 AND id IN (%s)",
+		strings.Join(setClauses, ", "),
+		makePlaceholders(len(cleaned)),
+	)
+	res, err := tx.ExecContext(ctx, s.rebind(query), args...)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 func (s *sqlStore) GetCollectionWatermark(ctx context.Context, collectionID, columnName string) (*CollectionWatermark, error) {
@@ -1414,6 +1625,7 @@ func scanCollection(r rowScanner) (*Collection, error) {
 		readerOvrText  string
 		writerOvrText  string
 		labelsText     string
+		lastDuration   sql.NullInt64
 	)
 	if err := r.Scan(
 		&c.ID, &c.Name, &c.Description, &c.SourceID, &c.SourceSchema, &c.SourceTable,
@@ -1426,12 +1638,17 @@ func scanCollection(r rowScanner) (*Collection, error) {
 		&c.CreatedAt, &c.UpdatedAt,
 		&c.SourceName, &c.SourcePlugin, &srcEnabledInt,
 		&c.TargetName, &c.TargetPlugin, &c.TargetFamily, &dstEnabledInt,
+		&lastDuration, &c.LastFinishedAt,
 	); err != nil {
 		return nil, err
 	}
 	c.Paused = pausedInt != 0
 	c.SourceEnabled = srcEnabledInt != 0
 	c.TargetEnabled = dstEnabledInt != 0
+	if lastDuration.Valid {
+		v := lastDuration.Int64
+		c.LastDurationSec = &v
+	}
 	c.TargetOptions = json.RawMessage(targetOptsText)
 	c.ReaderOverrides = json.RawMessage(readerOvrText)
 	c.WriterOverrides = json.RawMessage(writerOvrText)
