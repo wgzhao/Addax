@@ -104,16 +104,16 @@ func TestTypeMappingsCRUDAndCacheInvalidation(t *testing.T) {
 		t.Fatalf("expected 400 for empty targetType, got %d", rec.Code)
 	}
 
-	// 2. Create, conflict check, list.
-	if rec := doJSONReq(t, srv, http.MethodPost, "/api/v1/type-mappings", "", map[string]any{
-		"sourceType": "int", "targetType": "bigint", "remark": "widen int",
-	}); rec.Code != http.StatusCreated {
-		t.Fatalf("create failed: %d %s", rec.Code, rec.Body.String())
-	}
+	// 2. Fresh store ships with default dict 2011 mappings; duplicate create returns 409.
 	if rec := doJSONReq(t, srv, http.MethodPost, "/api/v1/type-mappings", "", map[string]any{
 		"sourceType": "int", "targetType": "string",
 	}); rec.Code != http.StatusConflict {
-		t.Fatalf("expected 409 for duplicate sourceType, got %d", rec.Code)
+		t.Fatalf("expected 409 for existing default sourceType int, got %d", rec.Code)
+	}
+	if rec := doJSONReq(t, srv, http.MethodPost, "/api/v1/type-mappings", "", map[string]any{
+		"sourceType": "jsonb", "targetType": "string", "remark": "custom jsonb",
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("create jsonb failed: %d %s", rec.Code, rec.Body.String())
 	}
 
 	ctx := context.Background()
@@ -121,10 +121,10 @@ func TestTypeMappingsCRUDAndCacheInvalidation(t *testing.T) {
 	meta := &spi.TableMetadata{
 		Columns: []spi.ColumnMetadata{{Name: "cnt", RawType: "int", CanonicalType: "INT"}},
 	}
-	// Populate cache and verify DiffSourceSchemaWithDict picks up int -> BIGINT.
+	// Default seeded mapping widens int -> BIGINT for hive.
 	mappings, _ := DiffSourceSchemaWithDict(col, nil, meta, "hive", srv.getHiveTypeMapping(ctx), time.Now().UnixMilli())
 	if len(mappings) != 1 || mappings[0].TargetType != "BIGINT" {
-		t.Fatalf("expected BIGINT from dict 2011, got %+v", mappings)
+		t.Fatalf("expected BIGINT from seeded dict 2011, got %+v", mappings)
 	}
 
 	// 3. Update via /type-mappings invalidates cache immediately.
@@ -163,7 +163,7 @@ func TestTypeMappingsCRUDAndCacheInvalidation(t *testing.T) {
 		t.Fatalf("expected fallback to built-in INT after delete, got %+v", mappings)
 	}
 
-	// List returns JSON envelope.
+	// List returns JSON envelope without deleted int, with created jsonb.
 	listRec := doJSONReq(t, srv, http.MethodGet, "/api/v1/type-mappings", "", nil)
 	if listRec.Code != http.StatusOK {
 		t.Fatalf("list failed: %d %s", listRec.Code, listRec.Body.String())
@@ -174,8 +174,13 @@ func TestTypeMappingsCRUDAndCacheInvalidation(t *testing.T) {
 	if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil {
 		t.Fatalf("decode list: %v", err)
 	}
-	if len(listResp.Mappings) != 0 {
-		t.Fatalf("expected empty mappings after delete, got %+v", listResp.Mappings)
+	if len(listResp.Mappings) != 39 {
+		t.Fatalf("expected 39 mappings (39 default - int + jsonb), got %d", len(listResp.Mappings))
+	}
+	for _, m := range listResp.Mappings {
+		if m.SourceType == "int" {
+			t.Fatalf("deleted mapping int must not appear in list")
+		}
 	}
 }
 

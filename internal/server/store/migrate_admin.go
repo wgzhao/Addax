@@ -321,11 +321,10 @@ func migrateSysDicts(ctx context.Context, srcDB *sql.DB, dst *sqlStore, nowMs in
 			return count, err
 		}
 		d := &SysDict{
-			Code:           int(asInt64(m["code"])),
-			Name:           asString(m["name"]),
-			Classification: asString(m["classification"]),
-			Remark:         asString(m["remark"]),
-			UpdatedAt:      nowMs,
+			Code:      int(asInt64(m["code"])),
+			Name:      asString(m["name"]),
+			Remark:    asString(m["remark"]),
+			UpdatedAt: nowMs,
 		}
 		if err := dst.UpsertSysDict(ctx, d); err != nil {
 			return count, err
@@ -343,6 +342,7 @@ func migrateSysItems(ctx context.Context, srcDB *sql.DB, dst *sqlStore, nowMs in
 	defer rows.Close()
 
 	var count int64
+	var typeMapItems []SysItem
 	for rows.Next() {
 		m, err := scanRowMap(rows)
 		if err != nil {
@@ -352,19 +352,34 @@ func migrateSysItems(ctx context.Context, srcDB *sql.DB, dst *sqlStore, nowMs in
 		if itemKey == "" {
 			continue
 		}
-		it := &SysItem{
+		it := SysItem{
 			DictCode:  int(asInt64(m["dict_code"])),
 			ItemKey:   itemKey,
 			ItemValue: asString(m["item_value"]),
 			Remark:    asString(m["remark"]),
 			UpdatedAt: nowMs,
 		}
-		if err := dst.UpsertSysItem(ctx, it); err != nil {
+		if it.DictCode == DictCodeHiveTypeMap {
+			typeMapItems = append(typeMapItems, it)
+			continue
+		}
+		if err := dst.UpsertSysItem(ctx, &it); err != nil {
 			return count, err
 		}
 		count++
 	}
-	return count, rows.Err()
+	if err := rows.Err(); err != nil {
+		return count, err
+	}
+	// Replace dict 2011 atomically when the source carries its own mapping set so
+	// mappings deliberately deleted in addax-admin are not resurrected by defaults.
+	if len(typeMapItems) > 0 {
+		if err := dst.replaceSysItemsForDict(ctx, DictCodeHiveTypeMap, typeMapItems); err != nil {
+			return count, err
+		}
+		count += int64(len(typeMapItems))
+	}
+	return count, nil
 }
 
 func migrateSources(ctx context.Context, srcDB *sql.DB, dst *sqlStore, cipher *AdminSecretCipher, report *AdminMigrateReport, nowMs int64) (int64, error) {

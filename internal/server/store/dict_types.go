@@ -50,11 +50,10 @@ const (
 
 // SysDict is a dictionary header (aligned with addax-admin sys_dict).
 type SysDict struct {
-	Code           int    `json:"code"`
-	Name           string `json:"name"`
-	Classification string `json:"classification,omitempty"`
-	Remark         string `json:"remark,omitempty"`
-	UpdatedAt      int64  `json:"updatedAt"`
+	Code      int    `json:"code"`
+	Name      string `json:"name"`
+	Remark    string `json:"remark,omitempty"`
+	UpdatedAt int64  `json:"updatedAt"`
 }
 
 // SysItem is a single entry inside a dictionary (aligned with addax-admin sys_item).

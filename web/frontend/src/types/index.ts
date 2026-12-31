@@ -655,7 +655,6 @@ export interface DayCutStatus {
 export interface SysDict {
   code: number;
   name: string;
-  classification?: string;
   remark?: string;
   updatedAt: number;
 }

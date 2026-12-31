@@ -118,7 +118,6 @@ func (s *sqlStore) migrateDict() error {
 		`CREATE TABLE IF NOT EXISTS sys_dicts (
 			code INTEGER PRIMARY KEY,
 			name TEXT NOT NULL,
-			classification TEXT NOT NULL DEFAULT '',
 			remark TEXT NOT NULL DEFAULT '',
 			updated_at BIGINT NOT NULL
 		);`,
@@ -186,14 +185,14 @@ func (s *sqlStore) backfillLegacyDicts() error {
 	ctx := context.Background()
 
 	if ok, err := s.hasTable("legacy_sys_dict"); err == nil && ok {
-		rows, err := s.db.Query(`SELECT code, name, classification, remark FROM legacy_sys_dict`)
+		rows, err := s.db.Query(`SELECT code, name, remark FROM legacy_sys_dict`)
 		if err != nil {
 			return err
 		}
 		var dicts []SysDict
 		for rows.Next() {
-			var codeStr, name, cls, remark sql.NullString
-			if err := rows.Scan(&codeStr, &name, &cls, &remark); err != nil {
+			var codeStr, name, remark sql.NullString
+			if err := rows.Scan(&codeStr, &name, &remark); err != nil {
 				_ = rows.Close()
 				return err
 			}
@@ -202,16 +201,15 @@ func (s *sqlStore) backfillLegacyDicts() error {
 				continue
 			}
 			dicts = append(dicts, SysDict{
-				Code:           code,
-				Name:           name.String,
-				Classification: cls.String,
-				Remark:         remark.String,
-				UpdatedAt:      now,
+				Code:      code,
+				Name:      name.String,
+				Remark:    remark.String,
+				UpdatedAt: now,
 			})
 		}
 		_ = rows.Close()
 		for i := range dicts {
-			if err := s.insertSysDictIfAbsent(ctx, &dicts[i]); err != nil {
+			if _, err := s.insertSysDictIfAbsent(ctx, &dicts[i]); err != nil {
 				return err
 			}
 		}
@@ -256,16 +254,21 @@ func (s *sqlStore) seedDefaultDicts() error {
 	ctx := context.Background()
 
 	defaultDicts := []SysDict{
-		{Code: DictCodeSystemConfig, Name: "系统配置项开关", Classification: "", Remark: "系统常用配置项开关", UpdatedAt: now},
-		{Code: DictCodeTradeDay, Name: "交易日表", Classification: "FR", Remark: "交易日历日期集合（yyyyMMdd）", UpdatedAt: now},
-		{Code: DictCodeWorkDay, Name: "工作日历", Classification: "FR", Remark: "工作日（含调休）日期集合（yyyyMMdd）", UpdatedAt: now},
-		{Code: DictCodeHiveTypeMap, Name: "ODS采集类型映射", Classification: "FR", Remark: "源表字段类型映射至目标端", UpdatedAt: now},
-		{Code: DictCodeJobTemplate, Name: "JOB模板", Classification: "AT", Remark: "JSON 主模板，与 5001 关联", UpdatedAt: now},
-		{Code: DictCodePluginMod, Name: "JOB模板子模块", Classification: "AT", Remark: "实际读写数据库的 JSON 模块", UpdatedAt: now},
+		{Code: DictCodeSystemConfig, Name: "系统配置项开关", Remark: "系统常用配置项开关", UpdatedAt: now},
+		{Code: DictCodeTradeDay, Name: "交易日表", Remark: "交易日历日期集合（yyyyMMdd）", UpdatedAt: now},
+		{Code: DictCodeWorkDay, Name: "工作日历", Remark: "工作日（含调休）日期集合（yyyyMMdd）", UpdatedAt: now},
+		{Code: DictCodeHiveTypeMap, Name: "ODS采集类型映射", Remark: "源表字段类型映射至目标端", UpdatedAt: now},
+		{Code: DictCodeJobTemplate, Name: "JOB模板", Remark: "JSON 主模板，与 5001 关联", UpdatedAt: now},
+		{Code: DictCodePluginMod, Name: "JOB模板子模块", Remark: "实际读写数据库的 JSON 模块", UpdatedAt: now},
 	}
+	seedTypeMappings := false
 	for i := range defaultDicts {
-		if err := s.insertSysDictIfAbsent(ctx, &defaultDicts[i]); err != nil {
+		inserted, err := s.insertSysDictIfAbsent(ctx, &defaultDicts[i])
+		if err != nil {
 			return err
+		}
+		if defaultDicts[i].Code == DictCodeHiveTypeMap && inserted {
+			seedTypeMappings = true
 		}
 	}
 
@@ -286,25 +289,96 @@ func (s *sqlStore) seedDefaultDicts() error {
 			return err
 		}
 	}
+
+	// Seed default HDFS/Hive type mappings (dict 2011, aligned with addax-admin
+	// V0002) only when creating the 2011 dictionary header for the first time,
+	// so user deletions are never resurrected on subsequent restarts.
+	if seedTypeMappings {
+		for _, tm := range defaultHiveTypeMappings(now) {
+			item := tm
+			if _, err := s.InsertSysItemIfAbsent(ctx, &item); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
-func (s *sqlStore) insertSysDictIfAbsent(ctx context.Context, dict *SysDict) error {
+func defaultHiveTypeMappings(now int64) []SysItem {
+	rows := []struct{ src, dst, remark string }{
+		{"bigint", "bigint", "数值型"},
+		{"bigint unsigned", "bigint", "无符号整数"},
+		{"bit", "boolean", "sqlserver的布尔型，jdbc连接时返回的true/false"},
+		{"blob", "string", "字符类型"},
+		{"char", "string", "字符类型"},
+		{"character", "string", "字符类型"},
+		{"clob", "string", "字符类型"},
+		{"date", "string", "日期时间型"},
+		{"datetime", "string", "日期时间型"},
+		{"decimal", "decimal", "数值型"},
+		{"double", "double", "数值型"},
+		{"float", "float", "数值型"},
+		{"image", "binary", "二进制类型"},
+		{"int", "bigint", "数值型"},
+		{"int unsigned", "int", "无符号整型"},
+		{"integer", "bigint", "数值型"},
+		{"long", "string", "字符类型"},
+		{"longtext", "string", "字符类型"},
+		{"mediumint unsigned", "int", "无符号整型"},
+		{"money", "decimal(19,4)", "sqlserver的金额类型"},
+		{"nchar", "string", "字符类型"},
+		{"ntext", "string", "字符类型"},
+		{"number", "decimal", "数值型"},
+		{"numeric", "decimal", "数值型"},
+		{"nvarchar", "string", "字符类型"},
+		{"nvarchar2", "string", "字符类型"},
+		{"raw", "string", "字符类型"},
+		{"rowid", "string", "字符类型"},
+		{"smalldatetime", "string", "日期时间型"},
+		{"smallint", "int", "mysql的SMALLINT"},
+		{"smallint unsigned", "int", "无符号整型"},
+		{"string", "string", "字符类型"},
+		{"text", "string", "字符类型"},
+		{"time", "string", "字符类型"},
+		{"timestamp", "string", "日期时间型"},
+		{"tinyint", "int", "mysql的TINYINT"},
+		{"tinyint unsigned", "int", "无符号整型"},
+		{"varchar", "string", "字符类型"},
+		{"varchar2", "string", "字符类型"},
+	}
+	out := make([]SysItem, len(rows))
+	for i, r := range rows {
+		out[i] = SysItem{
+			DictCode:  DictCodeHiveTypeMap,
+			ItemKey:   r.src,
+			ItemValue: r.dst,
+			Remark:    r.remark,
+			UpdatedAt: now,
+		}
+	}
+	return out
+}
+
+func (s *sqlStore) insertSysDictIfAbsent(ctx context.Context, dict *SysDict) (bool, error) {
 	var q string
 	if s.dialect == dialectPostgres {
-		q = `INSERT INTO sys_dicts (code, name, classification, remark, updated_at)
-			 VALUES ($1, $2, $3, $4, $5) ON CONFLICT (code) DO NOTHING`
+		q = `INSERT INTO sys_dicts (code, name, remark, updated_at)
+			 VALUES ($1, $2, $3, $4) ON CONFLICT (code) DO NOTHING`
 	} else {
-		q = `INSERT OR IGNORE INTO sys_dicts (code, name, classification, remark, updated_at)
-			 VALUES (?, ?, ?, ?, ?)`
+		q = `INSERT OR IGNORE INTO sys_dicts (code, name, remark, updated_at)
+			 VALUES (?, ?, ?, ?)`
 	}
-	_, err := s.db.ExecContext(ctx, q, dict.Code, dict.Name, dict.Classification, dict.Remark, dict.UpdatedAt)
-	return err
+	res, err := s.db.ExecContext(ctx, q, dict.Code, dict.Name, dict.Remark, dict.UpdatedAt)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 func (s *sqlStore) ListSysDicts(ctx context.Context) ([]SysDict, error) {
 	rows, err := s.db.QueryContext(ctx, s.rebind(
-		`SELECT code, name, classification, remark, updated_at FROM sys_dicts ORDER BY code ASC`,
+		`SELECT code, name, remark, updated_at FROM sys_dicts ORDER BY code ASC`,
 	))
 	if err != nil {
 		return nil, err
@@ -313,7 +387,7 @@ func (s *sqlStore) ListSysDicts(ctx context.Context) ([]SysDict, error) {
 	out := make([]SysDict, 0)
 	for rows.Next() {
 		var d SysDict
-		if err := rows.Scan(&d.Code, &d.Name, &d.Classification, &d.Remark, &d.UpdatedAt); err != nil {
+		if err := rows.Scan(&d.Code, &d.Name, &d.Remark, &d.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, d)
@@ -326,15 +400,44 @@ func (s *sqlStore) UpsertSysDict(ctx context.Context, dict *SysDict) error {
 		dict.UpdatedAt = time.Now().UnixMilli()
 	}
 	_, err := s.db.ExecContext(ctx, s.rebind(
-		`INSERT INTO sys_dicts (code, name, classification, remark, updated_at)
-		 VALUES (?, ?, ?, ?, ?)
+		`INSERT INTO sys_dicts (code, name, remark, updated_at)
+		 VALUES (?, ?, ?, ?)
 		 ON CONFLICT (code) DO UPDATE SET
 		   name = excluded.name,
-		   classification = excluded.classification,
 		   remark = excluded.remark,
 		   updated_at = excluded.updated_at`,
-	), dict.Code, dict.Name, dict.Classification, dict.Remark, dict.UpdatedAt)
+	), dict.Code, dict.Name, dict.Remark, dict.UpdatedAt)
 	return err
+}
+
+func (s *sqlStore) replaceSysItemsForDict(ctx context.Context, dictCode int, items []SysItem) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM sys_items WHERE dict_code = ?`), dictCode); err != nil {
+		return err
+	}
+	insertSQL := s.rebind(`
+		INSERT INTO sys_items (dict_code, item_key, item_value, remark, updated_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT (dict_code, item_key) DO UPDATE SET
+		  item_value = excluded.item_value,
+		  remark = excluded.remark,
+		  updated_at = excluded.updated_at
+	`)
+	for i := range items {
+		it := &items[i]
+		ts := it.UpdatedAt
+		if ts == 0 {
+			ts = time.Now().UnixMilli()
+		}
+		if _, err := tx.ExecContext(ctx, insertSQL, dictCode, it.ItemKey, it.ItemValue, it.Remark, ts); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *sqlStore) ListSysItems(ctx context.Context, dictCode int) ([]SysItem, error) {
