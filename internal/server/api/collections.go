@@ -98,6 +98,7 @@ func (s *Server) handleCollectableTables(w http.ResponseWriter, r *http.Request)
 	reqTargetID := strings.TrimSpace(req.TargetID)
 	reqTargetSchema := strings.TrimSpace(req.TargetSchema)
 
+	start := time.Now()
 	res := s.scheduler.Inspect(r.Context(), workerproto.InspectRequestPayload{
 		Action:     "tables",
 		Plugin:     src.Plugin,
@@ -106,6 +107,8 @@ func (s *Server) handleCollectableTables(w http.ResponseWriter, r *http.Request)
 		TimeoutSec: req.TimeoutSec,
 	}, src.WorkerLabels)
 	if !res.OK {
+		s.logf("WARN: collectable-tables inspect failed: source=%s(%s) schema=%s dur=%s err=%s",
+			src.Name, src.Plugin, reqSchema, time.Since(start).Round(time.Millisecond), res.Error)
 		writeError(w, http.StatusBadRequest, res.Error)
 		return
 	}
@@ -114,13 +117,18 @@ func (s *Server) handleCollectableTables(w http.ResponseWriter, r *http.Request)
 		Tables []spi.TableBrief `json:"tables"`
 	}
 	if err := json.Unmarshal(res.Data, &inspectOut); err != nil {
+		s.logf("ERROR: collectable-tables decode failed: source=%s(%s) schema=%s err=%v", src.Name, src.Plugin, reqSchema, err)
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("decode inspect tables: %v", err))
 		return
 	}
 
 	var dst *store.DataSource
 	if reqTargetID != "" {
-		dst, _ = s.store.GetDataSource(r.Context(), reqTargetID)
+		var dstErr error
+		dst, dstErr = s.store.GetDataSource(r.Context(), reqTargetID)
+		if dstErr != nil && !errors.Is(dstErr, store.ErrNotFound) {
+			s.logf("WARN: collectable-tables target lookup failed: targetId=%s err=%v", reqTargetID, dstErr)
+		}
 	}
 
 	var existing []store.Collection
@@ -159,6 +167,7 @@ func (s *Server) handleCollectableTables(w http.ResponseWriter, r *http.Request)
 	}
 
 	out := make([]collectableTableView, 0, len(inspectOut.Tables))
+	var approxRowsCount, collectedCount, retiredCount int
 	for _, tbl := range inspectOut.Tables {
 		item := collectableTableView{
 			Name:           tbl.Name,
@@ -167,6 +176,9 @@ func (s *Server) handleCollectableTables(w http.ResponseWriter, r *http.Request)
 			ApproxRowCount: tbl.ApproxRowCount,
 			State:          "AVAILABLE",
 		}
+		if tbl.ApproxRowCount != nil {
+			approxRowsCount++
+		}
 		if col, ok := byTable[tbl.Name]; ok {
 			item.CollectionID = col.ID
 			item.Paused = col.Paused
@@ -174,12 +186,18 @@ func (s *Server) handleCollectableTables(w http.ResponseWriter, r *http.Request)
 			item.RetiredBy = col.RetiredBy
 			if col.RetiredAt > 0 {
 				item.State = "RETIRED"
+				retiredCount++
 			} else {
 				item.State = "COLLECTED"
+				collectedCount++
 			}
 		}
 		out = append(out, item)
 	}
+
+	s.logf("INFO: collectable-tables: source=%s(%s) schema=%s targetId=%s targetSchema=%s total=%d approxRows=%d collected=%d retired=%d dur=%s",
+		src.Name, src.Plugin, reqSchema, reqTargetID, reqTargetSchema,
+		len(out), approxRowsCount, collectedCount, retiredCount, time.Since(start).Round(time.Millisecond))
 
 	writeJSON(w, http.StatusOK, map[string]any{"tables": out})
 }

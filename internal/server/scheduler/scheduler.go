@@ -715,6 +715,7 @@ func (s *Scheduler) Inspect(ctx context.Context, req workerproto.InspectRequestP
 
 	wc, err := s.selectWorker(workerLabels, false)
 	if err != nil {
+		s.logger.Printf("WARN: inspect worker selection failed: action=%s plugin=%s labels=%v err=%v", req.Action, req.Plugin, workerLabels, err)
 		return workerproto.InspectResultPayload{
 			RequestID: req.RequestID,
 			OK:        false,

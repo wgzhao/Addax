@@ -498,8 +498,10 @@ func (s *Server) describeTable(ctx context.Context, ds *store.DataSource, schema
 	}
 	plugin, param, err := s.resolveTargetInspect(ds, "describe")
 	if err != nil {
+		s.logf("WARN: describeTable resolve failed: ds=%s(%s) schema=%s table=%s err=%v", ds.Name, ds.Plugin, schema, table, err)
 		return nil, err
 	}
+	start := time.Now()
 	res := s.scheduler.Inspect(ctx, workerproto.InspectRequestPayload{
 		Action: "describe",
 		Plugin: plugin,
@@ -508,10 +510,20 @@ func (s *Server) describeTable(ctx context.Context, ds *store.DataSource, schema
 		Table:  strings.TrimSpace(table),
 	}, ds.WorkerLabels)
 	if !res.OK {
+		lower := strings.ToLower(res.Error)
+		if strings.Contains(lower, "not found") || strings.Contains(lower, "doesn't exist") || strings.Contains(lower, "does not exist") {
+			s.logf("INFO: describeTable missing: ds=%s(%s->%s) schema=%s table=%s dur=%s err=%s",
+				ds.Name, ds.Plugin, plugin, schema, table, time.Since(start).Round(time.Millisecond), res.Error)
+		} else {
+			s.logf("WARN: describeTable failed: ds=%s(%s->%s) schema=%s table=%s dur=%s err=%s",
+				ds.Name, ds.Plugin, plugin, schema, table, time.Since(start).Round(time.Millisecond), res.Error)
+		}
 		return nil, errors.New(res.Error)
 	}
 	var meta spi.TableMetadata
 	if err := json.Unmarshal(res.Data, &meta); err != nil {
+		s.logf("WARN: describeTable decode failed: ds=%s(%s->%s) schema=%s table=%s err=%v",
+			ds.Name, ds.Plugin, plugin, schema, table, err)
 		return nil, fmt.Errorf("decode table metadata: %w", err)
 	}
 	return &meta, nil
