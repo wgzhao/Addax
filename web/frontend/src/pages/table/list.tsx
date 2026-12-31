@@ -230,6 +230,10 @@ export function TableListPage() {
   );
   const sourceNameMap = useMemo(() => new Map(readerOptions.map(o => [o.value, o.label])), [readerOptions]);
   const targetNameMap = useMemo(() => new Map(targetOptions.map(o => [o.value, o.label])), [targetOptions]);
+  const defaultTargetIds = useMemo(
+    () => new Set(sources.filter(d => d.kind === 'writer' && d.isDefault).map(d => d.id)),
+    [sources]
+  );
 
   const listParams = useMemo(
     () => ({
@@ -666,24 +670,25 @@ export function TableListPage() {
       },
       {
         id: 'targetTable',
-        header: '目标端 / 目标表',
+        header: '目标表',
         enableSorting: true,
         cell: ({ row }) => {
           const c = row.original;
           const fullTarget = fmtRoute(c.targetSchema, c.targetTable);
+          const isDefaultTarget = Boolean(c.targetId && defaultTargetIds.has(c.targetId));
+          const targetLabel = c.targetName || c.targetId || '未绑定';
+          const targetTitle = c.targetFamily ? `${targetLabel} (${c.targetFamily})` : targetLabel;
           return (
             <div className="min-w-0 space-y-0.5">
-              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                {c.targetFamily && (
-                  <Badge variant="outline" className="px-1.5 py-0 text-[10px] font-normal">
-                    {c.targetFamily}
-                  </Badge>
-                )}
-                <span className="truncate" title={c.targetName || c.targetId || '未绑定'}>
-                  {c.targetName || c.targetId || '未绑定'}
-                </span>
-              </div>
-              <div className="truncate font-mono text-xs" title={fullTarget}>
+              {!isDefaultTarget && (
+                <div className="truncate text-xs text-muted-foreground" title={targetTitle}>
+                  {targetLabel}
+                </div>
+              )}
+              <div
+                className="truncate font-mono text-xs"
+                title={isDefaultTarget ? `${targetTitle} · ${fullTarget}` : fullTarget}
+              >
                 {c.targetSchema ? (
                   <>
                     <span className="text-muted-foreground">{c.targetSchema}.</span>
@@ -887,7 +892,7 @@ export function TableListPage() {
     });
 
     return cols;
-  }, [hasOperateSources, canOperateSource, hiddenCols, groupStartIds, refreshingIds, dayCutStatus, sources]);
+  }, [hasOperateSources, canOperateSource, hiddenCols, groupStartIds, refreshingIds, dayCutStatus, sources, defaultTargetIds]);
 
   const emptyContent = (
     <div className="flex flex-col items-center gap-2 py-4">
