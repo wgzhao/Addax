@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { ArrowLeft, Database, Play, Plus, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
+import { ArrowLeft, BookOpen, Database, Play, Plus, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { ConfirmDialog } from '@/components/common/confirm-dialog';
 import { PageHeader } from '@/components/common/page-header';
 import { CollectionStatusBadge, StatusBadge } from '@/components/common/status-badge';
+import { VariableHelpDialog } from '@/components/common/variable-help-dialog';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -59,6 +60,7 @@ export function TableDetailPage() {
   const [runOpen, setRunOpen] = useState(false);
   const [runBizDate, setRunBizDate] = useState('');
   const [running, setRunning] = useState(false);
+  const [varHelpOpen, setVarHelpOpen] = useState(false);
 
   // Basic form state
   const [name, setName] = useState('');
@@ -392,7 +394,22 @@ export function TableDetailPage() {
                       <option value="TRADE_DAY">交易日</option>
                     </NativeSelect>
                   </div>
-                  <div className="space-y-1.5 sm:col-span-8"><Label>过滤条件 (WHERE)</Label><Input className="font-mono" value={filter} disabled={!canOperate} onChange={e => setFilter(e.target.value)} /></div>
+                  <div className="space-y-1.5 sm:col-span-8">
+                    <div className="flex items-center justify-between gap-2">
+                      <Label>过滤条件 (WHERE)</Label>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-auto px-1.5 py-0.5 text-xs text-muted-foreground hover:text-foreground"
+                        onClick={() => setVarHelpOpen(true)}
+                      >
+                        <BookOpen className="size-3.5" />
+                        变量与过滤帮助
+                      </Button>
+                    </div>
+                    <Input className="font-mono" value={filter} disabled={!canOperate} onChange={e => setFilter(e.target.value)} placeholder="例如: status = 1 或 __max__id" />
+                  </div>
                   <div className="space-y-1.5 sm:col-span-4"><Label>Worker 标签覆盖</Label><Input className="font-mono" value={workerLabelsText} disabled={!canOperate} onChange={e => setWorkerLabelsText(e.target.value)} placeholder="k=v, k2=v2" /></div>
                   <div className="space-y-1.5 sm:col-span-12"><Label>备注说明</Label><Input value={description} disabled={!canOperate} onChange={e => setDescription(e.target.value)} /></div>
                   <div className="space-y-1.5 sm:col-span-4"><Label>targetOptions (JSON)</Label><Textarea rows={4} className="font-mono text-xs" value={targetOptionsText} disabled={!canOperate} onChange={e => setTargetOptionsText(e.target.value)} /></div>
@@ -699,6 +716,8 @@ export function TableDetailPage() {
         loading={applyingDDL}
         onConfirm={applyDDL}
       />
+
+      <VariableHelpDialog open={varHelpOpen} onOpenChange={setVarHelpOpen} />
     </div>
   );
 }

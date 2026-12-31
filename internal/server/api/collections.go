@@ -529,18 +529,23 @@ func (s *Server) handlePreviewCollectionJob(w http.ResponseWriter, r *http.Reque
 	} else {
 		rdc = s.scheduler.Calendar().ContextForRunWithCtx(r.Context(), bizDate)
 	}
-	jobCfg, defSnap, err := scheduler.RenderCollectionJobWithContext(col, src, dst, mappings, partitions, store.TriggerManual, rdc, s.scheduler.Calendar().NowInLocation(r.Context(), now), nil)
+	renderOpts := s.scheduler.LookupIncrementalRenderOptions(r.Context(), col, dst, mappings, partitions, store.TriggerManual, bizDate, nil)
+	jobCfg, defSnap, err := scheduler.RenderCollectionJobWithOptions(col, src, dst, mappings, partitions, store.TriggerManual, rdc, s.scheduler.Calendar().NowInLocation(r.Context(), now), nil, renderOpts)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"collectionId":       col.ID,
 		"bizDate":            bizDate,
 		"dateContext":        rdc,
 		"jobConfig":          jobCfg,
 		"definitionSnapshot": defSnap,
-	})
+	}
+	if renderOpts.IncrementalWarning != "" {
+		resp["incrementalWarning"] = renderOpts.IncrementalWarning
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleRunCollection(w http.ResponseWriter, r *http.Request) {

@@ -1,0 +1,261 @@
+package scheduler
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/wgzhao/addax/internal/server/store"
+)
+
+func TestIsIncrementalFilterAndColumn(t *testing.T) {
+	cases := []struct {
+		in      string
+		wantInc bool
+		wantCol string
+	}{
+		{"__max__id", true, "id"},
+		{"  __max__update_time  ", true, "update_time"},
+		{"__max__", true, ""},
+		{"id > 10", false, ""},
+		{"1=1 AND __max__id", false, ""},
+		{"", false, ""},
+	}
+	for _, tc := range cases {
+		if got := IsIncrementalFilter(tc.in); got != tc.wantInc {
+			t.Errorf("IsIncrementalFilter(%q) = %v, want %v", tc.in, got, tc.wantInc)
+		}
+		if got := IncrementalColumn(tc.in); got != tc.wantCol {
+			t.Errorf("IncrementalColumn(%q) = %q, want %q", tc.in, got, tc.wantCol)
+		}
+	}
+}
+
+func TestDefaultFilterForPlugin(t *testing.T) {
+	if got := DefaultFilterForPlugin("mysqlreader"); got != "1=1" {
+		t.Fatalf("mysqlreader default filter = %q, want 1=1", got)
+	}
+	if got := DefaultFilterForPlugin("mongodbreader"); got != "{}" {
+		t.Fatalf("mongodbreader default filter = %q, want {}", got)
+	}
+	if got := DefaultFilterForPlugin("elasticsearchreader"); got != `{"match_all":{}}` {
+		t.Fatalf("elasticsearchreader default filter = %q, want match_all", got)
+	}
+	if got := DefaultFilterForPlugin("esreader"); got != `{"match_all":{}}` {
+		t.Fatalf("esreader default filter = %q, want match_all", got)
+	}
+}
+
+func TestFormatIncrementalPredicate(t *testing.T) {
+	// MySQL numeric & string
+	got, err := FormatIncrementalPredicate("mysqlreader", []store.ColumnMapping{
+		{SourceColumn: "id", SourceType: "bigint", SourceActive: true},
+	}, "id", int64(123456))
+	if err != nil {
+		t.Fatalf("mysql numeric err: %v", err)
+	}
+	if got != "`id` > 123456" {
+		t.Fatalf("mysql numeric got %q, want `id` > 123456", got)
+	}
+
+	got, err = FormatIncrementalPredicate("postgresqlreader", nil, "updated_at", "2026-12-30 12:00:00")
+	if err != nil {
+		t.Fatalf("pg string err: %v", err)
+	}
+	if got != "updated_at > '2026-12-30 12:00:00'" {
+		t.Fatalf("pg string got %q", got)
+	}
+
+	got, err = FormatIncrementalPredicate("sqlserverreader", nil, "seq", "42")
+	if err != nil {
+		t.Fatalf("sqlserver numeric err: %v", err)
+	}
+	if got != "[seq] > 42" {
+		t.Fatalf("sqlserver numeric got %q, want [seq] > 42", got)
+	}
+
+	// MongoDB Extended JSON preserving BSON types
+	got, err = FormatIncrementalPredicate("mongodbreader", []store.ColumnMapping{
+		{SourceColumn: "id", SourceType: "bigint", SourceActive: true},
+	}, "id", int64(9001))
+	if err != nil {
+		t.Fatalf("mongo bigint err: %v", err)
+	}
+	if got != `{"id":{"$gt":{"$numberLong":"9001"}}}` {
+		t.Fatalf("mongo bigint got %q", got)
+	}
+
+	_, err = FormatIncrementalPredicate("mongodbreader", []store.ColumnMapping{
+		{SourceColumn: "payload", SourceType: "binary", SourceActive: true},
+	}, "payload", "abc")
+	if err == nil {
+		t.Fatalf("expected error for unsupported MongoDB binary type")
+	}
+
+	// Elasticsearch Query DSL
+	got, err = FormatIncrementalPredicate("elasticsearchreader", []store.ColumnMapping{
+		{SourceColumn: "id", SourceType: "int", SourceActive: true},
+	}, "id", "77")
+	if err != nil {
+		t.Fatalf("es int err: %v", err)
+	}
+	if got != `{"range":{"id":{"gt":77}}}` {
+		t.Fatalf("es int got %q", got)
+	}
+
+	_, err = FormatIncrementalPredicate("esreader", []store.ColumnMapping{
+		{SourceColumn: "blob", SourceType: "binary", SourceActive: true},
+	}, "blob", "xyz")
+	if err == nil {
+		t.Fatalf("expected error for unsupported ES binary type")
+	}
+}
+
+func TestRenderCollectionJobWithOptions_IncrementalMySQL(t *testing.T) {
+	col := &store.Collection{
+		ID:           "col-1",
+		Name:         "crm_customer",
+		SourceID:     "src-1",
+		SourceSchema: "db_scrm",
+		SourceTable:  "crm_customer",
+		TargetID:     "dst-1",
+		TargetSchema: "ods",
+		TargetTable:  "crm_customer",
+		Filter:       "__max__id",
+	}
+	src := &store.DataSource{
+		ID:     "src-1",
+		Name:   "mysql",
+		Plugin: "mysqlreader",
+		Config: json.RawMessage(`{"connection":[{"jdbcUrl":["jdbc:mysql://localhost:3306/db_scrm"],"table":["crm_customer"]}]}`),
+	}
+	mappings := []store.ColumnMapping{
+		{OrdinalNo: 1, SourceColumn: "id", TargetColumn: "id", SourceType: "bigint", TargetType: "bigint", SourceActive: true},
+	}
+	rdc := RunDateContext{Effective: "2026-12-30", Natural: "2026-12-30", Work: "2026-12-30", Trade: "2026-12-30"}
+	now := time.Date(2026, 12, 31, 9, 0, 0, 0, time.Local)
+
+	// Resolved max value
+	jobBytes, snapBytes, err := RenderCollectionJobWithOptions(col, src, nil, mappings, nil, "manual", rdc, now, nil, RenderOptions{
+		MaxValue:    int64(500),
+		HasMaxValue: true,
+	})
+	if err != nil {
+		t.Fatalf("render resolved err: %v", err)
+	}
+	var job struct {
+		Job struct {
+			Content []struct {
+				Reader struct {
+					Parameter map[string]any `json:"parameter"`
+				} `json:"reader"`
+			} `json:"content"`
+		} `json:"job"`
+	}
+	if err := json.Unmarshal(jobBytes, &job); err != nil {
+		t.Fatalf("unmarshal job: %v", err)
+	}
+	if where, _ := job.Job.Content[0].Reader.Parameter["where"].(string); where != "`id` > 500" {
+		t.Fatalf("resolved where = %q, want `id` > 500", where)
+	}
+	var snap CollectionRuntimeSnapshot
+	if err := json.Unmarshal(snapBytes, &snap); err != nil {
+		t.Fatalf("unmarshal snap: %v", err)
+	}
+	if snap.IncrementalFilter != "__max__id" || snap.IncrementalColumn != "id" || snap.IncrementalResolved != "`id` > 500" || snap.IncrementalFallback {
+		t.Fatalf("unexpected snap incremental fields: %+v", snap)
+	}
+
+	// Fallback when target max value cannot be read
+	jobBytes, snapBytes, err = RenderCollectionJobWithOptions(col, src, nil, mappings, nil, "manual", rdc, now, nil, RenderOptions{
+		MaxValueFallback:   true,
+		IncrementalWarning: "target unavailable",
+	})
+	if err != nil {
+		t.Fatalf("render fallback err: %v", err)
+	}
+	if err := json.Unmarshal(jobBytes, &job); err != nil {
+		t.Fatalf("unmarshal fallback job: %v", err)
+	}
+	if where, _ := job.Job.Content[0].Reader.Parameter["where"].(string); where != "1=1" {
+		t.Fatalf("fallback where = %q, want 1=1", where)
+	}
+	if err := json.Unmarshal(snapBytes, &snap); err != nil {
+		t.Fatalf("unmarshal fallback snap: %v", err)
+	}
+	if !snap.IncrementalFallback || !strings.Contains(snap.IncrementalWarning, "target unavailable") {
+		t.Fatalf("unexpected fallback snap: %+v", snap)
+	}
+}
+
+func TestRenderCollectionJobWithOptions_IncrementalMongoAndES(t *testing.T) {
+	rdc := RunDateContext{Effective: "2026-12-30", Natural: "2026-12-30", Work: "2026-12-30", Trade: "2026-12-30"}
+	now := time.Date(2026, 12, 31, 9, 0, 0, 0, time.Local)
+	mappings := []store.ColumnMapping{
+		{OrdinalNo: 1, SourceColumn: "id", TargetColumn: "id", SourceType: "bigint", TargetType: "bigint", SourceActive: true},
+	}
+
+	// MongoDB writes to reader.parameter.query
+	mongoCol := &store.Collection{
+		ID: "col-m", Name: "orders", SourceID: "src-m", SourceSchema: "shop", SourceTable: "orders", Filter: "__max__id",
+	}
+	mongoSrc := &store.DataSource{
+		ID: "src-m", Plugin: "mongodbreader",
+		Config: json.RawMessage(`{"address":["localhost:27017"],"database":"shop","collection":"orders"}`),
+	}
+	jobBytes, _, err := RenderCollectionJobWithOptions(mongoCol, mongoSrc, nil, mappings, nil, "manual", rdc, now, nil, RenderOptions{
+		MaxValue:    int64(100),
+		HasMaxValue: true,
+	})
+	if err != nil {
+		t.Fatalf("mongo render err: %v", err)
+	}
+	var job struct {
+		Job struct {
+			Content []struct {
+				Reader struct {
+					Parameter map[string]any `json:"parameter"`
+				} `json:"reader"`
+			} `json:"content"`
+		} `json:"job"`
+	}
+	if err := json.Unmarshal(jobBytes, &job); err != nil {
+		t.Fatalf("unmarshal mongo job: %v", err)
+	}
+	param := job.Job.Content[0].Reader.Parameter
+	if q, _ := param["query"].(string); q != `{"id":{"$gt":{"$numberLong":"100"}}}` {
+		t.Fatalf("mongo query = %q", q)
+	}
+	if _, hasWhere := param["where"]; hasWhere {
+		t.Fatalf("mongo reader should not set where")
+	}
+
+	// Elasticsearch writes to reader.parameter.search[0].query
+	esCol := &store.Collection{
+		ID: "col-e", Name: "events", SourceID: "src-e", SourceTable: "events", Filter: "__max__id",
+	}
+	esSrc := &store.DataSource{
+		ID: "src-e", Plugin: "elasticsearchreader",
+		Config: json.RawMessage(`{"endpoint":"http://localhost:9200","index":"events","search":[{}]}`),
+	}
+	jobBytes, _, err = RenderCollectionJobWithOptions(esCol, esSrc, nil, mappings, nil, "manual", rdc, now, nil, RenderOptions{
+		MaxValue:    int64(250),
+		HasMaxValue: true,
+	})
+	if err != nil {
+		t.Fatalf("es render err: %v", err)
+	}
+	if err := json.Unmarshal(jobBytes, &job); err != nil {
+		t.Fatalf("unmarshal es job: %v", err)
+	}
+	esParam := job.Job.Content[0].Reader.Parameter
+	searchArr, ok := esParam["search"].([]any)
+	if !ok || len(searchArr) == 0 {
+		t.Fatalf("es search array missing: %#v", esParam)
+	}
+	s0, _ := searchArr[0].(map[string]any)
+	if q, _ := s0["query"].(string); q != `{"range":{"id":{"gt":250}}}` {
+		t.Fatalf("es search[0].query = %q", q)
+	}
+}
