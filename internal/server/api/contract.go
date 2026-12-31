@@ -407,14 +407,46 @@ func ValidateTargetContract(
 		}
 	}
 
+	// Validate target-specific options (HDFS partitionCreationMode, Doris options).
+	isHiveContract := strings.EqualFold(targetDialect, "hive") || strings.EqualFold(targetFamily, store.TargetFamilyHDFS)
+	if isHiveContract {
+		if _, err := store.ParseHDFSTableOptions(col.TargetOptions); err != nil {
+			report.Findings = append(report.Findings, ContractFinding{
+				Severity: "ERROR",
+				Code:     "INVALID_HDFS_OPTIONS",
+				Message:  err.Error(),
+			})
+		}
+	}
+	if strings.EqualFold(targetDialect, "doris") {
+		if dorisOpts, err := store.ParseDorisTableOptions(col.TargetOptions); err != nil {
+			report.Findings = append(report.Findings, ContractFinding{
+				Severity: "ERROR",
+				Code:     "INVALID_DORIS_OPTIONS",
+				Message:  err.Error(),
+			})
+		} else if dorisOpts.KeyModel == store.DorisKeyModelAggregate {
+			report.Findings = append(report.Findings, ContractFinding{
+				Severity: "ERROR",
+				Code:     "UNSUPPORTED_DORIS_KEY_MODEL",
+				Message:  "Doris AGGREGATE key model is not supported for managed DDL (aggregate functions required)",
+			})
+		}
+	}
+
 	// Flag unmapped NOT NULL target columns that may reject writes.
 	partSet := make(map[string]bool, len(partitions))
 	for _, p := range partitions {
 		partSet[strings.ToLower(strings.TrimSpace(p.PartitionName))] = true
 	}
+	bizDateColKey := ""
+	if !isHiveContract {
+		rdbmsOpts := store.ParseRDBMSTableOptions(col.TargetOptions)
+		bizDateColKey = strings.ToLower(strings.TrimSpace(rdbmsOpts.BusinessDateColumn))
+	}
 	for _, tc := range targetMeta.Columns {
 		key := strings.ToLower(strings.TrimSpace(tc.Name))
-		if mappedTargets[key] || partSet[key] {
+		if mappedTargets[key] || partSet[key] || (bizDateColKey != "" && key == bizDateColKey) {
 			continue
 		}
 		if !tc.Nullable && !tc.PrimaryKey {
@@ -517,6 +549,21 @@ func BuildEvolutionDDL(
 
 	// Target table does not exist -> CREATE TABLE.
 	if targetMeta == nil || len(targetMeta.Columns) == 0 {
+		if d == "doris" {
+			stmt, err := buildDorisCreateTableDDL(qualified, col, active)
+			if err != nil {
+				return DDLPlan{
+					Action:     "ERROR",
+					Summary:    err.Error(),
+					Statements: []string{},
+				}
+			}
+			return DDLPlan{
+				Action:     "CREATE_TABLE",
+				Summary:    fmt.Sprintf("create Doris target table %s with %d columns", qualified, len(active)),
+				Statements: []string{stmt},
+			}
+		}
 		stmt := buildCreateTableDDL(d, isHive, qualified, col, active, partitions)
 		return DDLPlan{
 			Action:     "CREATE_TABLE",
@@ -535,6 +582,21 @@ func BuildEvolutionDDL(
 	for _, m := range active {
 		if !existingCols[strings.ToLower(strings.TrimSpace(m.TargetColumn))] {
 			missing = append(missing, m)
+		}
+	}
+	if !isHive {
+		rdbmsOpts := store.ParseRDBMSTableOptions(col.TargetOptions)
+		bizCol := rdbmsOpts.BusinessDateColumn
+		if bizCol != "" && !hasMappingNamed(active, bizCol) && !existingCols[strings.ToLower(bizCol)] {
+			bizType := "VARCHAR(8)"
+			if d == "sqlserver" {
+				bizType = "NVARCHAR(8)"
+			}
+			missing = append(missing, store.ColumnMapping{
+				TargetColumn: bizCol,
+				TargetType:   bizType,
+				Nullable:     true,
+			})
 		}
 	}
 	if len(missing) == 0 {
@@ -574,6 +636,219 @@ func BuildEvolutionDDL(
 	}
 }
 
+func hasMappingNamed(mappings []store.ColumnMapping, name string) bool {
+	for _, m := range mappings {
+		if strings.EqualFold(strings.TrimSpace(m.TargetColumn), strings.TrimSpace(name)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDorisUnsupportedKeyType(typ string) bool {
+	u := strings.ToUpper(strings.TrimSpace(typ))
+	switch {
+	case u == "TEXT", u == "STRING", u == "BINARY", u == "VARBINARY", u == "BLOB", u == "LONGBLOB", u == "JSON", u == "FLOAT", u == "DOUBLE":
+		return true
+	case strings.HasPrefix(u, "TEXT"), strings.HasPrefix(u, "STRING"), strings.HasPrefix(u, "BINARY"), strings.HasPrefix(u, "VARBINARY"), strings.HasPrefix(u, "BLOB"), strings.HasPrefix(u, "JSON"):
+		return true
+	default:
+		return false
+	}
+}
+
+func isDorisDateOrDateTimeType(typ string) bool {
+	u := strings.ToUpper(strings.TrimSpace(typ))
+	return u == "DATE" || strings.HasPrefix(u, "DATETIME")
+}
+
+// buildDorisCreateTableDDL generates Doris ENGINE=OLAP DDL matching addax-admin
+// ADR-0015 Phase 2 (key model, key column ordering, bucketing, replication_num,
+// dynamic range partitioning, and optional rdbms.businessDateColumn).
+func buildDorisCreateTableDDL(
+	qualified string,
+	col *store.Collection,
+	mappings []store.ColumnMapping,
+) (string, error) {
+	opts, err := store.ParseDorisTableOptions(col.TargetOptions)
+	if err != nil {
+		return "", err
+	}
+	if opts.KeyModel == store.DorisKeyModelAggregate {
+		return "", fmt.Errorf("Doris AGGREGATE key model is not supported for managed DDL (aggregate functions required)")
+	}
+
+	rdbmsOpts := store.ParseRDBMSTableOptions(col.TargetOptions)
+	bizCol := rdbmsOpts.BusinessDateColumn
+
+	byName := make(map[string]store.ColumnMapping, len(mappings))
+	var pkCols []string
+	for _, m := range mappings {
+		byName[strings.ToLower(strings.TrimSpace(m.TargetColumn))] = m
+		if m.PrimaryKey {
+			pkCols = append(pkCols, m.TargetColumn)
+		}
+	}
+
+	var keyNames []string
+	keySet := make(map[string]bool)
+	addKey := func(name string) error {
+		n := strings.TrimSpace(name)
+		if n == "" {
+			return nil
+		}
+		k := strings.ToLower(n)
+		if keySet[k] {
+			return nil
+		}
+		m, ok := byName[k]
+		if !ok {
+			return fmt.Errorf("Doris key column %q does not exist in mapped target columns", n)
+		}
+		typ := resolveMappingTargetType(m, "doris")
+		if isDorisUnsupportedKeyType(typ) {
+			return fmt.Errorf("Doris column %q (%s) cannot be used as a key column", m.TargetColumn, typ)
+		}
+		keySet[k] = true
+		keyNames = append(keyNames, m.TargetColumn)
+		return nil
+	}
+
+	if len(opts.KeyColumns) > 0 {
+		for _, kc := range opts.KeyColumns {
+			if err := addKey(kc); err != nil {
+				return "", err
+			}
+		}
+	} else {
+		for _, pk := range pkCols {
+			if err := addKey(pk); err != nil {
+				return "", err
+			}
+		}
+	}
+
+	model := opts.KeyModel
+	if model == store.DorisKeyModelAuto {
+		if len(keyNames) > 0 {
+			model = store.DorisKeyModelUnique
+		} else {
+			model = store.DorisKeyModelDuplicate
+		}
+	}
+	if model == store.DorisKeyModelUnique && len(keyNames) == 0 {
+		return "", fmt.Errorf("Doris UNIQUE key model requires at least one key column")
+	}
+	if opts.DistributionType == store.DorisDistRandom && model != store.DorisKeyModelDuplicate {
+		return "", fmt.Errorf("Doris RANDOM distribution is only supported with DUPLICATE key model")
+	}
+
+	partColName := ""
+	if opts.PartitionMode == store.DorisPartitionDynamic {
+		if bizCol != "" && strings.EqualFold(opts.PartitionColumn, bizCol) {
+			return "", fmt.Errorf("Doris dynamic partition column cannot be businessDateColumn %q (varchar(8) is not DATE/DATETIME)", bizCol)
+		}
+		pm, ok := byName[strings.ToLower(opts.PartitionColumn)]
+		if !ok {
+			return "", fmt.Errorf("Doris dynamic partition column %q does not exist in mapped target columns", opts.PartitionColumn)
+		}
+		ptyp := resolveMappingTargetType(pm, "doris")
+		if !isDorisDateOrDateTimeType(ptyp) {
+			return "", fmt.Errorf("Doris dynamic partition column %q must be DATE or DATETIME, got %s", pm.TargetColumn, ptyp)
+		}
+		partColName = pm.TargetColumn
+		if err := addKey(partColName); err != nil {
+			return "", err
+		}
+	}
+
+	ordered := make([]store.ColumnMapping, 0, len(mappings)+1)
+	for _, kn := range keyNames {
+		ordered = append(ordered, byName[strings.ToLower(kn)])
+	}
+	for _, m := range mappings {
+		if !keySet[strings.ToLower(strings.TrimSpace(m.TargetColumn))] {
+			ordered = append(ordered, m)
+		}
+	}
+	if bizCol != "" && !hasMappingNamed(mappings, bizCol) {
+		ordered = append(ordered, store.ColumnMapping{
+			TargetColumn: bizCol,
+			TargetType:   "VARCHAR(8)",
+			Nullable:     true,
+		})
+	}
+
+	colDefs := make([]string, 0, len(ordered))
+	for _, m := range ordered {
+		typ := resolveMappingTargetType(m, "doris")
+		line := fmt.Sprintf("  %s %s", quoteIdentForDialect("doris", m.TargetColumn), typ)
+		if keySet[strings.ToLower(strings.TrimSpace(m.TargetColumn))] || !m.Nullable {
+			line += " NOT NULL"
+		}
+		if strings.TrimSpace(m.Comment) != "" {
+			line += fmt.Sprintf(" COMMENT '%s'", escapeSingleQuote(strings.TrimSpace(m.Comment)))
+		}
+		colDefs = append(colDefs, line)
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "CREATE TABLE IF NOT EXISTS %s (\n%s\n)\nENGINE=OLAP", qualified, strings.Join(colDefs, ",\n"))
+
+	if len(keyNames) > 0 {
+		quotedKeys := make([]string, len(keyNames))
+		for i, kn := range keyNames {
+			quotedKeys[i] = quoteIdentForDialect("doris", kn)
+		}
+		fmt.Fprintf(&b, "\n%s KEY (%s)", model, strings.Join(quotedKeys, ", "))
+	}
+
+	if opts.PartitionMode == store.DorisPartitionDynamic {
+		fmt.Fprintf(&b, "\nPARTITION BY RANGE (%s) ()", quoteIdentForDialect("doris", partColName))
+	}
+
+	buckets := opts.Buckets
+	if opts.DistributionType == store.DorisDistRandom {
+		if buckets == "AUTO" {
+			buckets = fmt.Sprintf("%d", store.DorisDefaultRandomBuckets)
+		}
+		fmt.Fprintf(&b, "\nDISTRIBUTED BY RANDOM BUCKETS %s", buckets)
+	} else {
+		distCols := opts.DistributionColumns
+		if len(distCols) == 0 {
+			distCols = keyNames
+		}
+		if len(distCols) == 0 && len(ordered) > 0 {
+			distCols = []string{ordered[0].TargetColumn}
+		}
+		quotedDist := make([]string, len(distCols))
+		for i, dc := range distCols {
+			quotedDist[i] = quoteIdentForDialect("doris", dc)
+		}
+		fmt.Fprintf(&b, "\nDISTRIBUTED BY HASH (%s) BUCKETS %s", strings.Join(quotedDist, ", "), buckets)
+	}
+
+	var props []string
+	if opts.ReplicationNum != nil {
+		props = append(props, fmt.Sprintf(`"replication_num" = "%d"`, *opts.ReplicationNum))
+	}
+	if opts.PartitionMode == store.DorisPartitionDynamic {
+		props = append(props,
+			`"dynamic_partition.enable" = "true"`,
+			`"dynamic_partition.time_unit" = "DAY"`,
+			fmt.Sprintf(`"dynamic_partition.start" = "%d"`, opts.PartitionStart),
+			fmt.Sprintf(`"dynamic_partition.end" = "%d"`, opts.PartitionEnd),
+			fmt.Sprintf(`"dynamic_partition.prefix" = "%s"`, opts.PartitionPrefix),
+			fmt.Sprintf(`"dynamic_partition.buckets" = "%s"`, buckets),
+			`"dynamic_partition.create_history_partition" = "true"`,
+		)
+	}
+	if len(props) > 0 {
+		fmt.Fprintf(&b, "\nPROPERTIES (\n  %s\n)", strings.Join(props, ",\n  "))
+	}
+	return b.String(), nil
+}
+
 func buildCreateTableDDL(
 	dialect string,
 	isHive bool,
@@ -582,7 +857,13 @@ func buildCreateTableDDL(
 	mappings []store.ColumnMapping,
 	partitions []store.PartitionBinding,
 ) string {
-	colDefs := make([]string, 0, len(mappings)+1)
+	rdbmsOpts := store.ParseRDBMSTableOptions(col.TargetOptions)
+	bizCol := ""
+	if !isHive {
+		bizCol = rdbmsOpts.BusinessDateColumn
+	}
+
+	colDefs := make([]string, 0, len(mappings)+2)
 	var pks []string
 	for _, m := range mappings {
 		typ := resolveMappingTargetType(m, dialect)
@@ -599,7 +880,15 @@ func buildCreateTableDDL(
 		}
 	}
 
-	if !isHive && len(pks) > 0 && dialect != "clickhouse" {
+	if !isHive && bizCol != "" && !hasMappingNamed(mappings, bizCol) {
+		bizType := "VARCHAR(8)"
+		if dialect == "sqlserver" {
+			bizType = "NVARCHAR(8)"
+		}
+		colDefs = append(colDefs, fmt.Sprintf("  %s %s", quoteIdentForDialect(dialect, bizCol), bizType))
+	}
+
+	if !isHive && rdbmsOpts.CreatePrimaryKey && len(pks) > 0 && dialect != "clickhouse" {
 		colDefs = append(colDefs, fmt.Sprintf("  PRIMARY KEY (%s)", strings.Join(pks, ", ")))
 	}
 
@@ -629,26 +918,11 @@ func buildCreateTableDDL(
 }
 
 func extractHDFSStorageFormat(raw json.RawMessage) string {
-	if len(raw) == 0 {
-		return "PARQUET"
+	opts, err := store.ParseHDFSTableOptions(raw)
+	if err == nil && opts.StorageFormat != "" {
+		return strings.ToUpper(opts.StorageFormat)
 	}
-	var opts struct {
-		StorageFormat string `json:"storageFormat"`
-		HDFS          struct {
-			StorageFormat string `json:"storageFormat"`
-		} `json:"hdfs"`
-	}
-	if err := json.Unmarshal(raw, &opts); err != nil {
-		return "PARQUET"
-	}
-	sf := strings.ToUpper(strings.TrimSpace(opts.HDFS.StorageFormat))
-	if sf == "" {
-		sf = strings.ToUpper(strings.TrimSpace(opts.StorageFormat))
-	}
-	if sf == "" {
-		return "PARQUET"
-	}
-	return sf
+	return "ORC"
 }
 
 func resolveMappingTargetType(m store.ColumnMapping, dialect string) string {
