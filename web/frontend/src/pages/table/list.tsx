@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { ColumnDef, PaginationState, RowSelectionState, SortingState } from '@tanstack/react-table';
 import {
   AlertCircle,
@@ -249,14 +249,28 @@ export function TableListPage() {
       q: filters.q.trim() || undefined,
       sortField: effectiveSortField,
       sortOrder: effectiveSortOrder,
+      page: pagination.pageIndex,
+      pageSize: pagination.pageSize,
     }),
-    [filters, effectiveSortField, effectiveSortOrder]
+    [filters, effectiveSortField, effectiveSortOrder, pagination.pageIndex, pagination.pageSize]
   );
 
-  const { data: collections = EMPTY_COLLECTIONS, isFetching, refetch } = useQuery({
+  const { data: pageData, isFetching, refetch } = useQuery({
     queryKey: ['collections', listParams],
-    queryFn: () => collectionService.list(listParams),
+    queryFn: () => collectionService.listPage(listParams),
+    placeholderData: keepPreviousData,
   });
+
+  const collections = pageData?.collections ?? EMPTY_COLLECTIONS;
+  const totalCount = pageData?.total ?? 0;
+  const totalPages = pageData?.totalPages ?? 0;
+
+  // Clamp out-of-range page after deletes/retires/filters shrink the result set.
+  useEffect(() => {
+    if (!isFetching && pageData && totalPages > 0 && pagination.pageIndex >= totalPages) {
+      setPagination(p => ({ ...p, pageIndex: totalPages - 1 }));
+    }
+  }, [isFetching, pageData, totalPages, pagination.pageIndex]);
 
   const invalidate = () => void qc.invalidateQueries({ queryKey: ['collections'] });
 
@@ -321,6 +335,8 @@ export function TableListPage() {
       localStorage.setItem(GROUP_BY_SOURCE_KEY, JSON.stringify(next));
       return next;
     });
+    setPagination(p => (p.pageIndex === 0 ? p : { ...p, pageIndex: 0 }));
+    setRowSelection({});
   };
 
   const handleSortingChange: typeof setSorting = updater => {
@@ -333,6 +349,7 @@ export function TableListPage() {
       return next;
     });
     setPagination(p => (p.pageIndex === 0 ? p : { ...p, pageIndex: 0 }));
+    setRowSelection({});
   };
 
   const toggleStatusFilter = (code: string) => {
@@ -527,8 +544,7 @@ export function TableListPage() {
   };
 
   const handleExportCurrentPage = () => {
-    const start = pagination.pageIndex * pagination.pageSize;
-    const pageRows = collections.slice(start, start + pagination.pageSize);
+    const pageRows = collections;
     if (!pageRows.length) return;
     const csvRows = pageRows.map(r => ({
       id: r.id,
@@ -1140,14 +1156,14 @@ export function TableListPage() {
                 重置
               </Button>
               <span className="text-xs text-muted-foreground whitespace-nowrap">
-                共 {collections.length} 条
+                共 {totalCount} 条
               </span>
             </div>
           </div>
 
           <TableFilterChips
             chips={chips}
-            total={collections.length}
+            total={totalCount}
             onRemove={handleRemoveChip}
             onClearAll={resetFilters}
           />
@@ -1252,7 +1268,13 @@ export function TableListPage() {
           pageSize={20}
           pageSizeOptions={[15, 20, 30, 50, 100]}
           pagination={pagination}
-          onPaginationChange={setPagination}
+          onPaginationChange={updater => {
+            setRowSelection({});
+            setPagination(updater);
+          }}
+          manualPagination
+          pageCount={totalPages}
+          totalRows={totalCount}
           manualSorting
           sorting={sorting}
           onSortingChange={handleSortingChange}

@@ -535,11 +535,20 @@ func collectionOrderBy(sortField, sortOrder string) string {
 	case "updatedAt":
 		return fmt.Sprintf("c.updated_at %s, c.id DESC", dir)
 	default:
-		return "c.updated_at DESC, c.name ASC"
+		// Append c.id as a stable tie-breaker so pagination never skips or duplicates rows.
+		return "c.updated_at DESC, c.name ASC, c.id DESC"
 	}
 }
 
-func (s *sqlStore) ListCollections(ctx context.Context, filter CollectionFilter) ([]Collection, error) {
+const collectionCountJoined = `
+	SELECT COUNT(*)
+	FROM collections c
+	LEFT JOIN datasources src ON src.id = c.source_id
+	LEFT JOIN datasources dst ON dst.id = c.target_id
+	LEFT JOIN executions le ON le.id = c.last_exec_id
+`
+
+func buildCollectionWhere(filter CollectionFilter) (string, []any) {
 	scope := strings.ToLower(strings.TrimSpace(filter.Scope))
 	if scope == "" {
 		scope = ScopeActive
@@ -674,11 +683,15 @@ func (s *sqlStore) ListCollections(ctx context.Context, filter CollectionFilter)
 		args = append(args, like, like, like, like, like, like, like, like, like)
 	}
 
-	query := collectionSelectJoined
-	if len(conds) > 0 {
-		query += " WHERE " + strings.Join(conds, " AND ")
+	if len(conds) == 0 {
+		return "", nil
 	}
-	query += " ORDER BY " + collectionOrderBy(filter.SortField, filter.SortOrder)
+	return " WHERE " + strings.Join(conds, " AND "), args
+}
+
+func (s *sqlStore) ListCollections(ctx context.Context, filter CollectionFilter) ([]Collection, error) {
+	whereClause, args := buildCollectionWhere(filter)
+	query := collectionSelectJoined + whereClause + " ORDER BY " + collectionOrderBy(filter.SortField, filter.SortOrder)
 
 	rows, err := s.query(ctx, query, args...)
 	if err != nil {
@@ -695,6 +708,58 @@ func (s *sqlStore) ListCollections(ctx context.Context, filter CollectionFilter)
 		out = append(out, *col)
 	}
 	return out, rows.Err()
+}
+
+// ListCollectionsPage returns one 0-based page of collections matching filter
+// along with the total unpaged row count. When pageSize <= 0, all matching rows
+// are returned.
+func (s *sqlStore) ListCollectionsPage(ctx context.Context, filter CollectionFilter, page, pageSize int) ([]Collection, int64, error) {
+	if pageSize <= 0 {
+		items, err := s.ListCollections(ctx, filter)
+		if err != nil {
+			return nil, 0, err
+		}
+		return items, int64(len(items)), nil
+	}
+	if page < 0 {
+		page = 0
+	}
+
+	whereClause, args := buildCollectionWhere(filter)
+	var total int64
+	if err := s.queryRow(ctx, collectionCountJoined+whereClause, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	if total == 0 {
+		return []Collection{}, 0, nil
+	}
+
+	offset := int64(page) * int64(pageSize)
+	if offset >= total {
+		return []Collection{}, total, nil
+	}
+
+	pageArgs := append(append([]any(nil), args...), pageSize, offset)
+	query := collectionSelectJoined + whereClause + " ORDER BY " + collectionOrderBy(filter.SortField, filter.SortOrder) + " LIMIT ? OFFSET ?"
+
+	rows, err := s.query(ctx, query, pageArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	out := make([]Collection, 0, pageSize)
+	for rows.Next() {
+		col, err := scanCollection(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, *col)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
 }
 
 func (s *sqlStore) GetCollection(ctx context.Context, id string) (*Collection, error) {

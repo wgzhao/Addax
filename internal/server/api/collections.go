@@ -265,6 +265,11 @@ func parseDateBoundMs(name, raw string, endOfDay bool) (*int64, error) {
 	return &ms, nil
 }
 
+const (
+	defaultCollectionPageSize = 20
+	maxCollectionPageSize     = 500
+)
+
 func (s *Server) handleListCollections(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	srcEnabled, err := parseBoolPtrParam(q.Get("sourceEnabled"))
@@ -322,7 +327,39 @@ func (s *Server) handleListCollections(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	items, err := s.store.ListCollections(r.Context(), store.CollectionFilter{
+	rawPage := strings.TrimSpace(q.Get("page"))
+	rawPageSize := strings.TrimSpace(q.Get("pageSize"))
+	paged := rawPage != "" || rawPageSize != ""
+	page := 0
+	pageSize := defaultCollectionPageSize
+	if rawPage != "" {
+		v, err := strconv.Atoi(rawPage)
+		if err != nil || v < 0 {
+			s.logf("WARN: collections.list invalid page=%q", rawPage)
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid page %q (expected non-negative integer)", rawPage))
+			return
+		}
+		page = v
+	}
+	if rawPageSize != "" {
+		v, err := strconv.Atoi(rawPageSize)
+		if err != nil || v == 0 || v < -1 {
+			s.logf("WARN: collections.list invalid pageSize=%q", rawPageSize)
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid pageSize %q (expected positive integer or -1)", rawPageSize))
+			return
+		}
+		if v == -1 {
+			// Match addax-admin semantics: pageSize=-1 returns all matching rows.
+			paged = false
+		} else if v > maxCollectionPageSize {
+			s.logf("WARN: collections.list clamping pageSize=%d to max=%d", v, maxCollectionPageSize)
+			pageSize = maxCollectionPageSize
+		} else {
+			pageSize = v
+		}
+	}
+
+	filter := store.CollectionFilter{
 		Scope:         q.Get("scope"),
 		SourceID:      q.Get("sourceId"),
 		SourceIDs:     splitCSVParam(q.Get("sourceIds")),
@@ -346,12 +383,38 @@ func (s *Server) handleListCollections(w http.ResponseWriter, r *http.Request) {
 		Query:         q.Get("q"),
 		SortField:     q.Get("sortField"),
 		SortOrder:     q.Get("sortOrder"),
-	})
+	}
+
+	if !paged {
+		items, err := s.store.ListCollections(r.Context(), filter)
+		if err != nil {
+			s.logf("ERROR: collections.list failed (scope=%s): %v", filter.Scope, err)
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"collections": items,
+			"total":       len(items),
+		})
+		return
+	}
+
+	items, total, err := s.store.ListCollectionsPage(r.Context(), filter, page, pageSize)
 	if err != nil {
+		s.logf("ERROR: collections.list paged failed (page=%d pageSize=%d scope=%s): %v", page, pageSize, filter.Scope, err)
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"collections": items})
+	totalPages := int((total + int64(pageSize) - 1) / int64(pageSize))
+	s.logf("INFO: collections.list: page=%d pageSize=%d returned=%d total=%d totalPages=%d scope=%s sort=%s",
+		page, pageSize, len(items), total, totalPages, filter.Scope, filter.SortField)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"collections": items,
+		"page":        page,
+		"pageSize":    pageSize,
+		"total":       total,
+		"totalPages":  totalPages,
+	})
 }
 
 func (s *Server) handleGetCollection(w http.ResponseWriter, r *http.Request) {

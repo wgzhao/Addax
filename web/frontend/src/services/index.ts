@@ -17,6 +17,7 @@ import type {
   CollectableTableView,
   Collection,
   CollectionListParams,
+  CollectionPageResponse,
   CollectionPayload,
   CollectionPlanCommitResponse,
   CollectionPlanPreviewResponse,
@@ -106,34 +107,51 @@ export const dataSourceService = {
     (await api.post<{ schemas?: string[] }>('/inspect/schemas', payload, { timeoutMs: 45000 })).schemas || [],
 };
 
+function buildCollectionQuery(params: CollectionListParams = {}): Record<string, string | undefined> {
+  return {
+    scope: params.scope,
+    sourceId: params.sourceId,
+    sourceIds: params.sourceIds?.length ? params.sourceIds.join(',') : undefined,
+    targetId: params.targetId,
+    targetIds: params.targetIds?.length ? params.targetIds.join(',') : undefined,
+    sourceEnabled: params.sourceEnabled && params.sourceEnabled !== 'ANY' ? params.sourceEnabled : undefined,
+    targetEnabled: params.targetEnabled && params.targetEnabled !== 'ANY' ? params.targetEnabled : undefined,
+    targetDb: params.targetDb || undefined,
+    status: params.status || undefined,
+    statuses: params.statuses?.length ? params.statuses.join(',') : undefined,
+    writeModes: params.writeModes?.length ? params.writeModes.join(',') : undefined,
+    schemaModes: params.schemaModes?.length ? params.schemaModes.join(',') : undefined,
+    durationFrom: params.durationFrom || undefined,
+    durationTo: params.durationTo || undefined,
+    endFrom: params.endFrom || undefined,
+    endTo: params.endTo || undefined,
+    createdFrom: params.createdFrom || undefined,
+    createdTo: params.createdTo || undefined,
+    updatedFrom: params.updatedFrom || undefined,
+    updatedTo: params.updatedTo || undefined,
+    q: params.q || undefined,
+    sortField: params.sortField || undefined,
+    sortOrder: params.sortOrder || undefined,
+    page: params.page !== undefined ? String(params.page) : undefined,
+    pageSize: params.pageSize !== undefined ? String(params.pageSize) : undefined,
+  };
+}
+
 export const collectionService = {
-  list: async (params: CollectionListParams = {}) => {
-    const query: Record<string, string | undefined> = {
-      scope: params.scope,
-      sourceId: params.sourceId,
-      sourceIds: params.sourceIds?.length ? params.sourceIds.join(',') : undefined,
-      targetId: params.targetId,
-      targetIds: params.targetIds?.length ? params.targetIds.join(',') : undefined,
-      sourceEnabled: params.sourceEnabled && params.sourceEnabled !== 'ANY' ? params.sourceEnabled : undefined,
-      targetEnabled: params.targetEnabled && params.targetEnabled !== 'ANY' ? params.targetEnabled : undefined,
-      targetDb: params.targetDb || undefined,
-      status: params.status || undefined,
-      statuses: params.statuses?.length ? params.statuses.join(',') : undefined,
-      writeModes: params.writeModes?.length ? params.writeModes.join(',') : undefined,
-      schemaModes: params.schemaModes?.length ? params.schemaModes.join(',') : undefined,
-      durationFrom: params.durationFrom || undefined,
-      durationTo: params.durationTo || undefined,
-      endFrom: params.endFrom || undefined,
-      endTo: params.endTo || undefined,
-      createdFrom: params.createdFrom || undefined,
-      createdTo: params.createdTo || undefined,
-      updatedFrom: params.updatedFrom || undefined,
-      updatedTo: params.updatedTo || undefined,
-      q: params.q || undefined,
-      sortField: params.sortField || undefined,
-      sortOrder: params.sortOrder || undefined,
+  list: async (params: CollectionListParams = {}) =>
+    (await api.get<{ collections?: Collection[] }>('/collections', buildCollectionQuery(params))).collections || [],
+  listPage: async (params: CollectionListParams = {}): Promise<CollectionPageResponse> => {
+    const res = await api.get<Partial<CollectionPageResponse>>('/collections', buildCollectionQuery(params));
+    const collections = res.collections || [];
+    const total = res.total ?? collections.length;
+    const pageSize = res.pageSize ?? (params.pageSize || 20);
+    return {
+      collections,
+      page: res.page ?? (params.page || 0),
+      pageSize,
+      total,
+      totalPages: res.totalPages ?? (pageSize > 0 ? Math.ceil(total / pageSize) : 0),
     };
-    return (await api.get<{ collections?: Collection[] }>('/collections', query)).collections || [];
   },
   get: (id: string) => api.get<Collection>(`/collections/${encodeURIComponent(id)}`),
   create: (payload: CollectionPayload) => api.post<Collection>('/collections', payload),
