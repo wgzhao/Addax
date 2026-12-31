@@ -71,6 +71,10 @@ type Scheduler struct {
 	dayCutRetryCount     int
 	dayCutNextRetryAt    time.Time
 
+	snapshotPurgeMu        sync.Mutex
+	snapshotRetentionCount int
+	snapshotPurgeLastDate  string
+
 	hookMu          sync.RWMutex
 	dayCutRefreshFn DayCutRefreshTableFunc
 	dayCutOutcomeFn DayCutOutcomeHook
@@ -112,16 +116,17 @@ func New(st store.Store, workerToken string, logger *log.Logger) *Scheduler {
 		logger = log.New(os.Stderr, "[addax-server] ", log.LstdFlags)
 	}
 	return &Scheduler{
-		store:          st,
-		workerToken:    strings.TrimSpace(workerToken),
-		logger:         logger,
-		workers:        make(map[string]*workerConn),
-		execWorker:     make(map[string]string),
-		execSource:     make(map[string]string),
-		cronFired:      make(map[string]string),
-		calendar:       NewCalendarService(st, logger),
-		pendingInspect: make(map[string]chan workerproto.InspectResultPayload),
-		subs:           make(map[string]map[chan StreamEvent]struct{}),
+		store:                  st,
+		workerToken:            strings.TrimSpace(workerToken),
+		logger:                 logger,
+		workers:                make(map[string]*workerConn),
+		execWorker:             make(map[string]string),
+		execSource:             make(map[string]string),
+		cronFired:              make(map[string]string),
+		calendar:               NewCalendarService(st, logger),
+		snapshotRetentionCount: DefaultSnapshotRetentionCount,
+		pendingInspect:         make(map[string]chan workerproto.InspectResultPayload),
+		subs:                   make(map[string]map[chan StreamEvent]struct{}),
 	}
 }
 
@@ -552,6 +557,15 @@ type dispatchSpec struct {
 }
 
 func (s *Scheduler) dispatchExecution(ctx context.Context, spec dispatchSpec) (*store.Execution, error) {
+	// Redact once and compute digest from the exact stored redacted JSON so
+	// plaintext credentials never reach the executions table.
+	redactedSnap, err := RedactJobJSON(spec.JobConfig)
+	if err != nil {
+		s.logger.Printf("ERROR: redact job snapshot failed (job=%s collection=%s): %v", spec.JobID, spec.CollectionID, err)
+		return nil, fmt.Errorf("redact job snapshot: %w", err)
+	}
+	jobDigest := JobSnapshotDigest(redactedSnap)
+
 	wc, err := s.selectWorker(spec.WorkerLabels, true)
 	if err != nil {
 		return nil, err
@@ -568,7 +582,9 @@ func (s *Scheduler) dispatchExecution(ctx context.Context, spec dispatchSpec) (*
 		FillbackBatchID:    spec.FillbackBatchID,
 		Status:             workerproto.StatusDispatched,
 		WorkerID:           wc.info.WorkerID,
-		JobSnapshot:        spec.JobConfig,
+		JobDigest:          jobDigest,
+		HasJobSnapshot:     HasJobSnapshot(redactedSnap),
+		JobSnapshot:        redactedSnap,
 		DefinitionSnapshot: spec.DefinitionSnapshot,
 		CreatedAt:          now,
 	}
@@ -630,24 +646,43 @@ func (s *Scheduler) RerunExecution(ctx context.Context, execID string) (*store.E
 	if err != nil {
 		return nil, err
 	}
+	if !HasJobSnapshot(prev.JobSnapshot) {
+		s.logger.Printf("WARN: rerun refused: execution=%s collection=%s has no saved job snapshot (purged or empty)", prev.ID, prev.CollectionID)
+		return nil, errors.New("execution job snapshot is unavailable (purged or empty); trigger a new run instead")
+	}
 	var workerLabels map[string]string
 	var timeoutSec int
 	var sourceID string
+	var readerCfg, writerCfg, jobCfg json.RawMessage
 	if prev.CollectionID != "" {
 		if col, err := s.store.GetCollection(ctx, prev.CollectionID); err == nil {
 			workerLabels = col.WorkerLabels
 			timeoutSec = col.TimeoutSec
 			sourceID = col.SourceID
-			if len(workerLabels) == 0 {
-				if src, err := s.store.GetDataSource(ctx, col.SourceID); err == nil {
+			if src, err := s.store.GetDataSource(ctx, col.SourceID); err == nil {
+				readerCfg = src.Config
+				if len(workerLabels) == 0 {
 					workerLabels = src.WorkerLabels
+				}
+			}
+			if col.TargetID != "" {
+				if dst, err := s.store.GetDataSource(ctx, col.TargetID); err == nil {
+					writerCfg = dst.Config
 				}
 			}
 		}
 	} else if job, err := s.store.GetJob(ctx, prev.JobID); err == nil {
 		workerLabels = job.WorkerLabels
 		timeoutSec = job.TimeoutSec
+		jobCfg = job.Config
 	}
+
+	runConfig, err := RestoreRedactedCredentials(prev.JobSnapshot, readerCfg, writerCfg, jobCfg)
+	if err != nil {
+		s.logger.Printf("ERROR: rerun restore credentials failed: execution=%s collection=%s err=%v", prev.ID, prev.CollectionID, err)
+		return nil, err
+	}
+	s.logger.Printf("INFO: rerunning execution=%s collection=%s job=%s digest=%s", prev.ID, prev.CollectionID, prev.JobID, ShortDigest(prev.JobDigest))
 
 	return s.dispatchExecution(ctx, dispatchSpec{
 		JobID:              prev.JobID,
@@ -656,7 +691,7 @@ func (s *Scheduler) RerunExecution(ctx context.Context, execID string) (*store.E
 		SourceID:           sourceID,
 		TriggerType:        store.TriggerRerun,
 		BizDate:            prev.BizDate,
-		JobConfig:          prev.JobSnapshot,
+		JobConfig:          runConfig,
 		DefinitionSnapshot: prev.DefinitionSnapshot,
 		WorkerLabels:       workerLabels,
 		TimeoutSec:         timeoutSec,

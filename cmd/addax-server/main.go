@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -123,6 +124,7 @@ func runServer() int {
 		prevSecretKey     = flag.String("previous-secret-key", "", "previous AES-256-GCM key for rotation (fallback: ADDAX_SECRET_KEY_PREVIOUS)")
 		adminUser         = flag.String("admin-user", "admin", "initial admin username when --auth is enabled and users table is empty (fallback: ADDAX_ADMIN_USER)")
 		adminPassword     = flag.String("admin-password", "", "initial admin password when --auth is enabled and users table is empty (fallback: ADDAX_ADMIN_PASSWORD, default admin123)")
+		snapshotRetention = flag.Int("snapshot-retention-count", scheduler.DefaultSnapshotRetentionCount, "number of most recent execution job snapshots kept per collection/job (fallback: ADDAX_SNAPSHOT_RETENTION_COUNT; <1 disables purge)")
 	)
 	flag.Parse()
 
@@ -152,6 +154,21 @@ func runServer() int {
 
 	sched := scheduler.New(st, effectiveToken, logger)
 	defer sched.Close()
+
+	effectiveRetention := *snapshotRetention
+	if rawRet := strings.TrimSpace(os.Getenv("ADDAX_SNAPSHOT_RETENTION_COUNT")); rawRet != "" && !flagWasSet("snapshot-retention-count") {
+		if parsed, err := strconv.Atoi(rawRet); err == nil {
+			effectiveRetention = parsed
+		} else {
+			logger.Printf("WARN: invalid ADDAX_SNAPSHOT_RETENTION_COUNT=%q, using default %d", rawRet, effectiveRetention)
+		}
+	}
+	sched.SetSnapshotRetentionCount(effectiveRetention)
+	if effectiveRetention < 1 {
+		logger.Printf("WARN: execution snapshot retention is %d; automatic snapshot purge is disabled", effectiveRetention)
+	} else if effectiveRetention != scheduler.DefaultSnapshotRetentionCount {
+		logger.Printf("INFO: execution snapshot retention set to %d per collection/job", effectiveRetention)
+	}
 
 	effectiveAuth := *authEnabled || strings.EqualFold(strings.TrimSpace(os.Getenv("ADDAX_AUTH_ENABLED")), "true")
 	effectiveJWT := firstNonEmpty(*jwtSecret, os.Getenv("ADDAX_JWT_SECRET"))
@@ -303,4 +320,14 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func flagWasSet(name string) bool {
+	found := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			found = true
+		}
+	})
+	return found
 }

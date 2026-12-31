@@ -36,6 +36,13 @@ export function formatNumber(value?: number | null): string {
   return value.toLocaleString('zh-CN');
 }
 
+export function shortDigest(digest?: string | null): string {
+  const d = (digest || '').trim();
+  if (!d) return '-';
+  if (d.length <= 18) return d;
+  return `${d.slice(0, 12)}…${d.slice(-6)}`;
+}
+
 export function formatUptime(sec?: number | null): string {
   if (sec == null) return '-';
   const d = Math.floor(sec / 86400);

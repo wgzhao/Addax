@@ -206,6 +206,7 @@ func (s *Scheduler) StartCron(ctx context.Context) {
 				return
 			case now := <-ticker.C:
 				s.MaybeRunScheduledDayCut(ctx, now)
+				s.MaybePurgeOldSnapshots(ctx, now)
 				s.EvaluateScheduledCollections(ctx, now)
 				s.ProcessPendingFillbacks(ctx)
 			}

@@ -884,6 +884,7 @@ func migrateExecutions(
 				TriggerType:        TriggerSchedule,
 				BizDate:            normalizeAdminBizDate(asString(m["biz_date"])),
 				Status:             mapAdminExecStatus(asString(m["status"])),
+				JobDigest:          asString(m["job_digest"]),
 				JobSnapshot:        rawJSONOrEmpty(asString(m["job_snapshot"])),
 				DefinitionSnapshot: rawJSONOrEmpty(asString(m["config_snapshot"])),
 				ErrorMessage:       asString(m["error_message"]),
@@ -1314,11 +1315,11 @@ func upsertExecutionBatch(ctx context.Context, dst *sqlStore, batch []Execution)
 	stmtSQL := dst.rebind(`
 		INSERT INTO executions (
 			id, job_id, job_name, collection_id, trigger_type, biz_date, fillback_batch_id,
-			status, worker_id, job_snapshot_json, definition_snapshot_json,
+			status, worker_id, job_digest, job_snapshot_json, definition_snapshot_json,
 			exit_code, error_message, total_rows, failed_rows, total_bytes,
 			splits_done, splits_total, rows_per_sec, mb_per_sec, last_log_seq,
 			created_at, started_at, finished_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (id) DO UPDATE SET
 			status = excluded.status,
 			error_message = excluded.error_message,
@@ -1338,7 +1339,7 @@ func upsertExecutionBatch(ctx context.Context, dst *sqlStore, batch []Execution)
 	for _, e := range batch {
 		if _, err := stmt.ExecContext(ctx,
 			e.ID, e.JobID, e.JobName, e.CollectionID, e.TriggerType, e.BizDate, e.FillbackBatchID,
-			e.Status, e.WorkerID, string(e.JobSnapshot), string(e.DefinitionSnapshot),
+			e.Status, e.WorkerID, e.JobDigest, string(e.JobSnapshot), string(e.DefinitionSnapshot),
 			e.ExitCode, e.ErrorMessage, e.TotalRows, e.FailedRows, e.TotalBytes,
 			e.SplitsDone, e.SplitsTotal, e.RowsPerSec, e.MBPerSec, e.LastLogSeq,
 			e.CreatedAt, e.StartedAt, e.FinishedAt,

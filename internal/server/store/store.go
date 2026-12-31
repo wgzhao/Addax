@@ -188,16 +188,20 @@ type Job struct {
 
 // Execution represents a single immutable run of a Job or Collection on a Worker.
 type Execution struct {
-	ID                 string          `json:"id"`
-	JobID              string          `json:"jobId"`
-	JobName            string          `json:"jobName"`
-	CollectionID       string          `json:"collectionId,omitempty"`
-	TriggerType        string          `json:"triggerType,omitempty"`
-	BizDate            string          `json:"bizDate,omitempty"`
-	FillbackBatchID    string          `json:"fillbackBatchId,omitempty"`
-	Status             string          `json:"status"`
-	WorkerID           string          `json:"workerId,omitempty"`
-	JobSnapshot        json.RawMessage `json:"jobSnapshot,omitempty"`
+	ID              string `json:"id"`
+	JobID           string `json:"jobId"`
+	JobName         string `json:"jobName"`
+	CollectionID    string `json:"collectionId,omitempty"`
+	TriggerType     string `json:"triggerType,omitempty"`
+	BizDate         string `json:"bizDate,omitempty"`
+	FillbackBatchID string `json:"fillbackBatchId,omitempty"`
+	Status          string `json:"status"`
+	WorkerID        string `json:"workerId,omitempty"`
+	JobDigest       string `json:"jobDigest,omitempty"`
+	HasJobSnapshot  bool   `json:"hasJobSnapshot"`
+	// Never serialize raw job snapshots on list/detail endpoints; callers must use
+	// the OPERATE-gated snapshot endpoint instead (aligned with addax-admin).
+	JobSnapshot        json.RawMessage `json:"-"`
 	DefinitionSnapshot json.RawMessage `json:"definitionSnapshot,omitempty"`
 	ExitCode           int             `json:"exitCode"`
 	ErrorMessage       string          `json:"errorMessage,omitempty"`
@@ -385,6 +389,7 @@ type Store interface {
 	GetExecution(ctx context.Context, id string) (*Execution, error)
 	CreateExecution(ctx context.Context, exec *Execution) error
 	UpdateExecution(ctx context.Context, exec *Execution) error
+	PurgeOldJobSnapshots(ctx context.Context, keepPerEntity int) (int64, error)
 	ListCollectedDates(ctx context.Context, collectionID string, dates []string) ([]CollectedDate, error)
 
 	// Execution Logs
