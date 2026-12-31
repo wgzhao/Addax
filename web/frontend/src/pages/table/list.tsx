@@ -214,6 +214,8 @@ export function TableListPage() {
     () =>
       sources
         .filter(d => d.kind !== 'writer')
+        .slice()
+        .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true, sensitivity: 'base' }))
         .map(d => ({ value: d.id, label: `${d.name}${d.enabled ? '' : '（已停用）'}` })),
     [sources]
   );
@@ -221,6 +223,8 @@ export function TableListPage() {
     () =>
       sources
         .filter(d => d.kind === 'writer')
+        .slice()
+        .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true, sensitivity: 'base' }))
         .map(d => ({ value: d.id, label: `${d.name}${d.enabled ? '' : '（已停用）'}` })),
     [sources]
   );
