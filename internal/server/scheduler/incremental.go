@@ -353,16 +353,50 @@ func (s *Scheduler) LookupIncrementalRenderOptions(
 		}
 	}
 
+	forceRefresh := false
+	if extraVars != nil {
+		if rf := strings.TrimSpace(extraVars["__refresh_max__"]); strings.EqualFold(rf, "true") || rf == "1" {
+			forceRefresh = true
+		}
+	}
+
 	lastDate := s.findPreviousCollectedDate(ctx, col.ID, triggerType, bizDate)
 	if lastDate == "" {
 		// First collection has no prior position; run without lower bound.
 		return RenderOptions{}
 	}
 
+	var cached *store.CollectionWatermark
+	var cachedVal string
+	if s.store != nil {
+		if wm, err := s.store.GetCollectionWatermark(ctx, col.ID, srcCol); err == nil && wm != nil {
+			cached = wm
+			cachedVal = strings.TrimSpace(wm.MaxValue)
+		}
+	}
+
+	// Same business-date cycle cache hit: avoid re-querying HiveServer2 / HDFS / RDBMS.
+	if !forceRefresh && cached != nil && cachedVal != "" && cached.LastBizDate == lastDate {
+		return RenderOptions{
+			MaxValue:    cachedVal,
+			HasMaxValue: true,
+		}
+	}
+
+	fallbackToCacheOrDefault := func(warnMsg string) RenderOptions {
+		s.logger.Printf("WARN: collection %s (%s): %s", col.ID, col.Name, warnMsg)
+		if cachedVal != "" {
+			return RenderOptions{
+				MaxValue:           cachedVal,
+				HasMaxValue:        true,
+				IncrementalWarning: warnMsg + "; reusing cached watermark",
+			}
+		}
+		return RenderOptions{MaxValueFallback: true, IncrementalWarning: warnMsg}
+	}
+
 	if dst == nil {
-		msg := fmt.Sprintf("no target datasource configured for incremental column %q (lastBizDate=%s)", srcCol, lastDate)
-		s.logger.Printf("WARN: collection %s (%s): %s; falling back to default filter", col.ID, col.Name, msg)
-		return RenderOptions{MaxValueFallback: true, IncrementalWarning: msg}
+		return fallbackToCacheOrDefault(fmt.Sprintf("no target datasource configured for incremental column %q (lastBizDate=%s)", srcCol, lastDate))
 	}
 
 	targetCol := resolveTargetColumnName(mappings, srcCol)
@@ -379,20 +413,16 @@ func (s *Scheduler) LookupIncrementalRenderOptions(
 		Filter: partFilter,
 	}, dst.WorkerLabels)
 	if !res.OK {
-		msg := fmt.Sprintf("cannot read target max value for %s.%s(%s) on %s (lastBizDate=%s): %s",
-			col.TargetSchema, col.TargetTable, targetCol, inspectPlugin, lastDate, res.Error)
-		s.logger.Printf("WARN: collection %s (%s): %s; falling back to default filter", col.ID, col.Name, msg)
-		return RenderOptions{MaxValueFallback: true, IncrementalWarning: msg}
+		return fallbackToCacheOrDefault(fmt.Sprintf("cannot read target max value for %s.%s(%s) on %s (lastBizDate=%s): %s",
+			col.TargetSchema, col.TargetTable, targetCol, inspectPlugin, lastDate, res.Error))
 	}
 
 	var payload struct {
 		Value any `json:"value"`
 	}
 	if err := json.Unmarshal(res.Data, &payload); err != nil {
-		msg := fmt.Sprintf("decode target max value response for %s.%s(%s): %v",
-			col.TargetSchema, col.TargetTable, targetCol, err)
-		s.logger.Printf("WARN: collection %s (%s): %s; falling back to default filter", col.ID, col.Name, msg)
-		return RenderOptions{MaxValueFallback: true, IncrementalWarning: msg}
+		return fallbackToCacheOrDefault(fmt.Sprintf("decode target max value response for %s.%s(%s): %v",
+			col.TargetSchema, col.TargetTable, targetCol, err))
 	}
 	if viaHive && isZeroNumeric(payload.Value) {
 		// Match addax-admin HdfsTargetAdapter.queryMaxValue: numeric 0 on Hive
@@ -400,15 +430,56 @@ func (s *Scheduler) LookupIncrementalRenderOptions(
 		payload.Value = nil
 	}
 	if payload.Value == nil {
-		msg := fmt.Sprintf("target max value for %s.%s(%s) is NULL (lastBizDate=%s)",
-			col.TargetSchema, col.TargetTable, targetCol, lastDate)
-		s.logger.Printf("WARN: collection %s (%s): %s; falling back to default filter", col.ID, col.Name, msg)
-		return RenderOptions{MaxValueFallback: true, IncrementalWarning: msg}
+		return fallbackToCacheOrDefault(fmt.Sprintf("target max value for %s.%s(%s) is NULL (lastBizDate=%s)",
+			col.TargetSchema, col.TargetTable, targetCol, lastDate))
+	}
+
+	watermark := higherWatermark(payload.Value, cachedVal)
+	watermarkStr := strings.TrimSpace(fmt.Sprint(watermark))
+	if s.store != nil && watermarkStr != "" && (cached == nil || cachedVal != watermarkStr || cached.LastBizDate != lastDate) {
+		if err := s.store.UpsertCollectionWatermark(ctx, &store.CollectionWatermark{
+			CollectionID: col.ID,
+			ColumnName:   srcCol,
+			MaxValue:     watermarkStr,
+			LastBizDate:  lastDate,
+			UpdatedAt:    time.Now().UnixMilli(),
+		}); err != nil {
+			s.logger.Printf("WARN: collection %s (%s): persist watermark cache failed: %v", col.ID, col.Name, err)
+		}
 	}
 	return RenderOptions{
-		MaxValue:    payload.Value,
+		MaxValue:    watermark,
 		HasMaxValue: true,
 	}
+}
+
+// higherWatermark mirrors addax-admin's HdfsTargetAdapter.higherWatermark:
+// numeric values (int64) are compared numerically, others lexicographically,
+// ensuring the high-water mark only moves forward.
+func higherWatermark(fresh any, cached string) any {
+	c := strings.TrimSpace(cached)
+	if fresh == nil {
+		if c == "" {
+			return nil
+		}
+		return c
+	}
+	if c == "" {
+		return fresh
+	}
+	fStr := strings.TrimSpace(fmt.Sprint(fresh))
+	if fInt, errF := strconv.ParseInt(fStr, 10, 64); errF == nil {
+		if cInt, errC := strconv.ParseInt(c, 10, 64); errC == nil {
+			if cInt > fInt {
+				return c
+			}
+			return fresh
+		}
+	}
+	if strings.Compare(c, fStr) > 0 {
+		return c
+	}
+	return fresh
 }
 
 // resolveMaxValueInspectTarget routes HDFS/Hive targets that carry a HiveServer2

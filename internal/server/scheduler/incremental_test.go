@@ -309,3 +309,23 @@ func TestIsZeroNumeric(t *testing.T) {
 		t.Fatalf("expected non-zero/non-numeric values to return false")
 	}
 }
+
+func TestHigherWatermark(t *testing.T) {
+	// Numeric comparison keeps higher value regardless of string length.
+	if got := higherWatermark(int64(9), "100"); got != "100" {
+		t.Fatalf("numeric regression: got %v, want 100", got)
+	}
+	if got := higherWatermark(int64(100), "9"); got != int64(100) {
+		t.Fatalf("numeric advance: got %v, want 100", got)
+	}
+	// Lexicographic fallback for timestamps/strings.
+	if got := higherWatermark("2026-12-28 00:00:00", "2026-12-30 00:00:00"); got != "2026-12-30 00:00:00" {
+		t.Fatalf("string regression: got %v", got)
+	}
+	if got := higherWatermark(nil, "55"); got != "55" {
+		t.Fatalf("nil fresh should retain cached: got %v", got)
+	}
+	if got := higherWatermark(int64(7), ""); got != int64(7) {
+		t.Fatalf("empty cached should take fresh: got %v", got)
+	}
+}
