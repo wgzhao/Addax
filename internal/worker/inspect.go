@@ -126,6 +126,33 @@ func RunInspect(ctx context.Context, req workerproto.InspectRequestPayload) work
 		}
 		payload = map[string]any{"plugin": pluginName, "executed": len(req.Statements)}
 
+	case "max-value":
+		if strings.TrimSpace(req.Table) == "" || strings.TrimSpace(req.Column) == "" {
+			res.Error = "table and column are required for max-value"
+			return res
+		}
+		reader, ok := intro.(spi.MaxValueReader)
+		if !ok {
+			res.Error = fmt.Sprintf("plugin %q does not support max-value lookup", pluginName)
+			return res
+		}
+		val, err := reader.GetMaxValue(runCtx, rawParam, spi.MaxValueRequest{
+			Schema:          req.Schema,
+			Table:           req.Table,
+			Column:          req.Column,
+			PartitionFilter: req.Filter,
+		})
+		if err != nil {
+			res.Error = err.Error()
+			return res
+		}
+		payload = map[string]any{
+			"plugin": pluginName,
+			"table":  req.Table,
+			"column": req.Column,
+			"value":  val,
+		}
+
 	default:
 		res.Error = fmt.Sprintf("unsupported inspect action %q", req.Action)
 		return res

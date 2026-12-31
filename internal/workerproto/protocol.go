@@ -146,11 +146,13 @@ type CancelExecPayload struct {
 // DDL execution to a worker located in a specific network zone.
 type InspectRequestPayload struct {
 	RequestID  string          `json:"requestId"`
-	Action     string          `json:"action"` // "test-conn" | "schemas" | "tables" | "describe" | "plugin-schema" | "exec-ddl"
+	Action     string          `json:"action"` // "test-conn" | "schemas" | "tables" | "describe" | "plugin-schema" | "exec-ddl" | "max-value"
 	Plugin     string          `json:"plugin"`
 	Param      json.RawMessage `json:"param,omitempty"`
 	Schema     string          `json:"schema,omitempty"`
 	Table      string          `json:"table,omitempty"`
+	Column     string          `json:"column,omitempty"`
+	Filter     string          `json:"filter,omitempty"`
 	Statements []string        `json:"statements,omitempty"`
 	TimeoutSec int             `json:"timeoutSec,omitempty"`
 }

@@ -113,6 +113,51 @@ func (i *Introspector) ExecuteDDL(ctx context.Context, rawParam json.RawMessage,
 	return nil
 }
 
+// GetMaxValue queries MAX(column) from the target table, optionally filtered by
+// a partition or snapshot predicate. Returns nil when the table/partition has no rows
+// or the maximum value is NULL.
+func (i *Introspector) GetMaxValue(ctx context.Context, rawParam json.RawMessage, req spi.MaxValueRequest) (any, error) {
+	table := strings.TrimSpace(req.Table)
+	schema := strings.TrimSpace(req.Schema)
+	col := strings.TrimSpace(req.Column)
+	if table == "" || col == "" {
+		return nil, fmt.Errorf("%s max-value: table and column are required", i.dialect.Name())
+	}
+	db, _, err := i.openDB(ctx, rawParam)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+
+	target := i.dialect.QuoteIdent(table)
+	if schema != "" && !strings.EqualFold(i.dialect.Name(), "sqlite") {
+		target = i.dialect.QuoteIdent(schema) + "." + target
+	}
+	q := fmt.Sprintf("SELECT MAX(%s) FROM %s", i.dialect.QuoteIdent(col), target)
+	if pf := strings.TrimSpace(req.PartitionFilter); pf != "" {
+		q += " WHERE " + pf
+	}
+
+	var val any
+	if err := db.QueryRowContext(ctx, q).Scan(&val); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("%s max-value query %q: %w", i.dialect.Name(), q, err)
+	}
+	if val == nil {
+		return nil, nil
+	}
+	switch v := val.(type) {
+	case []byte:
+		return string(v), nil
+	case time.Time:
+		return v.Format("2006-01-02 15:04:05"), nil
+	default:
+		return v, nil
+	}
+}
+
 func (i *Introspector) ListSchemas(ctx context.Context, rawParam json.RawMessage) ([]string, error) {
 	db, _, err := i.openDB(ctx, rawParam)
 	if err != nil {

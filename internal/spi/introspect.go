@@ -54,6 +54,22 @@ type DDLExecutor interface {
 	ExecuteDDL(ctx context.Context, rawParam json.RawMessage, statements []string) error
 }
 
+// MaxValueRequest describes a target-side MAX(column) lookup used to resolve
+// incremental __max__<col> filter placeholders.
+type MaxValueRequest struct {
+	Schema          string `json:"schema,omitempty"`
+	Table           string `json:"table"`
+	Column          string `json:"column"`
+	PartitionFilter string `json:"partitionFilter,omitempty"`
+}
+
+// MaxValueReader is an optional control-plane interface implemented by target
+// plugins capable of returning the maximum value of a column in a target table
+// (optionally scoped by a partition/snapshot predicate).
+type MaxValueReader interface {
+	GetMaxValue(ctx context.Context, rawParam json.RawMessage, req MaxValueRequest) (any, error)
+}
+
 // ParamSpec describes a single configuration parameter accepted by a plugin,
 // used for dynamic UI form rendering and static validation.
 type ParamSpec struct {

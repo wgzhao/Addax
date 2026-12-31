@@ -12,18 +12,32 @@ import (
 // CollectionRuntimeSnapshot is the immutable domain context frozen into
 // Execution.DefinitionSnapshot when a collection run starts.
 type CollectionRuntimeSnapshot struct {
-	SnapshotVersion    int                      `json:"snapshotVersion"`
-	FrozenAt           int64                    `json:"frozenAt"`
-	TriggerType        string                   `json:"triggerType"`
-	BizDate            string                   `json:"bizDate"`
-	DateContext        *RunDateContext          `json:"dateContext,omitempty"`
-	Vars               map[string]string        `json:"vars,omitempty"`
-	Collection         store.Collection         `json:"collection"`
-	Source             SourceSummary            `json:"source"`
-	Target             *SourceSummary           `json:"target,omitempty"`
-	ColumnMappings     []store.ColumnMapping    `json:"columnMappings,omitempty"`
-	PartitionBindings  []store.PartitionBinding `json:"partitionBindings,omitempty"`
-	ResolvedPartitions map[string]string        `json:"resolvedPartitions,omitempty"`
+	SnapshotVersion     int                      `json:"snapshotVersion"`
+	FrozenAt            int64                    `json:"frozenAt"`
+	TriggerType         string                   `json:"triggerType"`
+	BizDate             string                   `json:"bizDate"`
+	DateContext         *RunDateContext          `json:"dateContext,omitempty"`
+	Vars                map[string]string        `json:"vars,omitempty"`
+	Collection          store.Collection         `json:"collection"`
+	Source              SourceSummary            `json:"source"`
+	Target              *SourceSummary           `json:"target,omitempty"`
+	ColumnMappings      []store.ColumnMapping    `json:"columnMappings,omitempty"`
+	PartitionBindings   []store.PartitionBinding `json:"partitionBindings,omitempty"`
+	ResolvedPartitions  map[string]string        `json:"resolvedPartitions,omitempty"`
+	IncrementalFilter   string                   `json:"incrementalFilter,omitempty"`
+	IncrementalColumn   string                   `json:"incrementalColumn,omitempty"`
+	IncrementalResolved string                   `json:"incrementalResolved,omitempty"`
+	IncrementalFallback bool                     `json:"incrementalFallback,omitempty"`
+	IncrementalWarning  string                   `json:"incrementalWarning,omitempty"`
+}
+
+// RenderOptions carries optional runtime values resolved outside the pure
+// template renderer, such as target MAX values for __max__<col> filters.
+type RenderOptions struct {
+	MaxValue           any
+	HasMaxValue        bool
+	MaxValueFallback   bool
+	IncrementalWarning string
 }
 
 // SourceSummary captures non-secret endpoint metadata for execution snapshots.
@@ -175,6 +189,24 @@ func RenderCollectionJobWithContext(
 	now time.Time,
 	extraVars map[string]string,
 ) (json.RawMessage, json.RawMessage, error) {
+	return RenderCollectionJobWithOptions(col, src, dst, mappings, partitions, triggerType, rdc, now, extraVars, RenderOptions{})
+}
+
+// RenderCollectionJobWithOptions renders an immutable Addax job JSON and frozen
+// DefinitionSnapshot using an explicit RunDateContext, generation timestamp,
+// and optional runtime RenderOptions (e.g., resolved __max__<col> values).
+func RenderCollectionJobWithOptions(
+	col *store.Collection,
+	src *store.DataSource,
+	dst *store.DataSource,
+	mappings []store.ColumnMapping,
+	partitions []store.PartitionBinding,
+	triggerType string,
+	rdc RunDateContext,
+	now time.Time,
+	extraVars map[string]string,
+	opts RenderOptions,
+) (json.RawMessage, json.RawMessage, error) {
 	if col == nil {
 		return nil, nil, fmt.Errorf("collection is required")
 	}
@@ -244,8 +276,34 @@ func RenderCollectionJobWithContext(
 	if pk := strings.TrimSpace(col.SplitPK); pk != "" {
 		readerParam["splitPk"] = pk
 	}
+	var incFilter, incCol, incResolved, incWarning string
+	var incFallback bool
 	if flt := strings.TrimSpace(expandVars(col.Filter, vars)); flt != "" {
-		readerParam["where"] = flt
+		if IsIncrementalFilter(flt) {
+			incFilter = flt
+			incCol = IncrementalColumn(flt)
+			incWarning = opts.IncrementalWarning
+			switch {
+			case opts.HasMaxValue:
+				pred, predErr := FormatIncrementalPredicate(src.Plugin, activeMappings, incCol, opts.MaxValue)
+				if predErr != nil {
+					incFallback = true
+					incWarning = predErr.Error()
+					incResolved = DefaultFilterForPlugin(src.Plugin)
+				} else {
+					incResolved = pred
+				}
+			case opts.MaxValueFallback:
+				incFallback = true
+				incResolved = DefaultFilterForPlugin(src.Plugin)
+			default:
+				// First collection run (no previous watermark): run without lower bound.
+				incResolved = DefaultFilterForPlugin(src.Plugin)
+			}
+			applyFilterParam(readerParam, src.Plugin, incResolved)
+		} else {
+			applyFilterParam(readerParam, src.Plugin, flt)
+		}
 	}
 
 	writerPlugin := "streamwriter"
@@ -375,9 +433,14 @@ func RenderCollectionJobWithContext(
 			TargetFamily: src.TargetFamily,
 			Enabled:      src.Enabled,
 		},
-		ColumnMappings:     activeMappings,
-		PartitionBindings:  partitions,
-		ResolvedPartitions: resolvedParts,
+		ColumnMappings:      activeMappings,
+		PartitionBindings:   partitions,
+		ResolvedPartitions:  resolvedParts,
+		IncrementalFilter:   incFilter,
+		IncrementalColumn:   incCol,
+		IncrementalResolved: incResolved,
+		IncrementalFallback: incFallback,
+		IncrementalWarning:  incWarning,
 	}
 	if dst != nil {
 		snap.Target = &SourceSummary{
@@ -534,4 +597,22 @@ func setMongoCollectionParam(param map[string]any, dbName, collName string) {
 	if dbName != "" {
 		param["database"] = dbName
 	}
+}
+
+func applyFilterParam(param map[string]any, plugin, filter string) {
+	if isMongoPlugin(plugin) {
+		param["query"] = filter
+		return
+	}
+	if isElasticsearchPlugin(plugin) {
+		if searchArr, ok := param["search"].([]any); ok && len(searchArr) > 0 {
+			if s0, ok := searchArr[0].(map[string]any); ok {
+				s0["query"] = filter
+				return
+			}
+		}
+		param["search"] = []any{map[string]any{"query": filter}}
+		return
+	}
+	param["where"] = filter
 }

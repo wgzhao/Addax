@@ -237,6 +237,14 @@ func (s *sqlStore) migrate() error {
 			detected_at BIGINT NOT NULL
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_schema_changes_col_time ON schema_changes(collection_id, detected_at DESC);`,
+		`CREATE TABLE IF NOT EXISTS collection_watermarks (
+			collection_id TEXT NOT NULL,
+			column_name TEXT NOT NULL,
+			max_value TEXT NOT NULL DEFAULT '',
+			last_biz_date TEXT NOT NULL DEFAULT '',
+			updated_at BIGINT NOT NULL,
+			PRIMARY KEY (collection_id, column_name)
+		);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
@@ -775,6 +783,34 @@ func (s *sqlStore) ClearCollectionWaitSchema(ctx context.Context, id string, upd
 		SET collection_status = 'N', updated_at = ?
 		WHERE id = ? AND paused = 0 AND collection_status = 'U'
 	`, updatedAt, id)
+	return err
+}
+
+func (s *sqlStore) GetCollectionWatermark(ctx context.Context, collectionID, columnName string) (*CollectionWatermark, error) {
+	var wm CollectionWatermark
+	err := s.queryRow(ctx, `
+		SELECT collection_id, column_name, max_value, last_biz_date, updated_at
+		FROM collection_watermarks
+		WHERE collection_id = ? AND column_name = ?
+	`, collectionID, columnName).Scan(&wm.CollectionID, &wm.ColumnName, &wm.MaxValue, &wm.LastBizDate, &wm.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &wm, nil
+}
+
+func (s *sqlStore) UpsertCollectionWatermark(ctx context.Context, wm *CollectionWatermark) error {
+	_, err := s.exec(ctx, `
+		INSERT INTO collection_watermarks (collection_id, column_name, max_value, last_biz_date, updated_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT (collection_id, column_name) DO UPDATE SET
+		    max_value = excluded.max_value,
+		    last_biz_date = excluded.last_biz_date,
+		    updated_at = excluded.updated_at
+	`, wm.CollectionID, wm.ColumnName, wm.MaxValue, wm.LastBizDate, wm.UpdatedAt)
 	return err
 }
 

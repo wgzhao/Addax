@@ -529,18 +529,27 @@ func (s *Server) handlePreviewCollectionJob(w http.ResponseWriter, r *http.Reque
 	} else {
 		rdc = s.scheduler.Calendar().ContextForRunWithCtx(r.Context(), bizDate)
 	}
-	jobCfg, defSnap, err := scheduler.RenderCollectionJobWithContext(col, src, dst, mappings, partitions, store.TriggerManual, rdc, s.scheduler.Calendar().NowInLocation(r.Context(), now), nil)
+	var previewVars map[string]string
+	if rm := strings.TrimSpace(r.URL.Query().Get("refreshMax")); strings.EqualFold(rm, "true") || rm == "1" {
+		previewVars = map[string]string{"__refresh_max__": "true"}
+	}
+	renderOpts := s.scheduler.LookupIncrementalRenderOptions(r.Context(), col, dst, mappings, partitions, store.TriggerManual, bizDate, previewVars)
+	jobCfg, defSnap, err := scheduler.RenderCollectionJobWithOptions(col, src, dst, mappings, partitions, store.TriggerManual, rdc, s.scheduler.Calendar().NowInLocation(r.Context(), now), nil, renderOpts)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"collectionId":       col.ID,
 		"bizDate":            bizDate,
 		"dateContext":        rdc,
 		"jobConfig":          jobCfg,
 		"definitionSnapshot": defSnap,
-	})
+	}
+	if renderOpts.IncrementalWarning != "" {
+		resp["incrementalWarning"] = renderOpts.IncrementalWarning
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleRunCollection(w http.ResponseWriter, r *http.Request) {

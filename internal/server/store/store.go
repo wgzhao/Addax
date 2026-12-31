@@ -301,6 +301,16 @@ type SchemaChange struct {
 	DetectedAt    int64  `json:"detectedAt"`
 }
 
+// CollectionWatermark caches the monotonic high-water mark for a collection's
+// __max__<col> incremental filter (replacing legacy addax-admin Redis keys).
+type CollectionWatermark struct {
+	CollectionID string `json:"collectionId"`
+	ColumnName   string `json:"columnName"`
+	MaxValue     string `json:"maxValue"`
+	LastBizDate  string `json:"lastBizDate"`
+	UpdatedAt    int64  `json:"updatedAt"`
+}
+
 // Store is the database-agnostic persistence interface for addax-server.
 type Store interface {
 	Close() error
@@ -327,6 +337,8 @@ type Store interface {
 	UpdateCollectionRunState(ctx context.Context, id, execStatus, execID, bizDate string, runAt int64, isManual bool) error
 	SetCollectionWaitSchema(ctx context.Context, id string, updatedAt int64) error
 	ClearCollectionWaitSchema(ctx context.Context, id string, updatedAt int64) error
+	GetCollectionWatermark(ctx context.Context, collectionID, columnName string) (*CollectionWatermark, error)
+	UpsertCollectionWatermark(ctx context.Context, wm *CollectionWatermark) error
 
 	// Column Mappings, Partition Bindings & Schema Changes
 	ListColumnMappings(ctx context.Context, collectionID string) ([]ColumnMapping, error)
