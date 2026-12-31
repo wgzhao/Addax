@@ -41,8 +41,8 @@ func TestIntrospectorSQLiteEndToEnd(t *testing.T) {
 	_, err = db.Exec(`
 		CREATE TABLE users (
 			id INTEGER PRIMARY KEY,
-			name VARCHAR(64) NOT NULL,
-			score DOUBLE,
+			name VARCHAR(64) NOT NULL DEFAULT 'guest',
+			score DOUBLE DEFAULT 0,
 			created_at TIMESTAMP
 		);
 		CREATE VIEW active_users AS SELECT id, name FROM users;
@@ -95,8 +95,14 @@ func TestIntrospectorSQLiteEndToEnd(t *testing.T) {
 	if meta.Columns[1].Name != "name" || meta.Columns[1].Nullable {
 		t.Fatalf("expected name NOT NULL, got %+v", meta.Columns[1])
 	}
+	if meta.Columns[1].DefaultValue != "'guest'" {
+		t.Fatalf("expected name default 'guest', got %q", meta.Columns[1].DefaultValue)
+	}
 	if meta.Columns[2].CanonicalType != "double" {
 		t.Fatalf("expected score canonical type double, got %+v", meta.Columns[2])
+	}
+	if meta.Columns[2].DefaultValue != "0" {
+		t.Fatalf("expected score default 0, got %q", meta.Columns[2].DefaultValue)
 	}
 }
 
@@ -112,5 +118,108 @@ func TestBuildIntrospectSQLCoverage(t *testing.T) {
 		if q := buildDescribeTableSQL(d, "app", "orders", "admin"); q == "" {
 			t.Errorf("empty DescribeTable SQL for %s", d)
 		}
+	}
+
+	// Verify dialect-specific metadata columns and compatibility guards.
+	listChecks := map[string]string{
+		"mysql":      "TABLE_ROWS",
+		"doris":      "TABLE_ROWS",
+		"starrocks":  "TABLE_ROWS",
+		"postgresql": "reltuples",
+		"greenplum":  "reltuples",
+		"oracle":     "tb.NUM_ROWS",
+		"sqlserver":  "sys.partitions",
+		"clickhouse": "total_rows",
+	}
+	for d, want := range listChecks {
+		q := buildListTablesSQL(d, "app", "admin")
+		if !strings.Contains(q, want) {
+			t.Errorf("buildListTablesSQL(%s) missing %q:\n%s", d, want, q)
+		}
+	}
+
+	descChecks := map[string][]string{
+		"mysql":      {"auto_increment", "COLUMN_DEFAULT"},
+		"doris":      {"auto_increment", "COLUMN_DEFAULT"},
+		"starrocks":  {"auto_increment", "COLUMN_DEFAULT"},
+		"postgresql": {"is_identity", "nextval(", "column_default"},
+		"greenplum":  {"nextval(", "column_default"},
+		"sqlserver":  {"IsIdentity", "COLUMN_DEFAULT"},
+		"clickhouse": {"default_expression"},
+	}
+	for d, wants := range descChecks {
+		q := buildDescribeTableSQL(d, "app", "orders", "admin")
+		for _, w := range wants {
+			if !strings.Contains(q, w) {
+				t.Errorf("buildDescribeTableSQL(%s) missing %q:\n%s", d, w, q)
+			}
+		}
+	}
+	if q := buildDescribeTableSQL("greenplum", "app", "orders", "admin"); strings.Contains(q, "is_identity") {
+		t.Errorf("greenplum describe SQL must not reference is_identity (GP6 compat):\n%s", q)
+	}
+	if q := buildDescribeTableSQL("oracle", "app", "orders", "admin"); strings.Contains(q, "DATA_DEFAULT") {
+		t.Errorf("oracle describe SQL must not reference LONG DATA_DEFAULT:\n%s", q)
+	}
+	if q := buildListTablesSQL("oracle", "app", "admin"); strings.Contains(q, " at.") {
+		t.Errorf("oracle list tables SQL must avoid reserved-word alias 'at':\n%s", q)
+	}
+}
+
+func TestParseHiveDescribeMetadata(t *testing.T) {
+	d := testSQLiteDialect{}
+
+	// 1. Unpartitioned table.
+	plain := parseHiveDescribeMetadata(d, "ods", "dim_user", []hiveDescribeRow{
+		{name: "id", dataType: "bigint", comment: "user id"},
+		{name: "name", dataType: "string", comment: "user name"},
+	})
+	if len(plain.Columns) != 2 || len(plain.Partitions) != 0 {
+		t.Fatalf("unexpected plain hive metadata: cols=%+v parts=%+v", plain.Columns, plain.Partitions)
+	}
+
+	// 2. Partitioned table with blank lines, # col_name, duplicate partition guard,
+	//    and trailing # Detailed Table Information section.
+	part := parseHiveDescribeMetadata(d, "ods", "fact_orders", []hiveDescribeRow{
+		{name: "order_id", dataType: "bigint", comment: "pk"},
+		{name: "amount", dataType: "double", comment: "amt"},
+		{name: "dt", dataType: "string", comment: "biz date"},
+		{name: "region", dataType: "string", comment: "geo"},
+		{name: "", dataType: "", comment: ""},
+		{name: "# Partition Information", dataType: "", comment: ""},
+		{name: "# col_name", dataType: "data_type", comment: "comment"},
+		{name: "", dataType: "", comment: ""},
+		{name: "dt", dataType: "string", comment: "biz date"},
+		{name: "region", dataType: "string", comment: "geo"},
+		{name: "DT", dataType: "string", comment: "dup ignored"},
+		{name: "", dataType: "", comment: ""},
+		{name: "# Detailed Table Information", dataType: "", comment: ""},
+		{name: "Database:", dataType: "ods", comment: ""},
+	})
+	if len(part.Columns) != 4 {
+		t.Fatalf("expected 4 columns, got %+v", part.Columns)
+	}
+	if len(part.Partitions) != 2 {
+		t.Fatalf("expected 2 deduplicated partitions, got %+v", part.Partitions)
+	}
+	if part.Partitions[0].Name != "dt" || part.Partitions[0].RawType != "string" || part.Partitions[0].Comment != "biz date" {
+		t.Fatalf("unexpected first partition: %+v", part.Partitions[0])
+	}
+	if part.Partitions[1].Name != "region" || part.Partitions[1].CanonicalType != "string" {
+		t.Fatalf("unexpected second partition: %+v", part.Partitions[1])
+	}
+
+	// 3. Direct transition to # Detailed Table Information without blank line.
+	compact := parseHiveDescribeMetadata(d, "ods", "fact_events", []hiveDescribeRow{
+		{name: "event_id", dataType: "string"},
+		{name: "pt", dataType: "string"},
+		{name: "# Partition Information"},
+		{name: "# col_name", dataType: "data_type"},
+		{name: "pt", dataType: "string"},
+		{name: "# Detailed Table Information"},
+		{name: "Owner:", dataType: "hive"},
+	})
+	if len(compact.Columns) != 2 || len(compact.Partitions) != 1 || compact.Partitions[0].Name != "pt" {
+		t.Fatalf("unexpected compact hive metadata: cols=%+v parts=%+v", compact.Columns, compact.Partitions)
 	}
 }
