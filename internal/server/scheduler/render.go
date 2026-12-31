@@ -233,12 +233,12 @@ func RenderCollectionJobWithContext(
 	}
 
 	if sourceTableRef != "" {
-		if conns, ok := readerParam["connection"].([]any); ok && len(conns) > 0 {
+		if isMongoPlugin(src.Plugin) {
+			setMongoCollectionParam(readerParam, col.SourceSchema, col.SourceTable)
+		} else if conns, ok := readerParam["connection"].([]any); ok && len(conns) > 0 {
 			if c0, ok := conns[0].(map[string]any); ok {
 				c0["table"] = []string{sourceTableRef}
 			}
-		} else if strings.Contains(strings.ToLower(src.Plugin), "mongo") {
-			readerParam["collectionName"] = col.SourceTable
 		}
 	}
 	if pk := strings.TrimSpace(col.SplitPK); pk != "" {
@@ -261,7 +261,9 @@ func RenderCollectionJobWithContext(
 		}
 		targetTableRef := qualifyTable(dst.Plugin, col.TargetSchema, targetTable)
 		if targetTableRef != "" {
-			if conns, ok := writerParam["connection"].([]any); ok && len(conns) > 0 {
+			if isMongoPlugin(dst.Plugin) {
+				setMongoCollectionParam(writerParam, col.TargetSchema, targetTable)
+			} else if conns, ok := writerParam["connection"].([]any); ok && len(conns) > 0 {
 				if c0, ok := conns[0].(map[string]any); ok {
 					c0["table"] = []string{targetTableRef}
 				}
@@ -501,5 +503,35 @@ func applyOverrides(dst map[string]any, raw json.RawMessage) {
 	}
 	for k, v := range ovr {
 		dst[k] = v
+	}
+}
+
+func isMongoPlugin(plugin string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(plugin)), "mongo")
+}
+
+func setMongoCollectionParam(param map[string]any, dbName, collName string) {
+	collName = strings.TrimSpace(collName)
+	dbName = strings.TrimSpace(dbName)
+	if conns, ok := param["connection"].([]any); ok && len(conns) > 0 {
+		if c0, ok := conns[0].(map[string]any); ok {
+			if collName != "" {
+				c0["collection"] = collName
+			}
+			if dbName != "" {
+				if _, hasTopDB := param["database"]; hasTopDB {
+					param["database"] = dbName
+				} else {
+					c0["database"] = dbName
+				}
+			}
+			return
+		}
+	}
+	if collName != "" {
+		param["collection"] = collName
+	}
+	if dbName != "" {
+		param["database"] = dbName
 	}
 }
