@@ -11,6 +11,9 @@ import type {
   CollectableTableView,
   Collection,
   CollectionPayload,
+  CollectionPlanCommitResponse,
+  CollectionPlanPreviewResponse,
+  CollectionPlanRequest,
   ColumnMapping,
   DashboardSummary,
   DataSource,
@@ -78,6 +81,13 @@ export const dataSourceService = {
         { timeoutMs: 60000 }
       )
     ).tables || [],
+  recentTargetSchemas: async (sourceId: string, targetId?: string, limit = 10) =>
+    (
+      await api.get<{ schemas?: string[] }>(
+        `/datasources/${encodeURIComponent(sourceId)}/recent-target-schemas`,
+        { targetId: targetId || undefined, limit }
+      )
+    ).schemas || [],
   testConnection: (payload: {
     datasourceId?: string;
     plugin?: string;
@@ -151,6 +161,10 @@ export const collectionService = {
       {},
       { timeoutMs: 60000 }
     ),
+  previewPlans: (payload: CollectionPlanRequest) =>
+    api.post<CollectionPlanPreviewResponse>('/collections/plans/preview', payload, { timeoutMs: 120000 }),
+  commitPlans: (payload: CollectionPlanRequest) =>
+    api.post<CollectionPlanCommitResponse>('/collections/plans/commit', payload, { timeoutMs: 180000 }),
 };
 
 export const schemaChangeService = {

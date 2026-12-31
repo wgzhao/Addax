@@ -1,314 +1,688 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { AlertCircle, ArrowLeft, CheckCircle2, Loader2, Search } from 'lucide-react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  Database,
+  Loader2,
+  Rocket,
+  ShieldCheck,
+} from 'lucide-react';
 import { toast } from 'sonner';
 import { PageHeader } from '@/components/common/page-header';
-import { Alert } from '@/components/ui/alert';
+import { BatchConfigStep, validateBatchConfig } from '@/components/table/batch/batch-config-step';
+import { BatchDoneStep } from '@/components/table/batch/batch-done-step';
+import { BatchReviewStep } from '@/components/table/batch/batch-review-step';
+import { BatchSourceStep } from '@/components/table/batch/batch-source-step';
+import { BatchTableStep } from '@/components/table/batch/batch-table-step';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { Checkbox } from '@/components/ui/checkbox';
-import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
-import { NativeSelect } from '@/components/ui/native-select';
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useAuth } from '@/hooks/use-auth';
+import { validatePlanRow } from '@/lib/collection-plan';
+import {
+  buildTargetOptionsPayload,
+  createInitialBatchConfig,
+  defaultFilterForSource,
+  inheritHdfsDefaults,
+  isCaseInsensitiveTarget,
+  isUnsupportedConstantColumnSource,
+  normalizePartitionBindings,
+  renderTargetTableName,
+  resolveTargetKind,
+  type BatchConfigState,
+} from '@/lib/target-options';
 import { collectionService, dataSourceService } from '@/services';
-import type { CollectableTableView } from '@/types';
+import type {
+  CollectableTableView,
+  CollectionPlanCommitItem,
+  CollectionPlanPreviewItem,
+  CollectionPlanRequest,
+  ColumnMapping,
+} from '@/types';
+
+const STEPS = [
+  { id: 1, title: '选择采集路由' },
+  { id: 2, title: '选择采集表' },
+  { id: 3, title: '配置目标策略' },
+  { id: 4, title: '预览与校验' },
+  { id: 5, title: '创建结果' },
+] as const;
 
 export function BatchAddPage() {
+  const navigate = useNavigate();
   const { canOperateSource } = useAuth();
   const [searchParams] = useSearchParams();
 
-  const { data: sources = [] } = useQuery({ queryKey: ['datasources'], queryFn: dataSourceService.listAll });
+  const { data: allSources = [] } = useQuery({
+    queryKey: ['datasources'],
+    queryFn: dataSourceService.listAll,
+  });
 
-  const [sourceId, setSourceId] = useState(searchParams.get('sourceId') || '');
-  const [sourceSchema, setSourceSchema] = useState('');
-  const [schemas, setSchemas] = useState<string[]>([]);
-  const [targetId, setTargetId] = useState('');
-  const [targetSchema, setTargetSchema] = useState('');
-
-  const [writeMode, setWriteMode] = useState('overwrite');
-  const [schemaMode, setSchemaMode] = useState<'MANAGED' | 'EXTERNAL'>('MANAGED');
-  const [parallelism, setParallelism] = useState(1);
-  const [targetPrefix, setTargetPrefix] = useState('');
-  const [scheduleCron, setScheduleCron] = useState('');
-
-  const [probing, setProbing] = useState(false);
-  const [tables, setTables] = useState<CollectableTableView[]>([]);
-  const [selected, setSelected] = useState<string[]>([]);
-  const [filterText, setFilterText] = useState('');
-  const [submitting, setSubmitting] = useState(false);
-  const [results, setResults] = useState<Array<{ table: string; ok: boolean; msg: string; id?: string }>>([]);
-
-  useEffect(() => {
-    setSchemas([]);
-    setSourceSchema('');
-    setTables([]);
-    setSelected([]);
-    if (!sourceId) return;
-    dataSourceService
-      .listSchemas({ datasourceId: sourceId })
-      .then(list => {
-        setSchemas(list);
-        if (list.length === 1) setSourceSchema(list[0]);
-      })
-      .catch(() => {});
-  }, [sourceId]);
-
-  const canOperate = canOperateSource(sourceId);
-
-  const filteredTables = useMemo(() => {
-    const q = filterText.trim().toLowerCase();
-    if (!q) return tables;
-    return tables.filter(t => t.name.toLowerCase().includes(q) || (t.comment || '').toLowerCase().includes(q));
-  }, [tables, filterText]);
-
-  const availableNames = useMemo(
-    () => filteredTables.filter(t => t.state === 'AVAILABLE').map(t => t.name),
-    [filteredTables]
+  // Step 1 filtered datasources: enabled + OPERATE for readers, enabled for writers.
+  const readerSources = useMemo(
+    () =>
+      allSources.filter(
+        d => d.kind !== 'writer' && d.enabled !== false && canOperateSource(d.id)
+      ),
+    [allSources, canOperateSource]
+  );
+  const writerTargets = useMemo(
+    () => allSources.filter(d => d.kind === 'writer' && d.enabled !== false),
+    [allSources]
   );
 
-  const probe = async () => {
+  // Wizard step (1..5)
+  const [step, setStep] = useState<number>(1);
+
+  // Step 1: 4-tuple route
+  const [sourceId, setSourceId] = useState<string>(searchParams.get('sourceId') || '');
+  const [sourceSchema, setSourceSchema] = useState<string>('');
+  const [sourceSchemas, setSourceSchemas] = useState<string[]>([]);
+  const [loadingSourceSchemas, setLoadingSourceSchemas] = useState(false);
+
+  const [targetId, setTargetId] = useState<string>('');
+  const [targetSchema, setTargetSchema] = useState<string>('');
+  const [targetSchemas, setTargetSchemas] = useState<string[]>([]);
+  const [recentTargetSchemas, setRecentTargetSchemas] = useState<string[]>([]);
+  const [loadingTargetSchemas, setLoadingTargetSchemas] = useState(false);
+  const targetSchemaManualRef = useRef(false);
+
+  const selectedSource = useMemo(
+    () => readerSources.find(d => d.id === sourceId) || null,
+    [readerSources, sourceId]
+  );
+  const selectedTarget = useMemo(
+    () => writerTargets.find(d => d.id === targetId) || null,
+    [writerTargets, targetId]
+  );
+  const targetKind = useMemo(() => resolveTargetKind(selectedTarget), [selectedTarget]);
+  const caseInsensitive = useMemo(() => isCaseInsensitiveTarget(selectedTarget), [selectedTarget]);
+  const disableBusinessDate = useMemo(
+    () => isUnsupportedConstantColumnSource(selectedSource),
+    [selectedSource]
+  );
+
+  // Step 2: probed tables & selected table names
+  const [probingTables, setProbingTables] = useState(false);
+  const [probedRouteKey, setProbedRouteKey] = useState('');
+  const [tables, setTables] = useState<CollectableTableView[]>([]);
+  const [selectedTables, setSelectedTables] = useState<string[]>([]);
+
+  // Step 3: target strategy & options
+  const [config, setConfig] = useState<BatchConfigState>(() =>
+    createInitialBatchConfig(null, null)
+  );
+
+  // Step 4: preview items, included subset, per-table editable mappings
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewItems, setPreviewItems] = useState<CollectionPlanPreviewItem[]>([]);
+  const [includedTables, setIncludedTables] = useState<string[]>([]);
+  const [mappingsByTable, setMappingsByTable] = useState<Record<string, ColumnMapping[]>>({});
+
+  // Step 5: commit results (supports merging across retry-failed runs)
+  const [committing, setCommitting] = useState(false);
+  const [commitResults, setCommitResults] = useState<CollectionPlanCommitItem[]>([]);
+
+  const currentRouteKey = `${sourceId}::${sourceSchema.trim()}::${targetId}::${targetSchema.trim()}`;
+
+  const resetDownstream = useCallback(() => {
+    setProbedRouteKey('');
+    setTables([]);
+    setSelectedTables([]);
+    setPreviewItems([]);
+    setIncludedTables([]);
+    setMappingsByTable({});
+    setCommitResults([]);
+  }, []);
+
+  // Load source schemas when sourceId changes.
+  const fetchSourceSchemas = useCallback(async (id: string) => {
+    if (!id) return;
+    setLoadingSourceSchemas(true);
+    try {
+      const list = await dataSourceService.listSchemas({ datasourceId: id });
+      setSourceSchemas(list);
+      if (list.length === 1) {
+        setSourceSchema(prev => prev || list[0]);
+      }
+    } catch {
+      setSourceSchemas([]);
+    } finally {
+      setLoadingSourceSchemas(false);
+    }
+  }, []);
+
+  const fetchTargetSchemas = useCallback(async (id: string) => {
+    if (!id) return;
+    setLoadingTargetSchemas(true);
+    try {
+      const list = await dataSourceService.listSchemas({ datasourceId: id });
+      setTargetSchemas(list);
+    } catch {
+      setTargetSchemas([]);
+    } finally {
+      setLoadingTargetSchemas(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    setSourceSchemas([]);
+    setSourceSchema('');
+    resetDownstream();
     if (!sourceId) return;
-    setProbing(true);
-    setSelected([]);
-    setResults([]);
+    void fetchSourceSchemas(sourceId);
+  }, [sourceId, fetchSourceSchemas, resetDownstream]);
+
+  // Update default filter when selectedSource changes.
+  useEffect(() => {
+    if (!selectedSource) return;
+    setConfig(prev => ({
+      ...prev,
+      filter: defaultFilterForSource(selectedSource),
+      rdbms: isUnsupportedConstantColumnSource(selectedSource)
+        ? { ...prev.rdbms, businessDateColumn: '' }
+        : prev.rdbms,
+    }));
+  }, [selectedSource]);
+
+  // Inherit HDFS defaults & reset partitions when selectedTarget changes.
+  useEffect(() => {
+    if (!selectedTarget) return;
+    const kind = resolveTargetKind(selectedTarget);
+    const hdfs = inheritHdfsDefaults(selectedTarget);
+    setConfig(prev => ({
+      ...prev,
+      hdfs: {
+        ...prev.hdfs,
+        storageFormat: hdfs.storageFormat,
+        compressFormat: hdfs.compressFormat,
+      },
+      partitions:
+        kind === 'HDFS'
+          ? prev.partitions.length > 0
+            ? prev.partitions
+            : [
+                {
+                  ordinalNo: 1,
+                  partitionName: 'logdate',
+                  partitionType: 'string',
+                  valueType: 'BIZ_DATE',
+                  dateFormat: 'yyyyMMdd',
+                },
+              ]
+          : [],
+    }));
+  }, [selectedTarget]);
+
+  // Fetch recent target schemas whenever (sourceId, targetId) changes.
+  useEffect(() => {
+    setRecentTargetSchemas([]);
+    if (!sourceId || !targetId) return;
+    dataSourceService
+      .recentTargetSchemas(sourceId, targetId, 10)
+      .then(list => {
+        setRecentTargetSchemas(list);
+        if (!targetSchemaManualRef.current && list.length > 0) {
+          setTargetSchema(prev => prev || list[0]);
+        }
+      })
+      .catch(() => {});
+  }, [sourceId, targetId]);
+
+  // Browser leave protection when wizard has in-progress work before Step 5.
+  const hasProgress = step > 1 && step < 5 && (selectedTables.length > 0 || previewItems.length > 0);
+  useEffect(() => {
+    if (!hasProgress) return;
+    const handler = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handler);
+    return () => window.removeEventListener('beforeunload', handler);
+  }, [hasProgress]);
+
+  const handleLeave = () => {
+    if (hasProgress && !window.confirm('当前向导尚未提交创建，确定离开并放弃已配置内容吗？')) {
+      return;
+    }
+    navigate('/table');
+  };
+
+  // Probe collectable tables for Step 2.
+  const probeTables = useCallback(async () => {
+    if (!sourceId || !targetId) return;
+    setProbingTables(true);
     try {
       const list = await dataSourceService.collectableTables(sourceId, {
-        schema: sourceSchema || undefined,
-        targetId: targetId || undefined,
-        targetSchema: targetSchema || undefined,
+        schema: sourceSchema.trim() || undefined,
+        targetId,
+        targetSchema: targetSchema.trim() || undefined,
       });
       setTables(list);
-      const avail = list.filter(t => t.state === 'AVAILABLE').length;
-      toast.info(`探测到 ${list.length} 张表（可添加 ${avail} 张）`);
+      setProbedRouteKey(currentRouteKey);
+      const availSet = new Set(list.filter(t => t.state === 'AVAILABLE').map(t => t.name));
+      setSelectedTables(prev => prev.filter(n => availSet.has(n)));
     } catch (err) {
-      toast.error(`探测失败: ${err instanceof Error ? err.message : err}`);
+      toast.error(`探测可采集表失败: ${err instanceof Error ? err.message : err}`);
     } finally {
-      setProbing(false);
+      setProbingTables(false);
+    }
+  }, [sourceId, sourceSchema, targetId, targetSchema, currentRouteKey]);
+
+  // Build plan request payload for Preview or Commit.
+  const buildPlanRequest = useCallback(
+    (tableNames: string[], isCommit: boolean): CollectionPlanRequest => {
+      const targetOptions = buildTargetOptionsPayload(targetKind, config, disableBusinessDate);
+      const partitions = normalizePartitionBindings(targetKind, config.partitions);
+      const previewBySource = new Map(previewItems.map(i => [i.sourceTable, i]));
+
+      return {
+        sourceId,
+        sourceSchema: sourceSchema.trim(),
+        targetId,
+        targetSchema: targetSchema.trim(),
+        writeMode: config.writeMode,
+        schemaMode: config.schemaMode,
+        parallelism: config.parallelism,
+        scheduleCron: config.scheduleCron.trim() || undefined,
+        targetOptions,
+        partitions: partitions.length > 0 ? partitions : undefined,
+        items: tableNames.map(srcTable => {
+          const prevItem = previewBySource.get(srcTable);
+          const targetTable =
+            prevItem?.targetTable ||
+            renderTargetTableName(config.tableNameTemplate, srcTable, sourceSchema.trim());
+          const editedMappings = mappingsByTable[srcTable] || prevItem?.mappings;
+          return {
+            sourceTable: srcTable,
+            targetTable,
+            filter: config.filter.trim() || undefined,
+            ...(isCommit && editedMappings && editedMappings.length > 0
+              ? { columnMappings: editedMappings }
+              : {}),
+            ...(isCommit && prevItem?.targetSchemaFingerprint
+              ? { targetSchemaFingerprint: prevItem.targetSchemaFingerprint }
+              : {}),
+          };
+        }),
+      };
+    },
+    [
+      targetKind,
+      config,
+      disableBusinessDate,
+      previewItems,
+      sourceId,
+      sourceSchema,
+      targetId,
+      targetSchema,
+      mappingsByTable,
+    ]
+  );
+
+  // Run Step 4 preview.
+  const runPreview = useCallback(
+    async (tableNames: string[], preserveSelection = false) => {
+      if (tableNames.length === 0) return;
+      setPreviewLoading(true);
+      try {
+        const resp = await collectionService.previewPlans(buildPlanRequest(tableNames, false));
+        setPreviewItems(resp.items || []);
+
+        const nextMappings: Record<string, ColumnMapping[]> = {};
+        const autoIncluded: string[] = [];
+        for (const item of resp.items || []) {
+          nextMappings[item.sourceTable] = item.mappings || [];
+          if (item.canCommit && item.status !== 'ERROR') {
+            autoIncluded.push(item.sourceTable);
+          }
+        }
+        setMappingsByTable(nextMappings);
+        if (!preserveSelection) {
+          setIncludedTables(autoIncluded);
+        }
+        if (resp.errorCount > 0) {
+          toast.warning(`预检完成：通过 ${resp.readyCount}，告警 ${resp.warningCount}，阻断 ${resp.errorCount}`);
+        } else {
+          toast.success(`预检完成：${resp.total} 张表均可提交`);
+        }
+      } catch (err) {
+        toast.error(`预检失败: ${err instanceof Error ? err.message : err}`);
+      } finally {
+        setPreviewLoading(false);
+      }
+    },
+    [buildPlanRequest]
+  );
+
+  // Run Step 5 commit.
+  const runCommit = async () => {
+    if (includedTables.length === 0) return;
+    setCommitting(true);
+    try {
+      const resp = await collectionService.commitPlans(buildPlanRequest(includedTables, true));
+      const newItems = resp.items || [];
+      // Merge with previously CREATED items when retrying failed items.
+      setCommitResults(prev => {
+        const merged = new Map<string, CollectionPlanCommitItem>();
+        for (const old of prev) {
+          if (old.status === 'CREATED') {
+            merged.set(old.sourceTable, old);
+          }
+        }
+        for (const cur of newItems) {
+          merged.set(cur.sourceTable, cur);
+        }
+        return Array.from(merged.values());
+      });
+      setStep(5);
+      if (resp.failedCount > 0) {
+        toast.warning(`创建完成：成功 ${resp.createdCount} 张，失败 ${resp.failedCount} 张`);
+      } else {
+        toast.success(`成功创建 ${resp.createdCount} 张采集表`);
+      }
+    } catch (err) {
+      toast.error(`提交创建失败: ${err instanceof Error ? err.message : err}`);
+    } finally {
+      setCommitting(false);
     }
   };
 
-  const toggleAll = (checked: boolean) => {
-    setSelected(checked ? availableNames : []);
-  };
+  // Validation gates for each step's Next button.
+  const step1Valid = Boolean(
+    sourceId && sourceSchema.trim() && targetId && targetSchema.trim()
+  );
+  const step2Valid = selectedTables.length > 0;
+  const step3Validation = useMemo(
+    () =>
+      validateBatchConfig(
+        config,
+        selectedTables,
+        sourceSchema.trim(),
+        targetKind,
+        caseInsensitive
+      ),
+    [config, selectedTables, sourceSchema, targetKind, caseInsensitive]
+  );
 
-  const toggleOne = (name: string) => {
-    setSelected(prev => (prev.includes(name) ? prev.filter(n => n !== name) : [...prev, name]));
-  };
-
-  const submitBatch = async () => {
-    if (!selected.length || !canOperate) return;
-    setSubmitting(true);
-    const out: Array<{ table: string; ok: boolean; msg: string; id?: string }> = [];
-    for (const tbl of selected) {
-      try {
-        const col = await collectionService.create({
-          sourceId,
-          sourceSchema,
-          sourceTable: tbl,
-          targetId,
-          targetSchema,
-          targetTable: `${targetPrefix}${tbl}`,
-          writeMode,
-          schemaMode,
-          parallelism: Number(parallelism) || 1,
-          scheduleCron: scheduleCron.trim() || undefined,
-        });
-        out.push({ table: tbl, ok: true, msg: `创建成功 (${col.id})`, id: col.id });
-      } catch (err) {
-        out.push({ table: tbl, ok: false, msg: err instanceof Error ? err.message : '创建失败' });
+  const step4BlockingReason = useMemo(() => {
+    if (previewLoading) return '正在执行预检…';
+    if (includedTables.length === 0) return '请至少勾选 1 张有效表纳入创建';
+    const bySource = new Map(previewItems.map(i => [i.sourceTable, i]));
+    for (const tbl of includedTables) {
+      const item = bySource.get(tbl);
+      if (!item) continue;
+      const v = validatePlanRow(item, mappingsByTable[tbl] || item.mappings || []);
+      if (!v.valid) {
+        return `${tbl}: ${v.issues[0]?.message || '存在阻断项'}`;
       }
     }
-    setResults(out);
-    setSelected([]);
-    setSubmitting(false);
-    const okCount = out.filter(x => x.ok).length;
-    const failCount = out.length - okCount;
-    toast[failCount ? 'warning' : 'success'](`批量创建完成：成功 ${okCount}，失败 ${failCount}`);
-    await probe();
+    return '';
+  }, [previewLoading, includedTables, previewItems, mappingsByTable]);
+
+  const handleNext = async () => {
+    if (step === 1) {
+      if (!step1Valid) return;
+      setStep(2);
+      if (probedRouteKey !== currentRouteKey) {
+        await probeTables();
+      }
+      return;
+    }
+    if (step === 2) {
+      if (!step2Valid) return;
+      setStep(3);
+      return;
+    }
+    if (step === 3) {
+      if (!step3Validation.valid) return;
+      setStep(4);
+      await runPreview(selectedTables, false);
+      return;
+    }
+    if (step === 4) {
+      if (step4BlockingReason) return;
+      await runCommit();
+    }
+  };
+
+  const handleRetryFailed = async () => {
+    const failedTables = commitResults
+      .filter(r => r.status === 'FAILED')
+      .map(r => r.sourceTable);
+    if (failedTables.length === 0) return;
+    setSelectedTables(failedTables);
+    setIncludedTables(failedTables);
+    setStep(4);
+    await runPreview(failedTables, true);
+  };
+
+  const handleStartOver = () => {
+    resetDownstream();
+    setStep(2);
+    void probeTables();
   };
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 pb-20">
       <PageHeader
-        title="批量添加采集表"
-        subtitle="选择采集源与目标端，探测源端可采集表并批量创建采集路由。"
+        title="批量新增采集表"
+        subtitle="通过 5 步向导完成路由确认、源表选择、目标策略配置、建表/契约预检与同步初始化。"
         actions={
-          <Button variant="outline" size="sm" asChild>
-            <Link to="/table"><ArrowLeft />返回列表</Link>
+          <Button variant="outline" size="sm" onClick={handleLeave}>
+            <ArrowLeft />
+            返回列表
           </Button>
         }
       />
 
-      <Card>
-        <CardContent className="space-y-4 py-4">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-12">
-            <div className="space-y-1.5 sm:col-span-3">
-              <Label>采集源 *</Label>
-              <NativeSelect value={sourceId} onChange={e => setSourceId(e.target.value)}>
-                <option value="">请选择采集源</option>
-                {sources.filter(d => d.kind !== 'writer').map(d => (
-                  <option key={d.id} value={d.id}>{d.name} ({d.plugin})</option>
-                ))}
-              </NativeSelect>
-            </div>
-            <div className="space-y-1.5 sm:col-span-2">
-              <Label>源 Schema</Label>
-              <Input list="schema-list" value={sourceSchema} onChange={e => setSourceSchema(e.target.value)} placeholder="可选" />
-              <datalist id="schema-list">
-                {schemas.map(s => <option key={s} value={s} />)}
-              </datalist>
-            </div>
-            <div className="space-y-1.5 sm:col-span-3">
-              <Label>目标端（可选）</Label>
-              <NativeSelect value={targetId} onChange={e => setTargetId(e.target.value)}>
-                <option value="">暂不绑定</option>
-                {sources.filter(d => d.kind === 'writer').map(d => (
-                  <option key={d.id} value={d.id}>{d.name} ({d.plugin})</option>
-                ))}
-              </NativeSelect>
-            </div>
-            <div className="space-y-1.5 sm:col-span-2">
-              <Label>目标 Schema</Label>
-              <Input value={targetSchema} onChange={e => setTargetSchema(e.target.value)} placeholder="可选" />
-            </div>
-            <div className="flex items-end sm:col-span-2">
-              <Button className="w-full" variant="secondary" disabled={!sourceId || probing} onClick={() => void probe()}>
-                {probing ? <Loader2 className="animate-spin" /> : <Search />}
-                探测表
-              </Button>
-            </div>
-          </div>
+      {/* 5-step Stepper */}
+      <div className="rounded-lg border border-border bg-card px-4 py-3">
+        <ol className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+          {STEPS.map(s => {
+            const done = step > s.id;
+            const current = step === s.id;
+            return (
+              <li
+                key={s.id}
+                className={`flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs font-medium ${
+                  current
+                    ? 'bg-primary/10 text-primary'
+                    : done
+                      ? 'text-foreground'
+                      : 'text-muted-foreground'
+                }`}
+              >
+                <span
+                  className={`flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold ${
+                    done
+                      ? 'bg-success text-success-foreground'
+                      : current
+                        ? 'bg-primary text-primary-foreground'
+                        : 'border border-border bg-muted'
+                  }`}
+                >
+                  {done ? <Check className="size-3" /> : s.id}
+                </span>
+                <span className="truncate">{s.title}</span>
+              </li>
+            );
+          })}
+        </ol>
 
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
-            <div className="space-y-1.5">
-              <Label>写模式</Label>
-              <NativeSelect value={writeMode} onChange={e => setWriteMode(e.target.value)}>
-                <option value="overwrite">overwrite</option>
-                <option value="append">append</option>
-                <option value="nonConflict">nonConflict</option>
-              </NativeSelect>
-            </div>
-            <div className="space-y-1.5">
-              <Label>Schema 管理</Label>
-              <NativeSelect value={schemaMode} onChange={e => setSchemaMode(e.target.value as 'MANAGED' | 'EXTERNAL')}>
-                <option value="MANAGED">MANAGED</option>
-                <option value="EXTERNAL">EXTERNAL</option>
-              </NativeSelect>
-            </div>
-            <div className="space-y-1.5">
-              <Label>并发度</Label>
-              <Input type="number" min={1} value={parallelism} onChange={e => setParallelism(Number(e.target.value) || 1)} />
-            </div>
-            <div className="space-y-1.5">
-              <Label>目标表前缀</Label>
-              <Input value={targetPrefix} onChange={e => setTargetPrefix(e.target.value)} placeholder="如 ods_" />
-            </div>
-            <div className="space-y-1.5">
-              <Label>覆盖调度</Label>
-              <Input value={scheduleCron} onChange={e => setScheduleCron(e.target.value)} placeholder="如 02:30" />
-            </div>
-          </div>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 border-b border-border py-3">
-          <CardTitle className="text-sm">
-            勾选可采集表（已选 {selected.length} / 可选 {availableNames.length}）
-          </CardTitle>
-          <div className="flex items-center gap-2">
-            <Input className="w-56" placeholder="筛选表名 / 注释" value={filterText} onChange={e => setFilterText(e.target.value)} />
-            <Button size="sm" disabled={selected.length === 0 || !canOperate || submitting} onClick={() => void submitBatch()}>
-              {submitting ? '创建中…' : `创建采集表 (${selected.length})`}
-            </Button>
-          </div>
-        </CardHeader>
-
-        {sourceId && !canOperate && (
-          <div className="px-5 pt-3">
-            <Alert variant="warning">当前账号没有该采集源的 OPERATE 权限，仅可查看。</Alert>
+        {/* Top context chips */}
+        {step > 1 && selectedSource && selectedTarget && (
+          <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-border pt-2.5 text-xs">
+            <Badge variant="outline" className="gap-1 font-mono">
+              <Database className="size-3" />
+              {selectedSource.name}.{sourceSchema}
+            </Badge>
+            <span className="text-muted-foreground">→</span>
+            <Badge variant="outline" className="gap-1 font-mono">
+              {selectedTarget.name}.{targetSchema} ({targetKind})
+            </Badge>
+            {selectedTables.length > 0 && (
+              <Badge variant="info">已选 {selectedTables.length} 张表</Badge>
+            )}
+            {step >= 3 && (
+              <Badge variant="outline" className="gap-1">
+                <ShieldCheck className="size-3" />
+                {config.schemaMode}
+              </Badge>
+            )}
           </div>
         )}
+      </div>
 
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead className="w-10">
-                <Checkbox
-                  checked={availableNames.length > 0 && selected.length === availableNames.length}
-                  onCheckedChange={v => toggleAll(Boolean(v))}
-                />
-              </TableHead>
-              <TableHead>源表名</TableHead>
-              <TableHead>预计目标表</TableHead>
-              <TableHead>类型</TableHead>
-              <TableHead>注释</TableHead>
-              <TableHead>状态</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {filteredTables.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={6} className="h-24 text-center text-muted-foreground">
-                  请选择采集源并点击「探测表」
-                </TableCell>
-              </TableRow>
+      {/* Step Content */}
+      {step === 1 && (
+        <BatchSourceStep
+          readerSources={readerSources}
+          writerTargets={writerTargets}
+          sourceId={sourceId}
+          sourceSchema={sourceSchema}
+          sourceSchemas={sourceSchemas}
+          loadingSourceSchemas={loadingSourceSchemas}
+          targetId={targetId}
+          targetSchema={targetSchema}
+          recentTargetSchemas={recentTargetSchemas}
+          targetSchemas={targetSchemas}
+          loadingTargetSchemas={loadingTargetSchemas}
+          onSourceChange={id => {
+            setSourceId(id);
+            targetSchemaManualRef.current = false;
+          }}
+          onSourceSchemaChange={val => {
+            setSourceSchema(val);
+            resetDownstream();
+          }}
+          onRefreshSourceSchemas={() => void fetchSourceSchemas(sourceId)}
+          onTargetChange={id => {
+            setTargetId(id);
+            setTargetSchemas([]);
+            targetSchemaManualRef.current = false;
+            setTargetSchema('');
+            resetDownstream();
+          }}
+          onTargetSchemaChange={val => {
+            targetSchemaManualRef.current = true;
+            setTargetSchema(val);
+            resetDownstream();
+          }}
+          onRefreshTargetSchemas={() => void fetchTargetSchemas(targetId)}
+        />
+      )}
+
+      {step === 2 && (
+        <BatchTableStep
+          tables={tables}
+          loading={probingTables}
+          selectedTables={selectedTables}
+          onSelectedChange={setSelectedTables}
+          onRefresh={() => void probeTables()}
+        />
+      )}
+
+      {step === 3 && (
+        <BatchConfigStep
+          sourceSchema={sourceSchema.trim()}
+          targetSchema={targetSchema.trim()}
+          targetKind={targetKind}
+          caseInsensitiveTarget={caseInsensitive}
+          disableBusinessDate={disableBusinessDate}
+          sourcePlugin={selectedSource?.plugin || ''}
+          selectedTables={selectedTables}
+          config={config}
+          onChange={setConfig}
+        />
+      )}
+
+      {step === 4 && (
+        <BatchReviewStep
+          items={previewItems}
+          loading={previewLoading}
+          includedTables={includedTables}
+          mappingsByTable={mappingsByTable}
+          onIncludedChange={setIncludedTables}
+          onMappingsChange={(tbl, next) =>
+            setMappingsByTable(prev => ({ ...prev, [tbl]: next }))
+          }
+          onBatchMappingsChange={setMappingsByTable}
+          onRePreview={() => void runPreview(selectedTables, false)}
+        />
+      )}
+
+      {step === 5 && (
+        <BatchDoneStep
+          results={commitResults}
+          onRetryFailed={() => void handleRetryFailed()}
+          onStartOver={handleStartOver}
+        />
+      )}
+
+      {/* Sticky bottom action bar (Steps 1..4) */}
+      {step < 5 && (
+        <div className="sticky bottom-0 z-20 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-background/95 px-4 py-3 shadow-md backdrop-blur">
+          <div className="flex items-center gap-2">
+            {step > 1 ? (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={previewLoading || committing}
+                onClick={() => setStep(s => Math.max(1, s - 1))}
+              >
+                <ArrowLeft className="mr-1 size-3.5" />
+                上一步
+              </Button>
             ) : (
-              filteredTables.map(t => (
-                <TableRow key={t.name}>
-                  <TableCell>
-                    <Checkbox
-                      disabled={t.state !== 'AVAILABLE'}
-                      checked={selected.includes(t.name)}
-                      onCheckedChange={() => toggleOne(t.name)}
-                    />
-                  </TableCell>
-                  <TableCell className="font-mono font-medium">{t.name}</TableCell>
-                  <TableCell className="font-mono text-xs text-muted-foreground">{targetPrefix}{t.name}</TableCell>
-                  <TableCell className="text-xs">{t.type || '-'}</TableCell>
-                  <TableCell className="text-xs text-muted-foreground">{t.comment || '-'}</TableCell>
-                  <TableCell>
-                    {t.state === 'AVAILABLE' ? (
-                      <Badge variant="success">可添加</Badge>
-                    ) : t.state === 'COLLECTED' ? (
-                      <Badge variant="info">已纳管{t.paused ? '（停采）' : ''}</Badge>
-                    ) : (
-                      <Badge variant="warning">已退役</Badge>
-                    )}
-                  </TableCell>
-                </TableRow>
-              ))
+              <Button variant="ghost" size="sm" onClick={handleLeave}>
+                取消
+              </Button>
             )}
-          </TableBody>
-        </Table>
-      </Card>
+          </div>
 
-      {results.length > 0 && (
-        <Card>
-          <CardHeader className="border-b border-border py-3">
-            <CardTitle className="text-sm">创建结果</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-2 py-3">
-            {results.map(r => (
-              <div key={r.table} className="flex items-center justify-between gap-2 text-sm">
-                <div className="flex items-center gap-2">
-                  {r.ok ? <CheckCircle2 className="size-4 text-success" /> : <AlertCircle className="size-4 text-destructive" />}
-                  <span className="font-mono">{r.table}</span>
-                  <span className="text-xs text-muted-foreground">{r.msg}</span>
-                </div>
-                {r.id && (
-                  <Button variant="link" size="sm" asChild>
-                    <Link to={`/table/detail/${encodeURIComponent(r.id)}`}>配置详情</Link>
-                  </Button>
-                )}
-              </div>
-            ))}
-          </CardContent>
-        </Card>
+          <div className="flex flex-wrap items-center gap-3">
+            {step === 4 && step4BlockingReason && (
+              <span className="max-w-md truncate text-xs text-destructive">
+                {step4BlockingReason}
+              </span>
+            )}
+            <Button
+              size="sm"
+              disabled={
+                (step === 1 && !step1Valid) ||
+                (step === 2 && (!step2Valid || probingTables)) ||
+                (step === 3 && !step3Validation.valid) ||
+                (step === 4 && (Boolean(step4BlockingReason) || committing))
+              }
+              onClick={() => void handleNext()}
+            >
+              {committing ? (
+                <>
+                  <Loader2 className="mr-1.5 size-3.5 animate-spin" />
+                  正在创建并初始化…
+                </>
+              ) : step === 4 ? (
+                <>
+                  <Rocket className="mr-1.5 size-3.5" />
+                  确认创建 {includedTables.length} 张表
+                </>
+              ) : step === 3 ? (
+                <>
+                  下一步：执行预检
+                  <ArrowRight className="ml-1.5 size-3.5" />
+                </>
+              ) : (
+                <>
+                  下一步
+                  <ArrowRight className="ml-1.5 size-3.5" />
+                </>
+              )}
+            </Button>
+          </div>
+        </div>
       )}
     </div>
   );
