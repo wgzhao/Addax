@@ -73,6 +73,10 @@ jobs:
         working-directory: web/frontend
         run: npm ci
 
+      - name: Run frontend unit tests
+        working-directory: web/frontend
+        run: npm test
+
       - name: Type-check and build frontend
         working-directory: web/frontend
         run: npm run build
