@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -689,4 +690,123 @@ func hasFindingJSON(raw any, severity, code string) bool {
 		}
 	}
 	return false
+}
+
+type parallelPlanStub struct {
+	inflight atomic.Int32
+	peak     atomic.Int32
+	delay    time.Duration
+}
+
+func (s *parallelPlanStub) TestConnection(context.Context, json.RawMessage) error { return nil }
+func (s *parallelPlanStub) ListSchemas(context.Context, json.RawMessage) ([]string, error) {
+	return []string{"app"}, nil
+}
+func (s *parallelPlanStub) ListTables(context.Context, json.RawMessage, string) ([]spi.TableBrief, error) {
+	return nil, nil
+}
+func (s *parallelPlanStub) DescribeTable(_ context.Context, _ json.RawMessage, _, table string) (*spi.TableMetadata, error) {
+	cur := s.inflight.Add(1)
+	for {
+		prev := s.peak.Load()
+		if cur <= prev || s.peak.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer s.inflight.Add(-1)
+	time.Sleep(s.delay)
+	return &spi.TableMetadata{
+		Name: table,
+		Columns: []spi.ColumnMetadata{
+			{Name: "id", RawType: "BIGINT", CanonicalType: "LONG", Nullable: false, PrimaryKey: true},
+		},
+	}, nil
+}
+func (s *parallelPlanStub) ExecuteDDL(context.Context, json.RawMessage, []string) error { return nil }
+
+func TestCollectionPlanPreviewParallelOrderAndDuplicates(t *testing.T) {
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "plan-parallel.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+	sched := scheduler.New(st, "", nil)
+	defer sched.Close()
+	srv := NewServer(st, sched, Options{Version: "test"})
+
+	srcIntro := &parallelPlanStub{delay: 40 * time.Millisecond}
+	dstIntro := &commentPlanStub{tables: map[string]*spi.TableMetadata{}}
+	spi.RegisterIntrospector(srcIntro, "planpar_src_reader")
+	spi.RegisterIntrospector(dstIntro, "planpar_mysql_writer")
+
+	res, srcDS := doJSONMap(t, srv, http.MethodPost, "/api/v1/datasources", map[string]any{
+		"name": "par-src", "kind": "reader", "plugin": "planpar_src_reader", "config": map[string]any{},
+	})
+	if res.Code != http.StatusCreated {
+		t.Fatalf("create src: %d %s", res.Code, res.Body.String())
+	}
+	res, dstDS := doJSONMap(t, srv, http.MethodPost, "/api/v1/datasources", map[string]any{
+		"name": "par-dst", "kind": "writer", "plugin": "planpar_mysql_writer", "targetFamily": "RDBMS", "config": map[string]any{},
+	})
+	if res.Code != http.StatusCreated {
+		t.Fatalf("create dst: %d %s", res.Code, res.Body.String())
+	}
+
+	itemsReq := []map[string]any{
+		{"sourceTable": "t0", "targetTable": "ods_t0"},
+		{"sourceTable": "t1", "targetTable": "ods_t1"},
+		{"sourceTable": "t2", "targetTable": "ods_t2"},
+		{"sourceTable": "t3", "targetTable": "ods_t3"},
+		{"sourceTable": "t4", "targetTable": "ods_t4"},
+		{"sourceTable": "t5", "targetTable": "ods_t5"},
+		{"sourceTable": "t6", "targetTable": "ods_t6"},
+		{"sourceTable": "t7", "targetTable": "ods_t7"},
+		{"sourceTable": "t0", "targetTable": "ods_t0_dup"}, // duplicate source route
+		{"sourceTable": "t8", "targetTable": "ods_t1"},     // duplicate target slot
+	}
+
+	res, body := doJSONMap(t, srv, http.MethodPost, "/api/v1/collections/plans/preview", map[string]any{
+		"sourceId":     srcDS["id"],
+		"sourceSchema": "app",
+		"targetId":     dstDS["id"],
+		"targetSchema": "ods",
+		"schemaMode":   "MANAGED",
+		"items":        itemsReq,
+	})
+	if res.Code != http.StatusOK {
+		t.Fatalf("preview failed: %d %s", res.Code, res.Body.String())
+	}
+
+	peak := srcIntro.peak.Load()
+	if peak < 2 {
+		t.Fatalf("expected parallel DescribeTable peak >= 2, got %d", peak)
+	}
+	if peak > maxCollectionPlanConcurrency {
+		t.Fatalf("expected bounded concurrency <= %d, got %d", maxCollectionPlanConcurrency, peak)
+	}
+
+	items := body["items"].([]any)
+	if len(items) != len(itemsReq) {
+		t.Fatalf("expected %d preview items, got %d", len(itemsReq), len(items))
+	}
+	for i, want := range itemsReq {
+		got := items[i].(map[string]any)
+		if got["sourceTable"] != want["sourceTable"] || got["targetTable"] != want["targetTable"] {
+			t.Fatalf("item %d order mismatch: got %v->%v want %v->%v",
+				i, got["sourceTable"], got["targetTable"], want["sourceTable"], want["targetTable"])
+		}
+	}
+	// First occurrences remain committable; only duplicates receive duplicate findings.
+	if items[0].(map[string]any)["canCommit"] != true {
+		t.Fatalf("expected first t0 to be committable, got %+v", items[0])
+	}
+	if items[1].(map[string]any)["canCommit"] != true {
+		t.Fatalf("expected first t1/ods_t1 to be committable, got %+v", items[1])
+	}
+	if !hasFindingJSON(items[8].(map[string]any)["findings"], "ERROR", "DUPLICATE_ROUTE_IN_BATCH") {
+		t.Fatalf("expected DUPLICATE_ROUTE_IN_BATCH on item 8, got %+v", items[8])
+	}
+	if !hasFindingJSON(items[9].(map[string]any)["findings"], "ERROR", "DUPLICATE_TARGET_IN_BATCH") {
+		t.Fatalf("expected DUPLICATE_TARGET_IN_BATCH on item 9, got %+v", items[9])
+	}
 }

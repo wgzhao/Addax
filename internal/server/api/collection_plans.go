@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wgzhao/addax/internal/server/scheduler"
@@ -446,6 +447,13 @@ func (s *Server) handleCommitCollectionPlans(w http.ResponseWriter, r *http.Requ
 	})
 }
 
+const maxCollectionPlanConcurrency = 6
+
+type planItemDupFlags struct {
+	dupSource bool
+	dupTarget bool
+}
+
 func (s *Server) evaluateCollectionPlanItems(
 	ctx context.Context,
 	req *collectionPlanRequest,
@@ -483,19 +491,98 @@ func (s *Server) evaluateCollectionPlanItems(
 		}
 	}
 
+	// Precompute in-batch duplicate flags sequentially so parallel workers stay
+	// race-free and duplicate findings remain deterministic in request order.
 	seenSourceTables := make(map[string]bool, len(req.Items))
 	seenTargetSlots := make(map[string]bool, len(req.Items))
-	out := make([]evaluatedPlanItem, 0, len(req.Items))
-
-	for _, itemReq := range req.Items {
-		ev := s.evaluateSinglePlanItem(
-			ctx, req, itemReq, src, dst,
-			caseInsensitive, targetDialect, isHive,
-			existingRoutes, seenSourceTables, seenTargetSlots,
-			isCommit,
-		)
-		out = append(out, ev)
+	dupFlags := make([]planItemDupFlags, len(req.Items))
+	for i, itemReq := range req.Items {
+		srcTable := strings.TrimSpace(itemReq.SourceTable)
+		dstTable := strings.TrimSpace(itemReq.TargetTable)
+		if dstTable == "" {
+			dstTable = srcTable
+		}
+		if srcTable != "" {
+			if seenSourceTables[srcTable] {
+				dupFlags[i].dupSource = true
+			} else {
+				seenSourceTables[srcTable] = true
+			}
+		}
+		if dstTable != "" {
+			slotKey := dstTable
+			if caseInsensitive {
+				slotKey = strings.ToLower(dstTable)
+			}
+			if seenTargetSlots[slotKey] {
+				dupFlags[i].dupTarget = true
+			} else {
+				seenTargetSlots[slotKey] = true
+			}
+		}
 	}
+
+	out := make([]evaluatedPlanItem, len(req.Items))
+	workers := len(req.Items)
+	if workers > maxCollectionPlanConcurrency {
+		workers = maxCollectionPlanConcurrency
+	}
+	if workers <= 1 {
+		for i, itemReq := range req.Items {
+			out[i] = s.evaluateSinglePlanItem(
+				ctx, req, itemReq, src, dst,
+				caseInsensitive, targetDialect, isHive,
+				existingRoutes, dupFlags[i],
+				isCommit,
+			)
+		}
+		return out
+	}
+
+	jobs := make(chan int, len(req.Items))
+	for i := range req.Items {
+		jobs <- i
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if ctx.Err() != nil {
+					itemReq := req.Items[idx]
+					srcTable := strings.TrimSpace(itemReq.SourceTable)
+					dstTable := strings.TrimSpace(itemReq.TargetTable)
+					if dstTable == "" {
+						dstTable = srcTable
+					}
+					out[idx] = evaluatedPlanItem{
+						preview: collectionPlanPreviewItem{
+							SourceTable: srcTable,
+							TargetTable: dstTable,
+							Status:      "ERROR",
+							CanCommit:   false,
+							Findings: []ContractFinding{{
+								Severity: "ERROR",
+								Code:     "CONTEXT_CANCELLED",
+								Message:  ctx.Err().Error(),
+							}},
+						},
+					}
+					continue
+				}
+				out[idx] = s.evaluateSinglePlanItem(
+					ctx, req, req.Items[idx], src, dst,
+					caseInsensitive, targetDialect, isHive,
+					existingRoutes, dupFlags[idx],
+					isCommit,
+				)
+			}
+		}()
+	}
+	wg.Wait()
 	return out
 }
 
@@ -509,8 +596,7 @@ func (s *Server) evaluateSinglePlanItem(
 	targetDialect string,
 	isHive bool,
 	existingRoutes map[string]store.Collection,
-	seenSourceTables map[string]bool,
-	seenTargetSlots map[string]bool,
+	dups planItemDupFlags,
 	isCommit bool,
 ) evaluatedPlanItem {
 	findings := []ContractFinding{}
@@ -657,32 +743,20 @@ func (s *Server) evaluateSinglePlanItem(
 		}
 	}
 
-	// In-batch duplicate source route / target slot checks.
-	if srcTable != "" {
-		if seenSourceTables[srcTable] {
-			findings = append(findings, ContractFinding{
-				Severity: "ERROR",
-				Code:     "DUPLICATE_ROUTE_IN_BATCH",
-				Message:  fmt.Sprintf("source table %q appears more than once in this batch", srcTable),
-			})
-		} else {
-			seenSourceTables[srcTable] = true
-		}
+	// In-batch duplicate source route / target slot checks (precomputed sequentially).
+	if dups.dupSource {
+		findings = append(findings, ContractFinding{
+			Severity: "ERROR",
+			Code:     "DUPLICATE_ROUTE_IN_BATCH",
+			Message:  fmt.Sprintf("source table %q appears more than once in this batch", srcTable),
+		})
 	}
-	if dstTable != "" {
-		slotKey := dstTable
-		if caseInsensitive {
-			slotKey = strings.ToLower(dstTable)
-		}
-		if seenTargetSlots[slotKey] {
-			findings = append(findings, ContractFinding{
-				Severity: "ERROR",
-				Code:     "DUPLICATE_TARGET_IN_BATCH",
-				Message:  fmt.Sprintf("target table %q is targeted by multiple items in this batch", dstTable),
-			})
-		} else {
-			seenTargetSlots[slotKey] = true
-		}
+	if dups.dupTarget {
+		findings = append(findings, ContractFinding{
+			Severity: "ERROR",
+			Code:     "DUPLICATE_TARGET_IN_BATCH",
+			Message:  fmt.Sprintf("target table %q is targeted by multiple items in this batch", dstTable),
+		})
 	}
 
 	// Existing route check (active or retired).
