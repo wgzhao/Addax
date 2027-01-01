@@ -59,8 +59,8 @@ export function BasicInfoTab({ collection: col, sourceDs, targetDs, canOperate, 
   const [targetTable, setTargetTable] = useState('');
   const [writeMode, setWriteMode] = useState('overwrite');
   const [schemaMode, setSchemaMode] = useState<'MANAGED' | 'EXTERNAL'>('MANAGED');
-  const [parallelism, setParallelism] = useState(1);
-  const [timeoutSec, setTimeoutSec] = useState(0);
+  const [parallelismText, setParallelismText] = useState('');
+  const [timeoutSecText, setTimeoutSecText] = useState('');
   const [splitPk, setSplitPk] = useState('');
   const [filter, setFilter] = useState('');
   const [scheduleCron, setScheduleCron] = useState('');
@@ -76,8 +76,8 @@ export function BasicInfoTab({ collection: col, sourceDs, targetDs, canOperate, 
     setTargetTable(c.targetTable || '');
     setWriteMode(c.writeMode || 'overwrite');
     setSchemaMode(c.schemaMode === 'EXTERNAL' ? 'EXTERNAL' : 'MANAGED');
-    setParallelism(c.parallelism || 1);
-    setTimeoutSec(c.timeoutSec || 0);
+    setParallelismText(c.parallelism && c.parallelism > 0 ? String(c.parallelism) : '');
+    setTimeoutSecText(c.timeoutSec && c.timeoutSec > 0 ? String(c.timeoutSec) : '');
     setSplitPk(c.splitPk || '');
     setFilter(c.filter || '');
     setScheduleCron(c.scheduleCron || '');
@@ -149,8 +149,8 @@ export function BasicInfoTab({ collection: col, sourceDs, targetDs, canOperate, 
         targetTable: targetTable.trim(),
         writeMode,
         schemaMode,
-        parallelism: Number(parallelism) || 1,
-        timeoutSec: Number(timeoutSec) || 0,
+        parallelism: Number(parallelismText) > 0 ? Number(parallelismText) : 0,
+        timeoutSec: Number(timeoutSecText) > 0 ? Number(timeoutSecText) : 0,
         splitPk: splitPk.trim(),
         filter: filter.trim(),
         scheduleCron: scheduleCron.trim(),
@@ -322,12 +322,14 @@ export function BasicInfoTab({ collection: col, sourceDs, targetDs, canOperate, 
                 </NativeSelect>
               </div>
               <div className="space-y-1.5 sm:col-span-3">
-                <Label>并发度</Label>
-                <Input type="number" min={1} value={parallelism} disabled={!canEdit} onChange={e => setParallelism(Number(e.target.value) || 1)} />
+                <Label>并发度（parallelism）</Label>
+                <Input type="number" min={1} value={parallelismText} disabled={!canEdit} onChange={e => setParallelismText(e.target.value)} placeholder="默认使用 core.json（内置 5）" />
+                <p className="text-xs text-muted-foreground">留空使用 core.json 的 parallelism 配置（内置默认 5）。</p>
               </div>
               <div className="space-y-1.5 sm:col-span-3">
-                <Label>最长运行时长（秒）</Label>
-                <Input type="number" min={0} value={timeoutSec} disabled={!canEdit} onChange={e => setTimeoutSec(Number(e.target.value) || 0)} />
+                <Label>最大允许运行时长（秒）</Label>
+                <Input type="number" min={1} value={timeoutSecText} disabled={!canEdit} onChange={e => setTimeoutSecText(e.target.value)} placeholder="默认 2000 秒" />
+                <p className="text-xs text-muted-foreground">留空使用默认 2000 秒；运行超过该时长将被强制终止。</p>
               </div>
               <div className="space-y-1.5 sm:col-span-3">
                 <Label>分片键 (splitPk)</Label>
@@ -380,8 +382,8 @@ export function BasicInfoTab({ collection: col, sourceDs, targetDs, canOperate, 
               <OverviewItem label="结构管理">{col.schemaMode || 'MANAGED'}</OverviewItem>
               <OverviewItem label="调度时间">{scheduleLabel}</OverviewItem>
               <OverviewItem label="日历">{col.calendar ? CALENDAR_LABELS[col.calendar] || col.calendar : '继承源端'}</OverviewItem>
-              <OverviewItem label="并发度">{col.parallelism || 1}</OverviewItem>
-              <OverviewItem label="最长运行时长">{col.timeoutSec ? `${col.timeoutSec} 秒` : '未限制'}</OverviewItem>
+              <OverviewItem label="并发度">{col.parallelism && col.parallelism > 0 ? col.parallelism : '默认（core.json）'}</OverviewItem>
+              <OverviewItem label="最大允许运行时长">{col.timeoutSec && col.timeoutSec > 0 ? `${col.timeoutSec} 秒` : '默认 2000 秒'}</OverviewItem>
               <OverviewItem label="剩余重试次数">{col.retryCount ?? '-'} / {col.maxRetries ?? '-'}</OverviewItem>
               <OverviewItem label="最近业务日期">{col.lastBizDate || '-'}</OverviewItem>
               <OverviewItem label="最近运行状态">{col.lastStatus || '-'}</OverviewItem>

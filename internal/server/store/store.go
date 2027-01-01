@@ -51,6 +51,10 @@ const (
 	CollectionStatusPaused       = "X"
 
 	DefaultMaxRetries = 3
+
+	// DefaultCollectionTimeoutSec is the fallback max runtime (seconds) for a
+	// collection when timeoutSec is unset, aligned with addax-admin.
+	DefaultCollectionTimeoutSec = 2000
 )
 
 // Execution trigger types.
@@ -141,6 +145,15 @@ type Collection struct {
 	TargetEnabled   bool   `json:"targetEnabled"`
 	LastDurationSec *int64 `json:"lastDurationSec,omitempty"`
 	LastFinishedAt  int64  `json:"lastFinishedAt,omitempty"`
+}
+
+// EffectiveTimeoutSec returns the configured max runtime in seconds, falling
+// back to DefaultCollectionTimeoutSec when unset.
+func (c *Collection) EffectiveTimeoutSec() int {
+	if c != nil && c.TimeoutSec > 0 {
+		return c.TimeoutSec
+	}
+	return DefaultCollectionTimeoutSec
 }
 
 // CollectionFilter narrows ListCollections queries.

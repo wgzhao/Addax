@@ -636,8 +636,8 @@ func (s *Server) evaluateSinglePlanItem(
 	if parallelism <= 0 {
 		parallelism = req.Parallelism
 	}
-	if parallelism <= 0 {
-		parallelism = 1
+	if parallelism < 0 {
+		parallelism = 0
 	}
 
 	scheduleCron := strings.TrimSpace(itemReq.ScheduleCron)
@@ -651,6 +651,9 @@ func (s *Server) evaluateSinglePlanItem(
 	timeoutSec := itemReq.TimeoutSec
 	if timeoutSec <= 0 {
 		timeoutSec = req.TimeoutSec
+	}
+	if timeoutSec < 0 {
+		timeoutSec = 0
 	}
 
 	targetOpts := itemReq.TargetOptions

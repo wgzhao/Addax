@@ -407,16 +407,14 @@ func RenderCollectionJobWithOptions(
 		}
 	}
 
-	parallelism := col.Parallelism
-	if parallelism <= 0 {
-		parallelism = 1
+	setting := map[string]any{}
+	if col.Parallelism > 0 {
+		setting["parallelism"] = col.Parallelism
 	}
 
 	jobObj := map[string]any{
 		"job": map[string]any{
-			"setting": map[string]any{
-				"parallelism": parallelism,
-			},
+			"setting": setting,
 			"content": []map[string]any{
 				{
 					"reader": map[string]any{

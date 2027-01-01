@@ -237,3 +237,79 @@ func TestFailuresPagination(t *testing.T) {
 		t.Fatalf("unexpected page 1: %+v", page0)
 	}
 }
+
+func TestCollectionRuntimeDefaultsAndOverrides(t *testing.T) {
+	env := newDetailTestEnv(t)
+
+	rec := doJSON(t, env.srv, "GET", "/api/v1/collections/"+env.colID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get collection: %d %s", rec.Code, rec.Body.String())
+	}
+	var col map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &col)
+	if got, _ := col["timeoutSec"].(float64); int(got) != 0 {
+		t.Fatalf("unset timeoutSec should stay 0, got %v", col["timeoutSec"])
+	}
+	if got, _ := col["parallelism"].(float64); int(got) != 0 {
+		t.Fatalf("unset parallelism should stay 0, got %v", col["parallelism"])
+	}
+	stored, err := env.st.GetCollection(context.Background(), env.colID)
+	if err != nil {
+		t.Fatalf("GetCollection: %v", err)
+	}
+	if stored.EffectiveTimeoutSec() != store.DefaultCollectionTimeoutSec {
+		t.Fatalf("effective timeout = %d, want %d", stored.EffectiveTimeoutSec(), store.DefaultCollectionTimeoutSec)
+	}
+
+	// Unset parallelism must be omitted from the rendered job setting so the
+	// worker falls back to conf/core.json parallelism.
+	rec = doJSON(t, env.srv, "GET", "/api/v1/collections/"+env.colID+"/job-preview?bizDate=2027-01-01", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("job-preview: %d %s", rec.Code, rec.Body.String())
+	}
+	var preview struct {
+		JobConfig struct {
+			Job struct {
+				Setting map[string]any `json:"setting"`
+			} `json:"job"`
+		} `json:"jobConfig"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &preview)
+	if _, ok := preview.JobConfig.Job.Setting["parallelism"]; ok {
+		t.Fatalf("unset parallelism must not be written to job.setting: %+v", preview.JobConfig.Job.Setting)
+	}
+
+	col["timeoutSec"] = 3600
+	col["parallelism"] = 3
+	rec = doJSON(t, env.srv, "PUT", "/api/v1/collections/"+env.colID, col)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update runtime: %d %s", rec.Code, rec.Body.String())
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &col)
+	if got, _ := col["timeoutSec"].(float64); int(got) != 3600 {
+		t.Fatalf("updated timeoutSec = %v, want 3600", col["timeoutSec"])
+	}
+	if got, _ := col["parallelism"].(float64); int(got) != 3 {
+		t.Fatalf("updated parallelism = %v, want 3", col["parallelism"])
+	}
+
+	rec = doJSON(t, env.srv, "GET", "/api/v1/collections/"+env.colID+"/job-preview?bizDate=2027-01-01", nil)
+	_ = json.Unmarshal(rec.Body.Bytes(), &preview)
+	if got, _ := preview.JobConfig.Job.Setting["parallelism"].(float64); int(got) != 3 {
+		t.Fatalf("rendered parallelism = %v, want 3", preview.JobConfig.Job.Setting["parallelism"])
+	}
+
+	col["timeoutSec"] = 0
+	col["parallelism"] = 0
+	rec = doJSON(t, env.srv, "PUT", "/api/v1/collections/"+env.colID, col)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clear runtime: %d %s", rec.Code, rec.Body.String())
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &col)
+	if got, _ := col["timeoutSec"].(float64); int(got) != 0 {
+		t.Fatalf("cleared timeoutSec = %v, want 0", col["timeoutSec"])
+	}
+	if got, _ := col["parallelism"].(float64); int(got) != 0 {
+		t.Fatalf("cleared parallelism = %v, want 0", col["parallelism"])
+	}
+}

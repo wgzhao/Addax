@@ -514,8 +514,11 @@ func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	if req.Parallelism <= 0 {
-		req.Parallelism = 1
+	if req.Parallelism < 0 {
+		req.Parallelism = 0
+	}
+	if req.TimeoutSec < 0 {
+		req.TimeoutSec = 0
 	}
 
 	for name, raw := range map[string]json.RawMessage{
@@ -605,11 +608,8 @@ func (s *Server) handleUpdateCollection(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	if req.Parallelism <= 0 {
-		req.Parallelism = existing.Parallelism
-		if req.Parallelism <= 0 {
-			req.Parallelism = 1
-		}
+	if req.Parallelism < 0 {
+		req.Parallelism = 0
 	}
 	req.ScheduleCron = strings.TrimSpace(req.ScheduleCron)
 	if req.ScheduleCron != "" {
@@ -629,6 +629,9 @@ func (s *Server) handleUpdateCollection(w http.ResponseWriter, r *http.Request) 
 	}
 	if req.WorkerLabels == nil {
 		req.WorkerLabels = existing.WorkerLabels
+	}
+	if req.TimeoutSec < 0 {
+		req.TimeoutSec = 0
 	}
 
 	for name, raw := range map[string]json.RawMessage{

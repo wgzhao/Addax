@@ -607,7 +607,7 @@ func migrateTablesAndPartitions(
 			TargetSchemaFingerprint: asString(m["target_schema_fingerprint"]),
 			SplitPK:                 asString(m["split_pk"]),
 			Filter:                  asString(m["filter"]),
-			Parallelism:             1,
+			Parallelism:             0,
 			ScheduleCron:            formatAdminHHMM(asString(m["start_at"])),
 			TimeoutSec:              int(asInt64(m["max_runtime"])),
 			TargetOptions:           targetOpts,
