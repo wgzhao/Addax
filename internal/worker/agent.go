@@ -419,12 +419,17 @@ func (a *Agent) executeJob(req workerproto.DispatchExecPayload) {
 	if req.TimeoutSec > 0 {
 		execCtx, cancelFn = context.WithTimeout(context.Background(), time.Duration(req.TimeoutSec)*time.Second)
 	}
+	initialSeq := req.InitialLogSeq
+	if initialSeq < 0 {
+		initialSeq = 0
+	}
 	rx := &runningExec{
 		executionID: execID,
 		jobID:       req.JobID,
 		status:      workerproto.StatusRunning,
 		startedAt:   time.Now().UnixMilli(),
 		cancelFn:    cancelFn,
+		lastSeq:     initialSeq,
 		done:        make(chan struct{}),
 	}
 	a.active[execID] = rx

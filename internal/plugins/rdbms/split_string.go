@@ -3,7 +3,6 @@ package rdbms
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"math/big"
 	"sort"
 	"strings"
@@ -70,23 +69,27 @@ func (r *Reader) planStringRangeSplits(
 	if targetSplits <= 1 {
 		return nil, false, nil
 	}
-	minMaxSQL := fmt.Sprintf("SELECT MIN(%s), MAX(%s) FROM %s", pk, pk, quotedTable)
-	if where := strings.TrimSpace(r.param.Where); where != "" {
-		minMaxSQL += " WHERE " + where
-	}
-
-	var rawMin, rawMax any
-	if err := db.QueryRowContext(ctx, minMaxSQL).Scan(&rawMin, &rawMax); err != nil {
-		return nil, false, nil
+	rawMin, rawMax, ok, err := r.queryMinMax(ctx, db, quotedTable, pk)
+	if err != nil || !ok {
+		return nil, false, err
 	}
 	minStr, ok1 := anyToString(rawMin)
 	maxStr, ok2 := anyToString(rawMax)
-	if !ok1 || !ok2 || minStr >= maxStr {
+	if !ok1 || !ok2 {
+		r.log().Warn(r.dialect.Name(), "string splitPk=%s on table=%s returned non-string bounds (min=%T max=%T); falling back to single split",
+			pk, quotedTable, rawMin, rawMax)
+		return nil, false, nil
+	}
+	if minStr >= maxStr {
+		r.log().Info(r.dialect.Name(), "string splitPk=%s on table=%s has collapsed range (min=%q max=%q); using single split",
+			pk, quotedTable, minStr, maxStr)
 		return nil, false, nil
 	}
 
 	points := calculateStringSplitPoints(minStr, maxStr, targetSplits-1)
 	if len(points) == 0 {
+		r.log().Info(r.dialect.Name(), "string splitPk=%s on table=%s has no interior split points between %q and %q; using single split",
+			pk, quotedTable, minStr, maxStr)
 		return nil, false, nil
 	}
 

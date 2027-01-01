@@ -535,6 +535,32 @@ func (s *Scheduler) TriggerCollection(
 		labels = src.WorkerLabels
 	}
 
+	var initialLogs []store.LogEntry
+	var snap CollectionRuntimeSnapshot
+	_ = json.Unmarshal(defSnap, &snap)
+	msg := strings.TrimSpace(snap.IncrementalWarning)
+	if snap.IncrementalFallback {
+		// LookupIncrementalRenderOptions already logs WARN for MaxValueFallback;
+		// emit WARN here for render-stage fallbacks (e.g. FormatIncrementalPredicate).
+		if !renderOpts.MaxValueFallback {
+			s.logger.Printf("WARN: collection %s (%s): incremental filter %q fell back to %s: %s",
+				col.ID, col.Name, snap.IncrementalFilter, snap.IncrementalResolved, msg)
+		}
+		detail := msg
+		if detail == "" {
+			detail = "watermark unavailable"
+		}
+		initialLogs = append(initialLogs, store.LogEntry{
+			Stream: "stderr",
+			Data:   fmt.Sprintf("WARN: incremental filter %q fell back to %s: %s\n", snap.IncrementalFilter, snap.IncrementalResolved, detail),
+		})
+	} else if msg != "" {
+		initialLogs = append(initialLogs, store.LogEntry{
+			Stream: "stdout",
+			Data:   fmt.Sprintf("INFO: %s\n", msg),
+		})
+	}
+
 	ex, err := s.dispatchExecution(ctx, dispatchSpec{
 		JobID:              col.ID,
 		JobName:            col.Name,
@@ -548,6 +574,7 @@ func (s *Scheduler) TriggerCollection(
 		WorkerLabels:       labels,
 		TimeoutSec:         col.TimeoutSec,
 		Vars:               extraVars,
+		InitialLogs:        initialLogs,
 	})
 	if err != nil {
 		return nil, err
@@ -571,6 +598,7 @@ type dispatchSpec struct {
 	WorkerLabels       map[string]string
 	TimeoutSec         int
 	Vars               map[string]string
+	InitialLogs        []store.LogEntry
 }
 
 func (s *Scheduler) dispatchExecution(ctx context.Context, spec dispatchSpec) (*store.Execution, error) {
@@ -617,13 +645,36 @@ func (s *Scheduler) dispatchExecution(ctx context.Context, spec dispatchSpec) (*
 	wc.info.ActiveSlots++
 	s.mu.Unlock()
 
+	// Persist control-plane pre-dispatch diagnostics (such as incremental 1=1
+	// fallback warnings) starting at seq=1 and advance InitialLogSeq so worker
+	// log chunks continue sequentially without primary-key collisions.
+	var initialLogSeq int64
+	for _, entry := range spec.InitialLogs {
+		nextSeq := initialLogSeq + 1
+		entry.ExecutionID = ex.ID
+		entry.Seq = nextSeq
+		if entry.Stream == "" {
+			entry.Stream = "stdout"
+		}
+		if entry.Timestamp == 0 {
+			entry.Timestamp = now
+		}
+		if err := s.store.AppendLog(ctx, entry); err != nil {
+			s.logger.Printf("WARN: failed to persist initial execution log for %s: %v", ex.ID, err)
+			continue
+		}
+		initialLogSeq = nextSeq
+		ex.LastLogSeq = initialLogSeq
+	}
+
 	dispatch := workerproto.DispatchExecPayload{
-		ExecutionID: ex.ID,
-		JobID:       spec.JobID,
-		JobName:     spec.JobName,
-		JobConfig:   spec.JobConfig,
-		Vars:        spec.Vars,
-		TimeoutSec:  spec.TimeoutSec,
+		ExecutionID:   ex.ID,
+		JobID:         spec.JobID,
+		JobName:       spec.JobName,
+		JobConfig:     spec.JobConfig,
+		Vars:          spec.Vars,
+		TimeoutSec:    spec.TimeoutSec,
+		InitialLogSeq: initialLogSeq,
 	}
 	if err := s.sendEnvelope(wc.conn, workerproto.TypeDispatchExec, "", dispatch); err != nil {
 		s.mu.Lock()

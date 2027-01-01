@@ -3,6 +3,7 @@ package rdbms
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -17,18 +18,22 @@ type pkCandidate struct {
 // primary key or unique key for parallel splitting, mirroring Java Addax's
 // GetPrimaryKeyUtil behavior (single-column keys only, numeric preferred).
 // Returns the selected column name and whether it is a PRIMARY KEY (guaranteed NOT NULL).
-func (r *Reader) detectPrimaryKey(ctx context.Context, db *sql.DB, rawTable string) (string, bool) {
+func (r *Reader) detectPrimaryKey(ctx context.Context, db *sql.DB, rawTable string) (string, bool, error) {
 	schema, tableName, tableQuoted := splitSchemaAndTable(rawTable)
 	query := buildPrimaryKeyQuery(r.dialect.Name(), schema, tableName, tableQuoted, r.param.Username)
 	if query == "" {
-		return "", false
+		return "", false, nil
 	}
 	r.log().Debug(r.dialect.Name(), "autoPk probe SQL for %s: %s", rawTable, strings.Join(strings.Fields(query), " "))
 
 	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
+		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			r.log().Error(r.dialect.Name(), "autoPk metadata query failed for %s: %v", rawTable, err)
+			return "", false, fmt.Errorf("%s reader autoPk metadata query for table %s failed: %w", r.dialect.Name(), rawTable, err)
+		}
 		r.log().Warn(r.dialect.Name(), "autoPk metadata query failed for %s: %v", rawTable, err)
-		return "", false
+		return "", false, nil
 	}
 	defer rows.Close()
 
@@ -36,6 +41,7 @@ func (r *Reader) detectPrimaryKey(ctx context.Context, db *sql.DB, rawTable stri
 	for rows.Next() {
 		var col, colType, keyType sql.NullString
 		if err := rows.Scan(&col, &colType, &keyType); err != nil {
+			r.log().Warn(r.dialect.Name(), "autoPk metadata scan failed for %s: %v", rawTable, err)
 			break
 		}
 		name := strings.TrimSpace(col.String)
@@ -48,14 +54,22 @@ func (r *Reader) detectPrimaryKey(ctx context.Context, db *sql.DB, rawTable stri
 			keyType: strings.ToUpper(strings.TrimSpace(keyType.String)),
 		})
 	}
+	if err := rows.Err(); err != nil {
+		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			r.log().Error(r.dialect.Name(), "autoPk metadata iteration failed for %s: %v", rawTable, err)
+			return "", false, fmt.Errorf("%s reader autoPk metadata iteration for table %s failed: %w", r.dialect.Name(), rawTable, err)
+		}
+		r.log().Warn(r.dialect.Name(), "autoPk metadata iteration failed for %s: %v", rawTable, err)
+		return "", false, nil
+	}
 	if len(candidates) > 0 {
 		r.log().Debug(r.dialect.Name(), "autoPk candidates for %s: %+v", rawTable, candidates)
 	}
 	chosen, ok := chooseBestCandidate(candidates)
 	if !ok {
-		return "", false
+		return "", false, nil
 	}
-	return chosen.column, chosen.keyType == "PRI"
+	return chosen.column, chosen.keyType == "PRI", nil
 }
 
 func splitSchemaAndTable(raw string) (schema, table string, tableQuoted bool) {

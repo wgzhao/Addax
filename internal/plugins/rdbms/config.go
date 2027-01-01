@@ -81,6 +81,7 @@ type ReaderParam struct {
 	FetchSize        int            `json:"fetchSize"`
 	SplitCount       int            `json:"splitCount"`
 	SplitsPerChannel int            `json:"splitsPerChannel"`
+	PlanTimeout      int            `json:"planTimeout"` // seconds per planning step (default 60)
 	Connection       ConnectionList `json:"connection"`
 }
 
