@@ -25,6 +25,7 @@ import type {
   CollectionPlanPreviewResponse,
   CollectionPlanRequest,
   ColumnMapping,
+  DashboardAnalytics,
   DashboardSummary,
   DataSource,
   DataSourcePayload,
@@ -72,7 +73,8 @@ export const authService = {
 
 export const systemService = {
   health: () => api.get<HealthResponse>('/health'),
-  dashboardSummary: () => api.get<DashboardSummary>('/dashboard/summary'),
+  dashboardSummary: (days = 7) => api.get<DashboardSummary>('/dashboard/summary', { days }),
+  dashboardAnalytics: (days = 30) => api.get<DashboardAnalytics>('/dashboard/analytics', { days }),
   workers: async () => (await api.get<{ workers?: WorkerInfo[] }>('/workers')).workers || [],
   plugins: async () => (await api.get<{ plugins?: PluginDescriptor[] }>('/plugins')).plugins || [],
 };

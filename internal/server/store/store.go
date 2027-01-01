@@ -218,6 +218,22 @@ type Execution struct {
 	FinishedAt         int64           `json:"finishedAt,omitempty"`
 }
 
+// ExecutionStatRow is the lightweight projection read by dashboard summary and
+// analytics endpoints without scanning snapshot or error-message blobs.
+type ExecutionStatRow struct {
+	ID           string
+	CollectionID string
+	JobName      string
+	BizDate      string
+	Status       string
+	TotalRows    int64
+	FailedRows   int64
+	TotalBytes   int64
+	CreatedAt    int64
+	StartedAt    int64
+	FinishedAt   int64
+}
+
 // LogEntry represents one ordered log chunk persisted for an Execution.
 type LogEntry struct {
 	ExecutionID string `json:"executionId"`
@@ -387,6 +403,7 @@ type Store interface {
 	// Executions
 	ListExecutions(ctx context.Context, jobID string, limit int) ([]Execution, error)
 	ListExecutionsByCollection(ctx context.Context, collectionID string, limit int) ([]Execution, error)
+	ListExecutionStatsSince(ctx context.Context, sinceMs int64) ([]ExecutionStatRow, error)
 	GetExecution(ctx context.Context, id string) (*Execution, error)
 	CreateExecution(ctx context.Context, exec *Execution) error
 	UpdateExecution(ctx context.Context, exec *Execution) error
