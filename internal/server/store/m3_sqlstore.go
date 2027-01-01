@@ -266,10 +266,14 @@ func (s *sqlStore) ListFailureFacts(ctx context.Context, filter FailureFilter) (
 	}
 	where, args := buildFailureWhere(filter)
 	args = append(args, limit)
-	rows, err := s.query(ctx, `
-		SELECT id, execution_id, collection_id, source_id, source_name, collection_name,
+	query := `SELECT id, execution_id, collection_id, source_id, source_name, collection_name,
 		       biz_date, stage, category, fingerprint, summary, detail, log_ref, created_at
-		FROM failure_facts`+where+` ORDER BY created_at DESC LIMIT ?`, args...)
+		FROM failure_facts` + where + ` ORDER BY created_at DESC LIMIT ?`
+	if filter.Offset > 0 {
+		query += ` OFFSET ?`
+		args = append(args, filter.Offset)
+	}
+	rows, err := s.query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -284,6 +288,15 @@ func (s *sqlStore) ListFailureFacts(ctx context.Context, filter FailureFilter) (
 		out = append(out, *f)
 	}
 	return out, rows.Err()
+}
+
+func (s *sqlStore) CountFailureFacts(ctx context.Context, filter FailureFilter) (int, error) {
+	where, args := buildFailureWhere(filter)
+	var total int
+	if err := s.queryRow(ctx, `SELECT COUNT(*) FROM failure_facts`+where, args...).Scan(&total); err != nil {
+		return 0, err
+	}
+	return total, nil
 }
 
 func (s *sqlStore) AggregateFailureFacts(ctx context.Context, filter FailureFilter) ([]FailureAggregate, error) {

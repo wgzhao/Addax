@@ -27,12 +27,41 @@ func parseFailureFilter(r *http.Request) store.FailureFilter {
 }
 
 func (s *Server) handleListFailures(w http.ResponseWriter, r *http.Request) {
-	items, err := s.store.ListFailureFacts(r.Context(), parseFailureFilter(r))
+	filter := parseFailureFilter(r)
+	q := r.URL.Query()
+	paginated := q.Has("page") || q.Has("pageSize")
+	page := 0
+	pageSize := 20
+	if paginated {
+		if v, err := strconv.Atoi(q.Get("page")); err == nil && v > 0 {
+			page = v
+		}
+		if v, err := strconv.Atoi(q.Get("pageSize")); err == nil && v > 0 {
+			pageSize = v
+		}
+		if pageSize > 200 {
+			pageSize = 200
+		}
+		filter.Limit = pageSize
+		filter.Offset = page * pageSize
+	}
+	items, err := s.store.ListFailureFacts(r.Context(), filter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"failures": items})
+	resp := map[string]any{"failures": items}
+	if paginated {
+		total, err := s.store.CountFailureFacts(r.Context(), filter)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		resp["total"] = total
+		resp["page"] = page
+		resp["pageSize"] = pageSize
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleAggregateFailures(w http.ResponseWriter, r *http.Request) {

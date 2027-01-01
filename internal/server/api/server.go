@@ -227,6 +227,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/collections/{id}/pause", s.handleSetCollectionPaused(true))
 	s.mux.HandleFunc("POST /api/v1/collections/{id}/resume", s.handleSetCollectionPaused(false))
 	s.mux.HandleFunc("GET /api/v1/collections/{id}/job-preview", s.handlePreviewCollectionJob)
+	s.mux.HandleFunc("GET /api/v1/collections/{id}/addax-job", s.handleGetCollectionAddaxJob)
 	s.mux.HandleFunc("POST /api/v1/collections/{id}/run", s.handleRunCollection)
 	s.mux.HandleFunc("GET /api/v1/collections/{id}/executions", s.handleListCollectionExecutions)
 	s.mux.HandleFunc("GET /api/v1/collections/{id}/executions/{execId}/job", s.handleGetCollectionExecutionJob)
@@ -235,6 +236,7 @@ func (s *Server) registerRoutes() {
 	// Column mappings, partition bindings, target contract & DDL evolution (M2.2).
 	s.mux.HandleFunc("GET /api/v1/collections/{id}/column-mappings", s.handleListColumnMappings)
 	s.mux.HandleFunc("PUT /api/v1/collections/{id}/column-mappings", s.handleSaveColumnMappings)
+	s.mux.HandleFunc("POST /api/v1/collections/{id}/columns", s.handleAddCollectionColumn)
 	s.mux.HandleFunc("GET /api/v1/collections/{id}/partition-bindings", s.handleListPartitionBindings)
 	s.mux.HandleFunc("PUT /api/v1/collections/{id}/partition-bindings", s.handleSavePartitionBindings)
 	s.mux.HandleFunc("POST /api/v1/collections/{id}/schema/refresh", s.handleRefreshCollectionSchema)

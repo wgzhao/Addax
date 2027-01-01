@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -777,6 +778,50 @@ func (s *Server) handleSetCollectionPaused(paused bool) http.HandlerFunc {
 	}
 }
 
+// renderCollectionJobForPreview renders the job JSON a manual run would use for
+// the given business date. Callers must redact the result before returning it:
+// the rendered job embeds decrypted datasource credentials.
+func (s *Server) renderCollectionJobForPreview(ctx context.Context, col *store.Collection, bizDate string, refreshMax bool) (jobCfg, defSnap json.RawMessage, rdc scheduler.RunDateContext, resolvedDate, warning string, err error) {
+	src, err := s.store.GetDataSource(ctx, col.SourceID)
+	if err != nil {
+		return nil, nil, rdc, "", "", fmt.Errorf("source datasource not found: %w", err)
+	}
+	var dst *store.DataSource
+	if col.TargetID != "" {
+		dst, err = s.store.GetDataSource(ctx, col.TargetID)
+		if err != nil {
+			return nil, nil, rdc, "", "", fmt.Errorf("target datasource not found: %w", err)
+		}
+	}
+
+	mappings, _ := s.store.ListColumnMappings(ctx, col.ID)
+	partitions, _ := s.store.ListPartitionBindings(ctx, col.ID)
+
+	cal := strings.TrimSpace(col.Calendar)
+	if cal == "" {
+		cal = src.Calendar
+	}
+	normCal := scheduler.NormalizeCalendar(cal)
+	now := time.Now()
+	resolvedDate = strings.TrimSpace(bizDate)
+	if resolvedDate == "" {
+		rdc = s.scheduler.Calendar().ContextForTable(ctx, normCal, now)
+		resolvedDate = rdc.Effective
+	} else {
+		rdc = s.scheduler.Calendar().ContextForRunWithCtx(ctx, resolvedDate)
+	}
+	var previewVars map[string]string
+	if refreshMax {
+		previewVars = map[string]string{"__refresh_max__": "true"}
+	}
+	renderOpts := s.scheduler.LookupIncrementalRenderOptions(ctx, col, dst, mappings, partitions, store.TriggerManual, resolvedDate, previewVars)
+	jobCfg, defSnap, err = scheduler.RenderCollectionJobWithOptions(col, src, dst, mappings, partitions, store.TriggerManual, rdc, s.scheduler.Calendar().NowInLocation(ctx, now), nil, renderOpts)
+	if err != nil {
+		return nil, nil, rdc, resolvedDate, "", err
+	}
+	return jobCfg, defSnap, rdc, resolvedDate, renderOpts.IncrementalWarning, nil
+}
+
 func (s *Server) handlePreviewCollectionJob(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	col, err := s.store.GetCollection(r.Context(), id)
@@ -788,58 +833,99 @@ func (s *Server) handlePreviewCollectionJob(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	src, err := s.store.GetDataSource(r.Context(), col.SourceID)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("source datasource not found: %v", err))
+	if !s.requireSourceOperate(w, r, col.SourceID) {
 		return
 	}
-	var dst *store.DataSource
-	if col.TargetID != "" {
-		dst, err = s.store.GetDataSource(r.Context(), col.TargetID)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, fmt.Sprintf("target datasource not found: %v", err))
-			return
-		}
-	}
 
-	mappings, _ := s.store.ListColumnMappings(r.Context(), col.ID)
-	partitions, _ := s.store.ListPartitionBindings(r.Context(), col.ID)
-
-	cal := strings.TrimSpace(col.Calendar)
-	if cal == "" {
-		cal = src.Calendar
-	}
-	normCal := scheduler.NormalizeCalendar(cal)
-	now := time.Now()
-	bizDate := strings.TrimSpace(r.URL.Query().Get("bizDate"))
-	var rdc scheduler.RunDateContext
-	if bizDate == "" {
-		rdc = s.scheduler.Calendar().ContextForTable(r.Context(), normCal, now)
-		bizDate = rdc.Effective
-	} else {
-		rdc = s.scheduler.Calendar().ContextForRunWithCtx(r.Context(), bizDate)
-	}
-	var previewVars map[string]string
-	if rm := strings.TrimSpace(r.URL.Query().Get("refreshMax")); strings.EqualFold(rm, "true") || rm == "1" {
-		previewVars = map[string]string{"__refresh_max__": "true"}
-	}
-	renderOpts := s.scheduler.LookupIncrementalRenderOptions(r.Context(), col, dst, mappings, partitions, store.TriggerManual, bizDate, previewVars)
-	jobCfg, defSnap, err := scheduler.RenderCollectionJobWithOptions(col, src, dst, mappings, partitions, store.TriggerManual, rdc, s.scheduler.Calendar().NowInLocation(r.Context(), now), nil, renderOpts)
+	rm := strings.TrimSpace(r.URL.Query().Get("refreshMax"))
+	jobCfg, defSnap, rdc, bizDate, warning, err := s.renderCollectionJobForPreview(
+		r.Context(), col, r.URL.Query().Get("bizDate"), strings.EqualFold(rm, "true") || rm == "1")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	redactedJob, err := scheduler.RedactJobJSON(jobCfg)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	redactedSnap, err := scheduler.RedactJobJSON(defSnap)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	resp := map[string]any{
 		"collectionId":       col.ID,
 		"bizDate":            bizDate,
 		"dateContext":        rdc,
-		"jobConfig":          jobCfg,
-		"definitionSnapshot": defSnap,
+		"jobConfig":          redactedJob,
+		"definitionSnapshot": redactedSnap,
 	}
-	if renderOpts.IncrementalWarning != "" {
-		resp["incrementalWarning"] = renderOpts.IncrementalWarning
+	if warning != "" {
+		resp["incrementalWarning"] = warning
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleGetCollectionAddaxJob mirrors addax-admin's GET /tables/{id}/addax-job:
+// it prefers the newest execution job snapshot (immutable, redacted) and falls
+// back to a redacted template rendered on demand when no snapshot exists.
+func (s *Server) handleGetCollectionAddaxJob(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	col, err := s.store.GetCollection(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "collection not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !s.requireSourceOperate(w, r, col.SourceID) {
+		return
+	}
+
+	execs, err := s.store.ListExecutionsByCollection(r.Context(), col.ID, 100)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	for _, summary := range execs {
+		if !summary.HasJobSnapshot {
+			continue
+		}
+		ex, err := s.store.GetExecution(r.Context(), summary.ID)
+		if err != nil || ex == nil || !scheduler.HasJobSnapshot(ex.JobSnapshot) {
+			continue
+		}
+		redacted, err := scheduler.RedactJobJSON(ex.JobSnapshot)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"kind":        "snapshot",
+			"executionId": ex.ID,
+			"job":         redacted,
+		})
+		return
+	}
+
+	jobCfg, _, _, bizDate, _, err := s.renderCollectionJobForPreview(r.Context(), col, "", false)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	redacted, err := scheduler.RedactJobJSON(jobCfg)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"kind":    "template",
+		"bizDate": bizDate,
+		"job":     redacted,
+	})
 }
 
 func (s *Server) handleRunCollection(w http.ResponseWriter, r *http.Request) {
