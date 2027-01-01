@@ -14,17 +14,33 @@ import (
 	"github.com/wgzhao/addax/internal/spi"
 )
 
+const (
+	defaultInitTimeout = 15 * time.Second
+	defaultPlanTimeout = 60 * time.Second
+)
+
 type Reader struct {
-	dialect            Dialect
-	param              ReaderParam
-	db                 *sql.DB
-	dbsMu              sync.Mutex
-	dbs                map[string]*sql.DB // per-jdbcUrl pools for multi-DB / sharded reads
-	schema             *columnar.Schema
-	selects            []string // resolved column expressions
-	decoders           []func(val any) (any, error)
-	defaultSplitFactor int
-	logger             spi.Logger
+	dialect             Dialect
+	param               ReaderParam
+	db                  *sql.DB
+	dbsMu               sync.Mutex
+	dbs                 map[string]*sql.DB // per-jdbcUrl pools for multi-DB / sharded reads
+	schema              *columnar.Schema
+	selects             []string // resolved column expressions
+	decoders            []func(val any) (any, error)
+	defaultSplitFactor  int
+	planTimeoutOverride time.Duration
+	logger              spi.Logger
+}
+
+func (r *Reader) planTimeout() time.Duration {
+	if r.planTimeoutOverride > 0 {
+		return r.planTimeoutOverride
+	}
+	if r.param.PlanTimeout > 0 {
+		return time.Duration(r.param.PlanTimeout) * time.Second
+	}
+	return defaultPlanTimeout
 }
 
 // SetLogger attaches the engine's leveled logger to this RDBMS reader.
@@ -120,7 +136,7 @@ func (r *Reader) Init(raw json.RawMessage) error {
 		return fmt.Errorf("%s reader: %w", r.dialect.Name(), err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultInitTimeout)
 	defer cancel()
 	db, err := r.openDB(ctx, jdbcURL)
 	if err != nil {
@@ -245,8 +261,7 @@ func (r *Reader) Plan(concurrency int) ([]spi.Split, error) {
 		eachTableSplits = (concurrency*splitsPerCh + totalTables - 1) / totalTables
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	planTimeout := r.planTimeout()
 
 	var splits []spi.Split
 	splitSeq := 0
@@ -267,7 +282,9 @@ func (r *Reader) Plan(concurrency int) ([]spi.Split, error) {
 			}
 		}
 		for _, jdbcURL := range urls {
-			db, err := r.openDB(ctx, jdbcURL)
+			openCtx, openCancel := context.WithTimeout(context.Background(), defaultInitTimeout)
+			db, err := r.openDB(openCtx, jdbcURL)
+			openCancel()
 			if err != nil {
 				return nil, err
 			}
@@ -284,7 +301,12 @@ func (r *Reader) Plan(concurrency int) ([]spi.Split, error) {
 				splitPk := strings.TrimSpace(r.param.SplitPk)
 				knownNotNull := false
 				if splitPk == "" && (r.param.AutoPk || r.param.AutoKey) && eachTableSplits > 1 {
-					splitPk, knownNotNull = r.detectPrimaryKey(ctx, db, table)
+					pkCtx, pkCancel := context.WithTimeout(context.Background(), planTimeout)
+					splitPk, knownNotNull, err = r.detectPrimaryKey(pkCtx, db, table)
+					pkCancel()
+					if err != nil {
+						return nil, err
+					}
 					if splitPk != "" {
 						keyKind := "UNI"
 						if knownNotNull {
@@ -296,7 +318,10 @@ func (r *Reader) Plan(concurrency int) ([]spi.Split, error) {
 					}
 				}
 				if splitPk != "" && eachTableSplits > 1 {
-					rangeQueries, ok, err := r.planSplitsForTable(ctx, db, quotedTable, selectExpr, splitPk, knownNotNull, eachTableSplits)
+					// Give each table its own planning timeout so one slow table never starves later tables.
+					planCtx, planCancel := context.WithTimeout(context.Background(), planTimeout)
+					rangeQueries, ok, err := r.planSplitsForTable(planCtx, db, quotedTable, selectExpr, splitPk, knownNotNull, eachTableSplits)
+					planCancel()
 					if err != nil {
 						return nil, err
 					}
@@ -306,6 +331,7 @@ func (r *Reader) Plan(concurrency int) ([]spi.Split, error) {
 						}
 						continue
 					}
+					r.log().Info(r.dialect.Name(), "table=%s splitPk=%s is not splittable; using single split", quotedTable, splitPk)
 				}
 
 				query := fmt.Sprintf("SELECT %s FROM %s", selectExpr, quotedTable)

@@ -959,6 +959,7 @@ func StandardReaderParams() []spi.ParamSpec {
 		{Name: "where", Type: "string", Description: "Optional SQL WHERE filter predicate"},
 		{Name: "splitPk", Type: "string", Description: "Column used to split parallel range queries"},
 		{Name: "autoPk", Type: "bool", Default: false, Description: "Automatically detect a primary/unique key for splitting"},
+		{Name: "planTimeout", Type: "int", Default: 60, Description: "Per-step timeout in seconds for split planning queries (metadata and MIN/MAX probes)"},
 		{Name: "fetchSize", Type: "int", Default: 1024, Description: "Rows fetched per round trip"},
 		{Name: "preSql", Type: "array", Description: "SQL statements executed before reading"},
 		{Name: "session", Type: "array", Description: "Session initialization SQL statements"},

@@ -3,6 +3,7 @@ package rdbms
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -30,7 +31,10 @@ func (r *Reader) planSplitsForTable(
 		return nil, false, nil
 	}
 	pk := r.dialect.QuoteIdent(splitPk)
-	pkType, pkDBType, colNullable := r.probeSplitPkMeta(ctx, db, quotedTable, pk)
+	pkType, pkDBType, colNullable, err := r.probeSplitPkMeta(ctx, db, quotedTable, pk)
+	if err != nil {
+		return nil, false, err
+	}
 
 	if strings.EqualFold(strings.TrimSpace(r.param.SplitMode), "sample") {
 		r.log().Warn(r.dialect.Name(), "splitMode=sample is deprecated and removed (avoids full-table ORDER BY scan); falling back to range splitting for table=%s", quotedTable)
@@ -39,7 +43,6 @@ func (r *Reader) planSplitsForTable(
 	var (
 		queries []string
 		ok      bool
-		err     error
 	)
 	switch pkType {
 	case columnar.TypeLong:
@@ -56,8 +59,10 @@ func (r *Reader) planSplitsForTable(
 			queries, ok, err = r.planStringRangeSplits(ctx, db, quotedTable, selectExpr, pk, targetSplits)
 		}
 	default:
-		// Try lightweight integer range splitting; fall back to single split if inapplicable.
-		queries, ok, err = r.planIntRangeSplits(ctx, db, quotedTable, selectExpr, pk, targetSplits)
+		// Avoid running MIN/MAX on unsupported types (e.g., bool/bytes/double) where SQL engines may reject the aggregate.
+		r.log().Warn(r.dialect.Name(), "splitPk=%s on table=%s has unsupported type=%s (dbType=%s); falling back to single split",
+			splitPk, quotedTable, pkType.String(), pkDBType)
+		return nil, false, nil
 	}
 	if err != nil || !ok {
 		return queries, ok, err
@@ -71,23 +76,70 @@ func (r *Reader) planSplitsForTable(
 	return queries, true, nil
 }
 
-func (r *Reader) probeSplitPkMeta(ctx context.Context, db *sql.DB, quotedTable, quotedPK string) (columnar.DataType, string, bool) {
+func (r *Reader) probeSplitPkMeta(ctx context.Context, db *sql.DB, quotedTable, quotedPK string) (columnar.DataType, string, bool, error) {
 	probeSQL := fmt.Sprintf("SELECT %s FROM %s WHERE 1=0", quotedPK, quotedTable)
+	start := time.Now()
 	rows, err := db.QueryContext(ctx, probeSQL)
+	elapsed := time.Since(start).Round(time.Millisecond)
 	if err != nil {
-		return columnar.TypeLong, "", true
+		r.log().Error(r.dialect.Name(), "splitPk metadata probe failed for table=%s after %s (%s): %v",
+			quotedTable, elapsed, probeSQL, err)
+		return columnar.TypeLong, "", true, fmt.Errorf("%s reader probe splitPk %s on table %s failed after %s: %w",
+			r.dialect.Name(), quotedPK, quotedTable, elapsed, err)
 	}
 	defer rows.Close()
 	cts, err := rows.ColumnTypes()
-	if err != nil || len(cts) == 0 {
-		return columnar.TypeLong, "", true
+	if err != nil {
+		r.log().Error(r.dialect.Name(), "splitPk column type lookup failed for table=%s after %s (%s): %v",
+			quotedTable, elapsed, probeSQL, err)
+		return columnar.TypeLong, "", true, fmt.Errorf("%s reader splitPk column types on table %s failed: %w",
+			r.dialect.Name(), quotedTable, err)
+	}
+	if len(cts) == 0 {
+		r.log().Warn(r.dialect.Name(), "splitPk metadata probe returned no column types for table=%s (%s)", quotedTable, probeSQL)
+		return columnar.TypeLong, "", true, fmt.Errorf("%s reader splitPk probe returned no column types for table %s",
+			r.dialect.Name(), quotedTable)
 	}
 	nullable := true
 	if n, ok := cts[0].Nullable(); ok {
 		nullable = n
 	}
 	dbType := cts[0].DatabaseTypeName()
-	return r.mapColumnType(cts[0]), dbType, nullable
+	return r.mapColumnType(cts[0]), dbType, nullable, nil
+}
+
+func (r *Reader) queryMinMax(
+	ctx context.Context,
+	db *sql.DB,
+	quotedTable, pk string,
+) (rawMin, rawMax any, ok bool, err error) {
+	minMaxSQL := fmt.Sprintf("SELECT MIN(%s), MAX(%s) FROM %s", pk, pk, quotedTable)
+	if where := strings.TrimSpace(r.param.Where); where != "" {
+		minMaxSQL += " WHERE " + where
+	}
+
+	start := time.Now()
+	err = db.QueryRowContext(ctx, minMaxSQL).Scan(&rawMin, &rawMax)
+	elapsed := time.Since(start).Round(time.Millisecond)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			r.log().Info(r.dialect.Name(), "min/max query for table=%s returned no rows in %s (%s)",
+				quotedTable, elapsed, minMaxSQL)
+			return nil, nil, false, nil
+		}
+		r.log().Error(r.dialect.Name(), "min/max query failed for table=%s after %s (%s): %v",
+			quotedTable, elapsed, minMaxSQL, err)
+		return nil, nil, false, fmt.Errorf("%s reader min/max probe for table %s failed after %s (%s): %w",
+			r.dialect.Name(), quotedTable, elapsed, minMaxSQL, err)
+	}
+	if rawMin == nil || rawMax == nil {
+		r.log().Info(r.dialect.Name(), "min/max query for table=%s returned NULL bound(s) in %s (%s): min=%v max=%v",
+			quotedTable, elapsed, minMaxSQL, rawMin, rawMax)
+		return nil, nil, false, nil
+	}
+	r.log().Debug(r.dialect.Name(), "min/max query for table=%s took %s (%s): min=%v max=%v",
+		quotedTable, elapsed, minMaxSQL, rawMin, rawMax)
+	return rawMin, rawMax, true, nil
 }
 
 func (r *Reader) appendWhere(cond string) string {
@@ -104,22 +156,23 @@ func (r *Reader) planIntRangeSplits(
 	quotedTable, selectExpr, pk string,
 	targetSplits int,
 ) ([]string, bool, error) {
-	minMaxSQL := fmt.Sprintf("SELECT MIN(%s), MAX(%s) FROM %s", pk, pk, quotedTable)
-	if where := strings.TrimSpace(r.param.Where); where != "" {
-		minMaxSQL += " WHERE " + where
+	rawMin, rawMax, ok, err := r.queryMinMax(ctx, db, quotedTable, pk)
+	if err != nil || !ok {
+		return nil, false, err
 	}
-
-	minMaxStart := time.Now()
-	var minVal, maxVal sql.NullInt64
-	if err := db.QueryRowContext(ctx, minMaxSQL).Scan(&minVal, &maxVal); err != nil {
+	minVal, ok1 := parseExactInt64(rawMin)
+	maxVal, ok2 := parseExactInt64(rawMax)
+	if !ok1 || !ok2 {
+		r.log().Warn(r.dialect.Name(), "int splitPk=%s on table=%s returned non-int64 bounds (min=%T max=%T); falling back to single split",
+			pk, quotedTable, rawMin, rawMax)
 		return nil, false, nil
 	}
-	r.log().Debug(r.dialect.Name(), "min/max query (%s) took %s: min=%v max=%v",
-		minMaxSQL, time.Since(minMaxStart).Round(time.Millisecond), minVal.Int64, maxVal.Int64)
-	if !minVal.Valid || !maxVal.Valid || minVal.Int64 >= maxVal.Int64 {
+	if minVal >= maxVal {
+		r.log().Info(r.dialect.Name(), "int splitPk=%s on table=%s has collapsed range (min=%d max=%d); using single split",
+			pk, quotedTable, minVal, maxVal)
 		return nil, false, nil
 	}
-	return r.buildIntRangeQueries(quotedTable, selectExpr, pk, minVal.Int64, maxVal.Int64, targetSplits)
+	return r.buildIntRangeQueries(quotedTable, selectExpr, pk, minVal, maxVal, targetSplits)
 }
 
 func (r *Reader) planNumericRangeSplits(
@@ -128,18 +181,20 @@ func (r *Reader) planNumericRangeSplits(
 	quotedTable, selectExpr, pk string,
 	targetSplits int,
 ) ([]string, bool, error) {
-	minMaxSQL := fmt.Sprintf("SELECT MIN(%s), MAX(%s) FROM %s", pk, pk, quotedTable)
-	if where := strings.TrimSpace(r.param.Where); where != "" {
-		minMaxSQL += " WHERE " + where
-	}
-
-	var rawMin, rawMax any
-	if err := db.QueryRowContext(ctx, minMaxSQL).Scan(&rawMin, &rawMax); err != nil {
-		return nil, false, nil
+	rawMin, rawMax, ok, err := r.queryMinMax(ctx, db, quotedTable, pk)
+	if err != nil || !ok {
+		return nil, false, err
 	}
 	minVal, ok1 := parseExactInt64(rawMin)
 	maxVal, ok2 := parseExactInt64(rawMax)
-	if !ok1 || !ok2 || minVal >= maxVal {
+	if !ok1 || !ok2 {
+		r.log().Warn(r.dialect.Name(), "numeric splitPk=%s on table=%s returned non-integer bounds (min=%v max=%v); falling back to single split",
+			pk, quotedTable, rawMin, rawMax)
+		return nil, false, nil
+	}
+	if minVal >= maxVal {
+		r.log().Info(r.dialect.Name(), "numeric splitPk=%s on table=%s has collapsed range (min=%d max=%d); using single split",
+			pk, quotedTable, minVal, maxVal)
 		return nil, false, nil
 	}
 	return r.buildIntRangeQueries(quotedTable, selectExpr, pk, minVal, maxVal, targetSplits)
@@ -228,18 +283,20 @@ func (r *Reader) planTimeRangeSplits(
 	pkType columnar.DataType,
 	targetSplits int,
 ) ([]string, bool, error) {
-	minMaxSQL := fmt.Sprintf("SELECT MIN(%s), MAX(%s) FROM %s", pk, pk, quotedTable)
-	if where := strings.TrimSpace(r.param.Where); where != "" {
-		minMaxSQL += " WHERE " + where
-	}
-
-	var rawMin, rawMax any
-	if err := db.QueryRowContext(ctx, minMaxSQL).Scan(&rawMin, &rawMax); err != nil {
-		return nil, false, nil
+	rawMin, rawMax, ok, err := r.queryMinMax(ctx, db, quotedTable, pk)
+	if err != nil || !ok {
+		return nil, false, err
 	}
 	minT, ok1 := anyToTimeUTC(rawMin)
 	maxT, ok2 := anyToTimeUTC(rawMax)
-	if !ok1 || !ok2 || !maxT.After(minT) {
+	if !ok1 || !ok2 {
+		r.log().Warn(r.dialect.Name(), "time splitPk=%s on table=%s returned unparseable bounds (min=%v max=%v); falling back to single split",
+			pk, quotedTable, rawMin, rawMax)
+		return nil, false, nil
+	}
+	if !maxT.After(minT) {
+		r.log().Info(r.dialect.Name(), "time splitPk=%s on table=%s has collapsed range (min=%s max=%s); using single split",
+			pk, quotedTable, minT.Format(time.RFC3339), maxT.Format(time.RFC3339))
 		return nil, false, nil
 	}
 
