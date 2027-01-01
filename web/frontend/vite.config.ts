@@ -30,7 +30,7 @@ export default defineConfig(({ mode }) => {
       },
     },
     define: {
-      'import.meta.env.VITE_APP_VERSION': JSON.stringify(pkg.version || 'dev'),
+      'import.meta.env.VITE_APP_VERSION': JSON.stringify(env.VITE_APP_VERSION || pkg.version || 'dev'),
       'import.meta.env.VITE_APP_BUILD_SHA': JSON.stringify(env.VITE_APP_BUILD_SHA || gitSha),
       'import.meta.env.VITE_APP_BUILD_TIME': JSON.stringify(
         env.VITE_APP_BUILD_TIME || new Date().toISOString()
