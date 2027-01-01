@@ -40,7 +40,55 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "migrate-from-admin" {
 		os.Exit(runMigrateFromAdmin(os.Args[2:]))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "rotate-secrets" {
+		os.Exit(runRotateSecrets(os.Args[2:]))
+	}
 	os.Exit(runServer())
+}
+
+func runRotateSecrets(args []string) int {
+	fs := flag.NewFlagSet("rotate-secrets", flag.ContinueOnError)
+	var (
+		dataDir           = fs.String("data-dir", "./data", "directory for SQLite database and server state")
+		dsn               = fs.String("dsn", "", "database DSN: SQLite file path or postgres://... URL (overrides --data-dir)")
+		secretKey         = fs.String("secret-key", "", "new active AES-256-GCM key (fallback: ADDAX_SECRET_KEY)")
+		previousSecretKey = fs.String("previous-secret-key", "", "previous AES-256-GCM key used to decrypt existing enc:v2 values (fallback: ADDAX_SECRET_KEY_PREVIOUS)")
+	)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	logger := log.New(os.Stderr, "[rotate-secrets] ", log.LstdFlags)
+	activeKey := firstNonEmpty(*secretKey, os.Getenv("ADDAX_SECRET_KEY"))
+	prevKey := firstNonEmpty(*previousSecretKey, os.Getenv("ADDAX_SECRET_KEY_PREVIOUS"))
+	if activeKey == "" {
+		logger.Printf("ERROR: --secret-key or ADDAX_SECRET_KEY is required")
+		return 1
+	}
+
+	dbPath := strings.TrimSpace(*dsn)
+	if dbPath == "" {
+		dbPath = filepath.Join(*dataDir, "addax-server.db")
+	}
+	st, err := store.Open(dbPath)
+	if err != nil {
+		logger.Printf("ERROR: open store: %v", err)
+		return 1
+	}
+	defer st.Close()
+
+	box := store.NewSecretBox(activeKey, prevKey)
+	st.SetSecretBox(box)
+
+	report, err := st.ReencryptDataSources(context.Background())
+	if err != nil {
+		logger.Printf("ERROR: rotate secrets: %v", err)
+		return 1
+	}
+	fmt.Printf("Rotation complete (activeKeyFp=%s): total=%d updated=%d fieldsReencrypted=%d skipped=%d\n",
+		report.ActiveKeyFingerprint, report.TotalDataSources, report.UpdatedDataSources,
+		report.FieldsReencrypted, report.SkippedDataSources)
+	return 0
 }
 
 func runMigrateFromAdmin(args []string) int {
@@ -197,6 +245,14 @@ func runServer() int {
 	effectiveJWT := firstNonEmpty(*jwtSecret, os.Getenv("ADDAX_JWT_SECRET"))
 	effectiveSecret := firstNonEmpty(*secretKey, os.Getenv("ADDAX_SECRET_KEY"))
 	effectivePrevSecret := firstNonEmpty(*prevSecretKey, os.Getenv("ADDAX_SECRET_KEY_PREVIOUS"))
+
+	secretBox := store.NewSecretBox(effectiveSecret, effectivePrevSecret)
+	st.SetSecretBox(secretBox)
+	if secretBox.Enabled() {
+		logger.Printf("INFO: datasource credential encryption enabled (activeKeyFp=%s)", secretBox.ActiveKeyFingerprint())
+	} else {
+		logger.Printf("INFO: datasource credential encryption disabled (passthrough mode; set ADDAX_SECRET_KEY to enable)")
+	}
 
 	if effectiveAuth {
 		bootUser := firstNonEmpty(*adminUser, os.Getenv("ADDAX_ADMIN_USER"), "admin")
