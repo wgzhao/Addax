@@ -1,12 +1,17 @@
 package scheduler
 
 import (
+	"context"
 	"encoding/json"
+	"io"
+	"log"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/wgzhao/addax/internal/server/store"
+	"github.com/wgzhao/addax/internal/workerproto"
 )
 
 func TestIsIncrementalFilterAndColumn(t *testing.T) {
@@ -327,5 +332,166 @@ func TestHigherWatermark(t *testing.T) {
 	}
 	if got := higherWatermark(int64(7), ""); got != int64(7) {
 		t.Fatalf("empty cached should take fresh: got %v", got)
+	}
+}
+
+func TestTriggerCollectionPersistsIncrementalFallbackWarnAndAdvancesLogSeq(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "inc-warn.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	sched := New(st, "", log.New(io.Discard, "", 0))
+	defer sched.Close()
+	dispatched, cleanup := connectMockWorker(t, sched, "w-inc", 4)
+	defer cleanup()
+
+	now := time.Now().UnixMilli()
+	src := &store.DataSource{
+		ID:        "src-inc",
+		Name:      "mysql-src",
+		Kind:      "reader",
+		Enabled:   true,
+		Plugin:    "mysqlreader",
+		Config:    json.RawMessage(`{"username":"u","password":"p","connection":[{"jdbcUrl":["jdbc:mysql://127.0.0.1:3306/db"]}]}`),
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := st.CreateDataSource(ctx, src); err != nil {
+		t.Fatalf("CreateDataSource src: %v", err)
+	}
+	col := &store.Collection{
+		ID:               "col-inc",
+		Name:             "orders_inc",
+		SourceID:         src.ID,
+		SourceSchema:     "db",
+		SourceTable:      "orders",
+		Filter:           "__max__id",
+		CollectionStatus: store.CollectionStatusCollected,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+	if err := st.CreateCollection(ctx, col); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	// Seed a prior succeeded execution so LookupIncrementalRenderOptions enters
+	// watermark resolution instead of treating this as the first run, then fails
+	// because no target datasource is configured.
+	prevExec := &store.Execution{
+		ID:           "exec-prev",
+		JobID:        col.ID,
+		JobName:      col.Name,
+		CollectionID: col.ID,
+		TriggerType:  store.TriggerManual,
+		BizDate:      "2026-12-30",
+		Status:       workerproto.StatusSucceeded,
+		CreatedAt:    now - 1000,
+		FinishedAt:   now - 500,
+	}
+	if err := st.CreateExecution(ctx, prevExec); err != nil {
+		t.Fatalf("CreateExecution prev: %v", err)
+	}
+
+	ex, err := sched.TriggerCollection(ctx, col.ID, store.TriggerManual, "2026-12-31", "", nil)
+	if err != nil {
+		t.Fatalf("TriggerCollection: %v", err)
+	}
+	if ex.LastLogSeq != 1 {
+		t.Fatalf("expected ex.LastLogSeq=1, got %d", ex.LastLogSeq)
+	}
+
+	var gotDispatch workerproto.DispatchExecPayload
+	select {
+	case gotDispatch = <-dispatched:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for dispatched execution")
+	}
+	if gotDispatch.InitialLogSeq != 1 {
+		t.Fatalf("expected DispatchExecPayload.InitialLogSeq=1, got %d", gotDispatch.InitialLogSeq)
+	}
+
+	// Simulate worker emitting its first chunk right after InitialLogSeq.
+	if err := st.AppendLog(ctx, store.LogEntry{
+		ExecutionID: ex.ID,
+		Seq:         gotDispatch.InitialLogSeq + 1,
+		Stream:      "stdout",
+		Data:        "worker-first-line\n",
+		Timestamp:   now + 100,
+	}); err != nil {
+		t.Fatalf("AppendLog worker chunk: %v", err)
+	}
+
+	logs, err := st.ListLogs(ctx, ex.ID, 0, 100)
+	if err != nil {
+		t.Fatalf("ListLogs: %v", err)
+	}
+	if len(logs) != 2 {
+		t.Fatalf("expected 2 log entries (WARN + worker line), got %d: %#v", len(logs), logs)
+	}
+	if logs[0].Seq != 1 || logs[0].Stream != "stderr" {
+		t.Fatalf("expected first log seq=1 stderr, got %#v", logs[0])
+	}
+	if !strings.Contains(logs[0].Data, "WARN:") || !strings.Contains(logs[0].Data, "fell back to 1=1:") || !strings.Contains(logs[0].Data, "no target datasource configured") {
+		t.Fatalf("unexpected WARN log data: %q", logs[0].Data)
+	}
+	if logs[1].Seq != 2 || logs[1].Data != "worker-first-line\n" {
+		t.Fatalf("expected second log seq=2 worker line, got %#v", logs[1])
+	}
+
+	// Also verify render-stage fallbacks (FormatIncrementalPredicate error) emit WARN.
+	esSrc := &store.DataSource{
+		ID:        "src-es",
+		Name:      "es-src",
+		Kind:      "reader",
+		Enabled:   true,
+		Plugin:    "elasticsearchreader",
+		Config:    json.RawMessage(`{"endpoint":"http://127.0.0.1:9200"}`),
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := st.CreateDataSource(ctx, esSrc); err != nil {
+		t.Fatalf("CreateDataSource es: %v", err)
+	}
+	esCol := &store.Collection{
+		ID:               "col-es-inc",
+		Name:             "es_inc",
+		SourceID:         esSrc.ID,
+		SourceTable:      "idx",
+		Filter:           "__max__blob",
+		CollectionStatus: store.CollectionStatusCollected,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+	if err := st.CreateCollection(ctx, esCol); err != nil {
+		t.Fatalf("CreateCollection es: %v", err)
+	}
+	if err := st.ReplaceColumnMappings(ctx, esCol.ID, []store.ColumnMapping{
+		{CollectionID: esCol.ID, SourceColumn: "blob", SourceType: "binary", SourceActive: true, TargetColumn: "blob", TargetType: "binary"},
+	}); err != nil {
+		t.Fatalf("ReplaceColumnMappings es: %v", err)
+	}
+	esExec, err := sched.TriggerCollection(ctx, esCol.ID, store.TriggerManual, "2026-12-31", "", map[string]string{"__max_value__": "abc"})
+	if err != nil {
+		t.Fatalf("TriggerCollection es: %v", err)
+	}
+	select {
+	case gotDispatch = <-dispatched:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for es dispatch")
+	}
+	if gotDispatch.InitialLogSeq != 1 {
+		t.Fatalf("expected es InitialLogSeq=1, got %d", gotDispatch.InitialLogSeq)
+	}
+	esLogs, err := st.ListLogs(ctx, esExec.ID, 0, 100)
+	if err != nil {
+		t.Fatalf("ListLogs es: %v", err)
+	}
+	if len(esLogs) != 1 || esLogs[0].Seq != 1 || esLogs[0].Stream != "stderr" {
+		t.Fatalf("expected 1 stderr WARN log for es, got %#v", esLogs)
+	}
+	if !strings.Contains(esLogs[0].Data, "WARN:") || !strings.Contains(esLogs[0].Data, `{"match_all":{}}`) {
+		t.Fatalf("unexpected es WARN log data: %q", esLogs[0].Data)
 	}
 }

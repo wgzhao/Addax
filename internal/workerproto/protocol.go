@@ -128,12 +128,13 @@ type LogChunkPayload struct {
 
 // DispatchExecPayload instructs a worker to execute a frozen Addax job snapshot.
 type DispatchExecPayload struct {
-	ExecutionID string            `json:"executionId"`
-	JobID       string            `json:"jobId,omitempty"`
-	JobName     string            `json:"jobName,omitempty"`
-	JobConfig   json.RawMessage   `json:"jobConfig"`
-	Vars        map[string]string `json:"vars,omitempty"`
-	TimeoutSec  int               `json:"timeoutSec,omitempty"`
+	ExecutionID   string            `json:"executionId"`
+	JobID         string            `json:"jobId,omitempty"`
+	JobName       string            `json:"jobName,omitempty"`
+	JobConfig     json.RawMessage   `json:"jobConfig"`
+	Vars          map[string]string `json:"vars,omitempty"`
+	TimeoutSec    int               `json:"timeoutSec,omitempty"`
+	InitialLogSeq int64             `json:"initialLogSeq,omitempty"`
 }
 
 // CancelExecPayload asks a worker to stop a running execution.
