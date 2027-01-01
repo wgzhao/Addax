@@ -384,12 +384,14 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 		reportInterval = time.Duration(cfg.ReportInterval) * time.Millisecond
 	}
 
+	readerInitStart := time.Now()
 	reader, err := spi.NewReader(content.Reader.Name)
 	if err != nil {
 		return nil, err
 	}
 	defer reader.Close()
 
+	writerInitStart := time.Now()
 	writer, err := spi.NewWriter(content.Writer.Name)
 	if err != nil {
 		return nil, err
@@ -409,6 +411,10 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 	if err := writer.Init(content.Writer.Parameter, opts.JobID); err != nil {
 		return nil, fmt.Errorf("init writer %s: %w", content.Writer.Name, err)
 	}
+	// Mirror Java JobContainer's "perform prepare work" milestone logs so a
+	// plain INFO run shows how long plugin initialization/probing took.
+	logger.Info("reader", "%s reader initialized in %s", content.Reader.Name, time.Since(readerInitStart).Round(time.Millisecond))
+	logger.Info("writer", "%s writer initialized in %s", content.Writer.Name, time.Since(writerInitStart).Round(time.Millisecond))
 
 	txChain, err := transformer.NewChain(content.Transformer)
 	if err != nil {
@@ -482,7 +488,7 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 	if err := writer.Prepare(ctx, schema); err != nil {
 		return nil, fmt.Errorf("prepare writer %s: %w", content.Writer.Name, err)
 	}
-	logger.Debug("writer", "prepare completed in %s", time.Since(prepStart).Round(time.Millisecond))
+	logger.Info("writer", "%s writer prepared in %s", content.Writer.Name, time.Since(prepStart).Round(time.Millisecond))
 
 	// Size the bounded batch pool from schema width, concurrency, and MaxMemoryMB cap.
 	poolSlots := calcPoolSlots(schema, concurrency, opts.BatchSize, opts.MaxMemoryMB, txChain != nil)
@@ -495,6 +501,10 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 	if cfg.Job.Setting.RateLimit.BytesPerSec > 0 || cfg.Job.Setting.RateLimit.RowsPerSec > 0 {
 		logger.Info("engine", "rate limit active: byte=%d/s record=%d/s",
 			cfg.Job.Setting.RateLimit.BytesPerSec, cfg.Job.Setting.RateLimit.RowsPerSec)
+	} else {
+		// Java Channel always announces the speed-limit state at INFO; keep the
+		// same visibility so operators can confirm throttling is off at a glance.
+		logger.Info("engine", "rate limit inactive: byte=unlimited record=unlimited")
 	}
 
 	// Shared dynamic split queue: workers claim splits as they become free.
@@ -582,6 +592,10 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 				logger.Debug("split", "starting split=%s", sp.ID)
 				rows, bytes, err := executeSplit(runCtx, sp, reader, writer, pool, limiter, errTracker, txChain, &counters)
 				if err != nil {
+					// Surface every split failure explicitly instead of letting
+					// later splits silently vanish after context cancellation.
+					logger.Error("split", "split=%s failed after %s: %v",
+						sp.ID, time.Since(splitStart).Round(time.Millisecond), err)
 					setErr(fmt.Errorf("split %s failed: %w", sp.ID, err))
 					return
 				}
@@ -614,11 +628,16 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 		return nil, err
 	}
 
+	// Java's AbstractScheduler logs "The scheduler has completed all tasks"
+	// before post-processing; keep the same milestone visibility here.
+	logger.Info("engine", "all %d split(s) completed (executed=%d skipped=%d) in %s",
+		len(splits), len(pendingRecords), skippedSplits, time.Since(start).Round(time.Millisecond))
+
 	commitStart := time.Now()
 	if err := writer.CommitJob(ctx, allSplitIDs); err != nil {
 		return nil, fmt.Errorf("commit job: %w", err)
 	}
-	logger.Debug("writer", "commitJob completed in %s", time.Since(commitStart).Round(time.Millisecond))
+	logger.Info("writer", "%s writer committed in %s", content.Writer.Name, time.Since(commitStart).Round(time.Millisecond))
 	if err := store.MarkJobCommitted(); err != nil {
 		return nil, fmt.Errorf("checkpoint commit job: %w", err)
 	}

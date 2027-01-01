@@ -215,6 +215,10 @@ func (s *Scheduler) ProcessPendingFillbacks(ctx context.Context) int {
 		it.ExecutionID = ex.ID
 		it.StartedAt = time.Now().UnixMilli()
 		_ = s.store.UpdateFillbackItem(ctx, &it)
+		if s.logger != nil {
+			s.logger.Printf("INFO: fillback dispatched batch=%s collection=%s bizDate=%s exec=%s",
+				it.BatchID, it.CollectionID, it.BizDate, ex.ID)
+		}
 		dispatched++
 	}
 	return dispatched

@@ -300,7 +300,8 @@ func (s *Scheduler) EvaluateScheduledCollections(ctx context.Context, now time.T
 		s.mu.Unlock()
 
 		rdc := s.calendar.ContextForTable(ctx, normCal, now)
-		if _, err := s.TriggerCollection(ctx, col.ID, store.TriggerSchedule, rdc.Effective, "", nil); err != nil {
+		ex, err := s.TriggerCollection(ctx, col.ID, store.TriggerSchedule, rdc.Effective, "", nil)
+		if err != nil {
 			if isRetryableDispatchError(err) {
 				if pendingEx, created, enqErr := s.enqueueScheduledPending(ctx, &col, rdc.Effective, now.UnixMilli(), 0, "waiting for dispatch: "+err.Error()); enqErr != nil {
 					s.logger.Printf("cron: enqueue pending collection %s (%s): %v", col.ID, col.Name, enqErr)
@@ -314,6 +315,10 @@ func (s *Scheduler) EvaluateScheduledCollections(ctx context.Context, now time.T
 			continue
 		}
 		triggered++
+		// addax-admin logs "Scheduling task for source X at HH:mm"; keep a
+		// successful scheduled trigger visible instead of only logging failures.
+		s.logger.Printf("INFO: cron triggered collection=%s (%s) bizDate=%s exec=%s schedule=%q",
+			col.ID, col.Name, rdc.Effective, ex.ID, expr)
 	}
 	return triggered
 }

@@ -78,6 +78,28 @@ func NewReader(d Dialect) *Reader {
 	}
 }
 
+// maskJdbcURL strips credentials and password query parameters from a JDBC URL
+// so it can be logged without leaking secrets.
+func maskJdbcURL(u string) string {
+	out := u
+	if i := strings.Index(out, "://"); i >= 0 {
+		rest := out[i+3:]
+		slash := strings.Index(rest, "/")
+		at := strings.Index(rest, "@")
+		if at >= 0 && (slash < 0 || at < slash) {
+			out = out[:i+3] + rest[at+1:]
+		}
+	}
+	if j := strings.Index(strings.ToLower(out), "password="); j >= 0 {
+		end := strings.IndexAny(out[j:], "& ")
+		if end < 0 {
+			end = len(out) - j
+		}
+		out = out[:j] + "password=***" + out[j+end:]
+	}
+	return out
+}
+
 func (r *Reader) openDB(ctx context.Context, jdbcURL string) (*sql.DB, error) {
 	r.dbsMu.Lock()
 	if existing, ok := r.dbs[jdbcURL]; ok {
@@ -124,6 +146,9 @@ func (r *Reader) openDB(ctx context.Context, jdbcURL string) (*sql.DB, error) {
 		return existing, nil
 	}
 	r.dbs[jdbcURL] = db
+	// Log every newly established connection pool the way Java plugins did, so
+	// multi-URL jobs are traceable from the log alone.
+	r.log().Info(r.dialect.Name(), "connected to %s", maskJdbcURL(jdbcURL))
 	return db, nil
 }
 
@@ -147,6 +172,9 @@ func (r *Reader) Init(raw json.RawMessage) error {
 	if err := r.discoverSchema(ctx); err != nil {
 		return err
 	}
+	// Java readers logged discovered column counts at INFO so operators could
+	// verify the probed schema before any data moved.
+	r.log().Info(r.dialect.Name(), "schema discovered: %d column(s)", len(r.schema.Fields))
 	return nil
 }
 
@@ -190,6 +218,7 @@ func (r *Reader) discoverSchema(ctx context.Context) error {
 		)
 	}
 
+	r.log().Debug(r.dialect.Name(), "probing schema with: %s", probeSQL)
 	rows, err := r.db.QueryContext(ctx, probeSQL)
 	if err != nil {
 		return fmt.Errorf("%s reader probe schema (%s): %w", r.dialect.Name(), probeSQL, err)
@@ -263,6 +292,10 @@ func (r *Reader) Plan(concurrency int) ([]spi.Split, error) {
 
 	planTimeout := r.planTimeout()
 
+	// Counters for the plan summary INFO log emitted at the end of Plan().
+	plannedTables := 0
+	plannedQueries := 0
+
 	var splits []spi.Split
 	splitSeq := 0
 	addSplit := func(jdbcURL, table, query string) {
@@ -291,12 +324,14 @@ func (r *Reader) Plan(concurrency int) ([]spi.Split, error) {
 			if len(conn.QuerySQL) > 0 {
 				for _, q := range conn.QuerySQL {
 					addSplit(jdbcURL, "", strings.TrimSuffix(strings.TrimSpace(q), ";"))
+					plannedQueries++
 				}
 				continue
 			}
 
 			selectExpr := strings.Join(r.selects, ", ")
 			for _, table := range conn.Table {
+				plannedTables++
 				quotedTable := r.dialect.QuoteIdent(table)
 				splitPk := strings.TrimSpace(r.param.SplitPk)
 				knownNotNull := false
@@ -329,6 +364,8 @@ func (r *Reader) Plan(concurrency int) ([]spi.Split, error) {
 						for _, q := range rangeQueries {
 							addSplit(jdbcURL, table, q)
 						}
+						r.log().Info(r.dialect.Name(), "table %s split into %d range split(s) via splitPk=%s",
+							quotedTable, len(rangeQueries), splitPk)
 						continue
 					}
 					r.log().Info(r.dialect.Name(), "table=%s splitPk=%s is not splittable; using single split", quotedTable, splitPk)
@@ -343,6 +380,10 @@ func (r *Reader) Plan(concurrency int) ([]spi.Split, error) {
 		}
 	}
 
+	// Java readers logged the split plan summary so operators could compare
+	// planned concurrency against the actual worker count without -L debug.
+	r.log().Info(r.dialect.Name(), "plan completed: %d table(s), %d query(s) -> %d split(s) (concurrency=%d splitsPerTable=%d)",
+		plannedTables, plannedQueries, len(splits), concurrency, eachTableSplits)
 	return splits, nil
 }
 
@@ -429,6 +470,9 @@ func (r *Reader) ReadSplit(
 			return fmt.Errorf("open db for split %s: %w", sp.ID, err)
 		}
 	}
+	// Java RDBMS readers logged the per-split SQL at DEBUG; keep the same
+	// traceability for slow-query diagnosis without dumping every row.
+	r.log().Debug(r.dialect.Name(), "split %s executing: %s", sp.ID, pl.Query)
 	rows, err := db.QueryContext(ctx, pl.Query)
 	if err != nil {
 		return fmt.Errorf("query split %s: %w", sp.ID, err)

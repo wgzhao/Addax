@@ -220,6 +220,10 @@ func (s *Scheduler) cancelPendingExecution(ctx context.Context, ex *store.Execut
 		isManual := ex.TriggerType != store.TriggerSchedule
 		_ = s.store.UpdateCollectionRunState(ctx, ex.CollectionID, ex.Status, ex.ID, ex.BizDate, ex.FinishedAt, isManual)
 	}
+	if s.logger != nil {
+		s.logger.Printf("INFO: pending execution cancelled exec=%s collection=%s bizDate=%s reason=%s",
+			ex.ID, ex.CollectionID, ex.BizDate, reason)
+	}
 	s.publish(ex.ID, StreamEvent{Type: "status", Execution: ex})
 }
 
