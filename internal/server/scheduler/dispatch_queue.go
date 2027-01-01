@@ -336,7 +336,7 @@ func (s *Scheduler) tryDispatchPending(ctx context.Context, ex *store.Execution)
 		JobConfig:          jobCfg,
 		DefinitionSnapshot: defSnap,
 		WorkerLabels:       labels,
-		TimeoutSec:         col.TimeoutSec,
+		TimeoutSec:         col.EffectiveTimeoutSec(),
 		InitialLogs:        initialLogs,
 	}); err != nil {
 		if errors.Is(err, store.ErrNotFound) {

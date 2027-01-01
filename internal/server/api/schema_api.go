@@ -58,6 +58,11 @@ func (s *Server) handleSaveColumnMappings(w http.ResponseWriter, r *http.Request
 	}
 
 	now := time.Now().UnixMilli()
+	prevMappings, _ := s.store.ListColumnMappings(r.Context(), colID)
+	prevActive := make(map[string]bool, len(prevMappings))
+	for _, m := range prevMappings {
+		prevActive[strings.ToLower(strings.TrimSpace(m.SourceColumn))] = m.SourceActive
+	}
 	seenSrc := make(map[string]bool, len(req.Mappings))
 	seenDst := make(map[string]bool, len(req.Mappings))
 	cleaned := make([]store.ColumnMapping, 0, len(req.Mappings))
@@ -88,7 +93,13 @@ func (s *Server) handleSaveColumnMappings(w http.ResponseWriter, r *http.Request
 		if m.OrdinalNo <= 0 {
 			m.OrdinalNo = i + 1
 		}
-		m.SourceActive = true
+		// Preserve a previously detected "source column removed" state so a
+		// mapping save does not silently revive deleted source columns.
+		if active, ok := prevActive[srcKey]; ok {
+			m.SourceActive = active
+		} else {
+			m.SourceActive = true
+		}
 		m.UpdatedAt = now
 		cleaned = append(cleaned, m)
 	}
@@ -105,8 +116,101 @@ func (s *Server) handleSaveColumnMappings(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"mappings": saved})
 }
 
-// --- Partition Bindings ---
+// handleAddCollectionColumn appends a manually declared source column mapping
+// (used by schemaless sources such as MongoDB/Elasticsearch where the source
+// introspector cannot see every field).
+func (s *Server) handleAddCollectionColumn(w http.ResponseWriter, r *http.Request) {
+	colID := r.PathValue("id")
+	col, err := s.store.GetCollection(r.Context(), colID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "collection not found")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !s.requireSourceOperate(w, r, col.SourceID) {
+		return
+	}
 
+	var req struct {
+		SourceName string `json:"sourceName"`
+		SourceType string `json:"sourceType"`
+		TargetName string `json:"targetName"`
+		Comment    string `json:"comment"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	srcName := strings.TrimSpace(req.SourceName)
+	if srcName == "" {
+		writeError(w, http.StatusBadRequest, "sourceName is required")
+		return
+	}
+	if len(srcName) > 255 {
+		writeError(w, http.StatusBadRequest, "sourceName is too long")
+		return
+	}
+	srcType := strings.TrimSpace(req.SourceType)
+	if srcType == "" {
+		srcType = "string"
+	}
+	targetName := strings.TrimSpace(req.TargetName)
+	if targetName == "" {
+		targetName = srcName
+	}
+
+	existing, err := s.store.ListColumnMappings(r.Context(), colID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	seenSrc := make(map[string]bool, len(existing))
+	seenDst := make(map[string]bool, len(existing))
+	maxOrdinal := 0
+	for _, m := range existing {
+		seenSrc[strings.ToLower(strings.TrimSpace(m.SourceColumn))] = true
+		seenDst[strings.ToLower(strings.TrimSpace(m.TargetColumn))] = true
+		if m.OrdinalNo > maxOrdinal {
+			maxOrdinal = m.OrdinalNo
+		}
+	}
+	if seenSrc[strings.ToLower(srcName)] {
+		writeError(w, http.StatusConflict, fmt.Sprintf("source column %q already exists", srcName))
+		return
+	}
+	if seenDst[strings.ToLower(targetName)] {
+		writeError(w, http.StatusConflict, fmt.Sprintf("target column %q already exists", targetName))
+		return
+	}
+
+	now := time.Now().UnixMilli()
+	existing = append(existing, store.ColumnMapping{
+		CollectionID: colID,
+		OrdinalNo:    maxOrdinal + 1,
+		SourceColumn: srcName,
+		TargetColumn: targetName,
+		SourceType:   srcType,
+		TargetType:   srcType,
+		Nullable:     true,
+		Comment:      strings.TrimSpace(req.Comment),
+		SourceActive: true,
+		UpdatedAt:    now,
+	})
+	if err := s.store.ReplaceColumnMappings(r.Context(), colID, existing); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	saved, err := s.store.ListColumnMappings(r.Context(), colID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"mappings": saved})
+}
+
+// --- Partition Bindings ---
 func (s *Server) handleListPartitionBindings(w http.ResponseWriter, r *http.Request) {
 	colID := r.PathValue("id")
 	if _, err := s.store.GetCollection(r.Context(), colID); errors.Is(err, store.ErrNotFound) {

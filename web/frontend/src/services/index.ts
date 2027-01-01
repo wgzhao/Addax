@@ -1,5 +1,6 @@
 import { api, API_BASE } from '@/lib/api';
 import type {
+  AddaxJobViewResponse,
   AlertChannel,
   AlertDelivery,
   AlertEvent,
@@ -47,6 +48,7 @@ import type {
   InsightResponse,
   JobPreviewResponse,
   LogCleanupRequest,
+  LogEntry,
   LoginResponse,
   PartitionBinding,
   PluginDescriptor,
@@ -188,6 +190,18 @@ export const collectionService = {
     api.post<BatchSchemaRefreshResponse>('/collections/schema/refresh-batch', payload, { timeoutMs: 180000 }),
   previewJob: (id: string, bizDate?: string) =>
     api.get<JobPreviewResponse>(`/collections/${encodeURIComponent(id)}/job-preview`, { bizDate }),
+  addaxJob: (id: string) =>
+    api.get<AddaxJobViewResponse>(`/collections/${encodeURIComponent(id)}/addax-job`),
+  addColumn: async (
+    id: string,
+    payload: { sourceName: string; sourceType: string; targetName?: string; comment?: string }
+  ) =>
+    (
+      await api.post<{ mappings?: ColumnMapping[] }>(
+        `/collections/${encodeURIComponent(id)}/columns`,
+        payload
+      )
+    ).mappings || [],
   run: (id: string, bizDate?: string) =>
     api.post<Execution>(`/collections/${encodeURIComponent(id)}/run`, { bizDate: bizDate || '' }),
   executions: async (id: string, limit = 50) =>
@@ -270,6 +284,13 @@ export const taskService = {
     const qs = params.toString();
     return `${API_BASE}/executions/${encodeURIComponent(executionId)}/stream${qs ? `?${qs}` : ''}`;
   },
+  executionLogs: async (id: string, afterSeq = 0, limit = 1000) =>
+    (
+      await api.get<{ logs?: LogEntry[] }>(`/executions/${encodeURIComponent(id)}/logs`, {
+        afterSeq: afterSeq || undefined,
+        limit,
+      })
+    ).logs || [],
   submitFillback: (payload: FillbackRequest) => api.post<FillbackDetail>('/fillbacks', payload),
   listFillbacks: async (collectionId?: string, limit = 50) =>
     (await api.get<{ batches?: FillbackBatch[] }>('/fillbacks', { collectionId, limit })).batches || [],
@@ -351,6 +372,20 @@ export const failureService = {
         params as Record<string, string | number | undefined>
       )
     ).aggregates || [],
+  listPage: async (params: FailureQuery & { page?: number; pageSize?: number }) => {
+    const res = await api.get<{
+      failures?: FailureFact[];
+      total?: number;
+      page?: number;
+      pageSize?: number;
+    }>('/failures', params as Record<string, string | number | undefined>);
+    return {
+      failures: res.failures || [],
+      total: res.total ?? 0,
+      page: res.page ?? 0,
+      pageSize: res.pageSize ?? params.pageSize ?? 20,
+    };
+  },
   get: (id: string) => api.get<FailureFact>(`/failures/${encodeURIComponent(id)}`),
   cleanup: (payload: FailureCleanupRequest) =>
     api.post<CleanupResult>('/failures/cleanup', payload),

@@ -106,6 +106,7 @@ type FailureFilter struct {
 	SinceMs      int64
 	UntilMs      int64
 	Limit        int
+	Offset       int
 }
 
 // FailureCleanupFilter narrows manual or scheduled failure-fact cleanup.
@@ -269,6 +270,7 @@ type M3Store interface {
 	CreateFailureFact(ctx context.Context, fact *FailureFact) error
 	GetFailureFact(ctx context.Context, id string) (*FailureFact, error)
 	ListFailureFacts(ctx context.Context, filter FailureFilter) ([]FailureFact, error)
+	CountFailureFacts(ctx context.Context, filter FailureFilter) (int, error)
 	AggregateFailureFacts(ctx context.Context, filter FailureFilter) ([]FailureAggregate, error)
 	CleanupFailureFacts(ctx context.Context, filter FailureCleanupFilter, dryRun bool) (matched, deleted int64, err error)
 

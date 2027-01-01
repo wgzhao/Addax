@@ -560,7 +560,7 @@ func (s *Scheduler) TriggerCollection(
 		JobConfig:          jobCfg,
 		DefinitionSnapshot: defSnap,
 		WorkerLabels:       labels,
-		TimeoutSec:         col.TimeoutSec,
+		TimeoutSec:         col.EffectiveTimeoutSec(),
 		Vars:               extraVars,
 		InitialLogs:        initialLogs,
 	})
@@ -736,7 +736,7 @@ func (s *Scheduler) RerunExecution(ctx context.Context, execID string) (*store.E
 	if prev.CollectionID != "" {
 		if col, err := s.store.GetCollection(ctx, prev.CollectionID); err == nil {
 			workerLabels = col.WorkerLabels
-			timeoutSec = col.TimeoutSec
+			timeoutSec = col.EffectiveTimeoutSec()
 			sourceID = col.SourceID
 			if src, err := s.store.GetDataSource(ctx, col.SourceID); err == nil {
 				readerCfg = src.Config

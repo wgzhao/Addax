@@ -511,6 +511,13 @@ export interface JobPreviewResponse {
   definitionSnapshot: Record<string, any>;
 }
 
+export interface AddaxJobViewResponse {
+  kind: 'snapshot' | 'template';
+  executionId?: string;
+  bizDate?: string;
+  job: Record<string, any>;
+}
+
 export interface Execution {
   id: string;
   jobId: string;

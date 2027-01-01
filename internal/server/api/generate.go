@@ -81,16 +81,14 @@ func buildGeneratedJobConfig(readerDS, writerDS *store.DataSource, req generateJ
 		}
 	}
 
-	parallelism := req.Parallelism
-	if parallelism <= 0 {
-		parallelism = 1
+	setting := map[string]any{}
+	if req.Parallelism > 0 {
+		setting["parallelism"] = req.Parallelism
 	}
 
 	jobObj := map[string]any{
 		"job": map[string]any{
-			"setting": map[string]any{
-				"parallelism": parallelism,
-			},
+			"setting": setting,
 			"content": []map[string]any{
 				{
 					"reader": map[string]any{
