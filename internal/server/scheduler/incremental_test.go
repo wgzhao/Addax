@@ -260,8 +260,13 @@ func TestRenderCollectionJobWithOptions_IncrementalMongoAndES(t *testing.T) {
 		t.Fatalf("es search array missing: %#v", esParam)
 	}
 	s0, _ := searchArr[0].(map[string]any)
-	if q, _ := s0["query"].(string); q != `{"range":{"id":{"gt":250}}}` {
-		t.Fatalf("es search[0].query = %q", q)
+	q, ok := s0["query"].(map[string]any)
+	if !ok {
+		t.Fatalf("es search[0].query must be a JSON object, got %T (%v)", s0["query"], s0["query"])
+	}
+	qBytes, _ := json.Marshal(q)
+	if string(qBytes) != `{"range":{"id":{"gt":250}}}` {
+		t.Fatalf("es search[0].query = %s", qBytes)
 	}
 }
 

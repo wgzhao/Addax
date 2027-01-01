@@ -3,6 +3,7 @@ package scheduler
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -252,6 +253,9 @@ func RenderCollectionJobWithOptions(
 	}
 
 	readerParam := cloneJSONMap(src.Config)
+	if isElasticsearchPlugin(src.Plugin) {
+		normalizeESReaderParam(readerParam)
+	}
 	applyOverrides(readerParam, col.ReaderOverrides)
 
 	sourceTableRef := qualifyTable(src.Plugin, col.SourceSchema, col.SourceTable)
@@ -265,7 +269,13 @@ func RenderCollectionJobWithOptions(
 		readerParam["column"] = []string{"*"}
 	}
 
-	if sourceTableRef != "" {
+	if isElasticsearchPlugin(src.Plugin) {
+		// One collection maps to one index or alias; the reader takes the bare
+		// index name, never the logical "indices" namespace prefix.
+		if indexName := strings.TrimSpace(expandVars(col.SourceTable, vars)); indexName != "" {
+			readerParam["index"] = indexName
+		}
+	} else if sourceTableRef != "" {
 		if isMongoPlugin(src.Plugin) {
 			setMongoCollectionParam(readerParam, col.SourceSchema, col.SourceTable)
 		} else if conns, ok := readerParam["connection"].([]any); ok && len(conns) > 0 {
@@ -301,9 +311,13 @@ func RenderCollectionJobWithOptions(
 				// First collection run (no previous watermark): run without lower bound.
 				incResolved = DefaultFilterForPlugin(src.Plugin)
 			}
-			applyFilterParam(readerParam, src.Plugin, incResolved)
+			if err := applyFilterParam(readerParam, src.Plugin, incResolved); err != nil {
+				return nil, nil, err
+			}
 		} else {
-			applyFilterParam(readerParam, src.Plugin, flt)
+			if err := applyFilterParam(readerParam, src.Plugin, flt); err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 
@@ -759,20 +773,255 @@ func setMongoCollectionParam(param map[string]any, dbName, collName string) {
 	}
 }
 
-func applyFilterParam(param map[string]any, plugin, filter string) {
+func applyFilterParam(param map[string]any, plugin, filter string) error {
 	if isMongoPlugin(plugin) {
 		param["query"] = filter
-		return
+		return nil
 	}
 	if isElasticsearchPlugin(plugin) {
+		// The search body is sent verbatim to Elasticsearch, so query must be a
+		// JSON object rather than the serialized filter string.
+		var query map[string]any
+		trimmed := strings.TrimSpace(filter)
+		if trimmed != "" {
+			var parsed any
+			if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+				return fmt.Errorf("elasticsearch filter must be valid JSON: %w", err)
+			}
+			obj, ok := parsed.(map[string]any)
+			if !ok {
+				return fmt.Errorf("elasticsearch filter must be a JSON object")
+			}
+			query = obj
+		}
 		if searchArr, ok := param["search"].([]any); ok && len(searchArr) > 0 {
 			if s0, ok := searchArr[0].(map[string]any); ok {
-				s0["query"] = filter
-				return
+				if query != nil {
+					s0["query"] = query
+				}
+				return nil
 			}
 		}
-		param["search"] = []any{map[string]any{"query": filter}}
-		return
+		if query == nil {
+			query = map[string]any{"match_all": map[string]any{}}
+		}
+		param["search"] = []any{map[string]any{"query": query}}
+		return nil
 	}
 	param["where"] = filter
+	return nil
+}
+
+// normalizeESReaderParam rewrites a stored Elasticsearch datasource config into
+// the flat parameter contract of the elasticsearchreader plugin documented in
+// addax-docs. Migrated addax-admin configs carry endpoints/options with
+// millisecond timeouts and insecureSkipVerify, while the reader expects a single
+// endpoint plus flat scroll/batchSize/searchType/timeout/sslVerify params.
+func normalizeESReaderParam(param map[string]any) {
+	endpoint := collectESEndpoints(param["endpoint"])
+	if endpoint == "" {
+		endpoint = collectESEndpoints(param["endpoints"])
+	}
+	if endpoint == "" {
+		endpoint = paramValueString(param["url"])
+	}
+	delete(param, "endpoints")
+	delete(param, "url")
+	if endpoint != "" {
+		param["endpoint"] = endpoint
+	}
+
+	candidates := map[string]any{}
+	if opts, ok := param["options"].(map[string]any); ok {
+		for key, raw := range opts {
+			if target, val, ok := translateESReaderOption(key, raw); ok {
+				if _, exists := candidates[target]; !exists {
+					candidates[target] = val
+				}
+			}
+		}
+	}
+	delete(param, "options")
+
+	// Legacy admin option names may also have been written at the top level by
+	// older configs; translate them in place so they take precedence over options.
+	for _, key := range []string{"insecureSkipVerify", "connectTimeoutMs", "readTimeoutMs"} {
+		if raw, exists := param[key]; exists {
+			delete(param, key)
+			if target, val, ok := translateESReaderOption(key, raw); ok {
+				candidates[target] = val
+			}
+		}
+	}
+
+	for _, key := range []string{"batchSize", "timeout", "connectTimeout"} {
+		if raw, exists := param[key]; exists {
+			if n, ok := paramValueInt(raw); ok && n > 0 {
+				param[key] = n
+			}
+		}
+	}
+	for _, key := range []string{"compression", "sslVerify", "multiThread", "discovery"} {
+		if raw, exists := param[key]; exists {
+			if b, ok := paramValueBool(raw); ok {
+				param[key] = b
+			}
+		}
+	}
+	if raw, exists := param["searchType"]; exists {
+		if s := strings.ToLower(strings.TrimSpace(paramValueString(raw))); s != "" {
+			param["searchType"] = s
+		}
+	}
+	for key, val := range candidates {
+		if _, exists := param[key]; !exists {
+			param[key] = val
+		}
+	}
+
+	// addax-admin always generated reader jobs with scroll, defaulting to 5m.
+	// Keep that extraction behavior unless scroll or pit was explicitly set.
+	if _, hasScroll := param["scroll"]; !hasScroll {
+		pit := strings.TrimSpace(paramValueString(param["pit"]))
+		if pit == "" {
+			param["scroll"] = "5m"
+		}
+	}
+	if searchArr, ok := param["search"].([]any); !ok || len(searchArr) == 0 {
+		param["search"] = []any{map[string]any{"query": map[string]any{"match_all": map[string]any{}}}}
+	}
+}
+
+func collectESEndpoints(raw any) string {
+	switch v := raw.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case []any:
+		parts := make([]string, 0, len(v))
+		for _, item := range v {
+			if s := strings.TrimSpace(paramValueString(item)); s != "" {
+				parts = append(parts, s)
+			}
+		}
+		return strings.Join(parts, ",")
+	case []string:
+		parts := make([]string, 0, len(v))
+		for _, item := range v {
+			if s := strings.TrimSpace(item); s != "" {
+				parts = append(parts, s)
+			}
+		}
+		return strings.Join(parts, ",")
+	default:
+		return ""
+	}
+}
+
+func translateESReaderOption(key string, raw any) (string, any, bool) {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "insecureskipverify":
+		if b, ok := paramValueBool(raw); ok {
+			return "sslVerify", !b, true
+		}
+	case "connecttimeoutms":
+		if sec, ok := paramMillisToSeconds(raw); ok {
+			return "connectTimeout", sec, true
+		}
+	case "readtimeoutms":
+		if sec, ok := paramMillisToSeconds(raw); ok {
+			return "timeout", sec, true
+		}
+	case "scroll":
+		return "scroll", strings.TrimSpace(paramValueString(raw)), true
+	case "batchsize":
+		if n, ok := paramValueInt(raw); ok && n > 0 {
+			return "batchSize", n, true
+		}
+	case "searchtype":
+		if s := strings.ToLower(strings.TrimSpace(paramValueString(raw))); s != "" {
+			return "searchType", s, true
+		}
+	case "multithread":
+		if b, ok := paramValueBool(raw); ok {
+			return "multiThread", b, true
+		}
+	case "compression":
+		if b, ok := paramValueBool(raw); ok {
+			return "compression", b, true
+		}
+	case "discovery":
+		if b, ok := paramValueBool(raw); ok {
+			return "discovery", b, true
+		}
+	}
+	return "", nil, false
+}
+
+func paramMillisToSeconds(raw any) (int64, bool) {
+	n, ok := paramValueInt(raw)
+	if !ok || n <= 0 {
+		return 0, false
+	}
+	sec := (n + 999) / 1000
+	if sec < 1 {
+		sec = 1
+	}
+	return sec, true
+}
+
+func paramValueString(raw any) string {
+	switch v := raw.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case json.Number:
+		return v.String()
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	case int:
+		return strconv.Itoa(v)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case bool:
+		return strconv.FormatBool(v)
+	default:
+		return ""
+	}
+}
+
+func paramValueInt(raw any) (int64, bool) {
+	switch v := raw.(type) {
+	case int:
+		return int64(v), true
+	case int64:
+		return v, true
+	case float64:
+		n := int64(v)
+		if float64(n) == v {
+			return n, true
+		}
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return n, true
+		}
+	case string:
+		if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func paramValueBool(raw any) (bool, bool) {
+	switch v := raw.(type) {
+	case bool:
+		return v, true
+	case string:
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "true":
+			return true, true
+		case "false":
+			return false, true
+		}
+	}
+	return false, false
 }
