@@ -135,6 +135,159 @@ func (s *Server) refreshCollectionForDayCut(ctx context.Context, col *store.Coll
 	return res
 }
 
+func (s *Server) handleDailySummary(ctx context.Context, summaryBizDate, tradeBizDate string, cols []store.Collection) {
+	if s.alerts == nil || strings.TrimSpace(summaryBizDate) == "" {
+		return
+	}
+	eventKey := "daily-summary:" + summaryBizDate
+	if existing, err := s.store.ListAlertEvents(ctx, "", store.AlertEventDailySummary, 60); err == nil {
+		for _, ev := range existing {
+			if ev.EventKey == eventKey {
+				s.logf("INFO: daily summary already emitted for bizDate=%s, skipping", summaryBizDate)
+				return
+			}
+		}
+	} else {
+		s.logf("ERROR: daily summary failed to check existing events: %v", err)
+	}
+
+	var (
+		total        int
+		succeeded    int
+		failed       int
+		running      int
+		waiting      int
+		waitSchema   int
+		notCollected int
+		paused       int
+	)
+	for _, c := range cols {
+		if c.RetiredAt > 0 || !c.SourceEnabled {
+			continue
+		}
+		if c.Paused {
+			paused++
+			continue
+		}
+		total++
+		switch strings.ToUpper(strings.TrimSpace(c.CollectionStatus)) {
+		case store.CollectionStatusCollected:
+			succeeded++
+		case store.CollectionStatusFailed:
+			failed++
+		case store.CollectionStatusRunning:
+			running++
+		case store.CollectionStatusWaiting:
+			waiting++
+		case store.CollectionStatusWaitSchema:
+			waitSchema++
+		default:
+			notCollected++
+		}
+	}
+
+	completionRate := 0.0
+	if total > 0 {
+		if succeeded == total {
+			completionRate = 100.0
+		} else {
+			completionRate = float64(int(float64(succeeded)*1000/float64(total))) / 10
+		}
+	}
+
+	// Count at most one latest succeeded business date per active collection
+	// within [min(summaryBizDate, tradeBizDate), max(...)] so weekend/Monday
+	// rollovers never double-count a natural-day table across Friday and Sunday.
+	activeIDs := make(map[string]bool, len(cols))
+	for _, c := range cols {
+		if c.RetiredAt > 0 || !c.SourceEnabled || c.Paused {
+			continue
+		}
+		activeIDs[c.ID] = true
+	}
+	fromBiz := summaryBizDate
+	if tradeBizDate != "" && tradeBizDate < fromBiz {
+		fromBiz = tradeBizDate
+	}
+	toBiz := summaryBizDate
+	if tradeBizDate != "" && tradeBizDate > toBiz {
+		toBiz = tradeBizDate
+	}
+	var totalRows, totalBytes int64
+	if stats, err := s.store.ListSucceededExecutionStatsByBizDate(ctx, fromBiz, toBiz); err == nil {
+		// SQL returns rows ordered by biz_date ASC, finished_at DESC, created_at DESC;
+		// keep the latest biz_date (and latest finished attempt on that date) per table.
+		type bestStat struct {
+			bizDate string
+			rows    int64
+			bytes   int64
+		}
+		bestByCol := make(map[string]bestStat, len(activeIDs))
+		for _, r := range stats {
+			if !activeIDs[r.CollectionID] {
+				continue
+			}
+			if r.BizDate != summaryBizDate && r.BizDate != tradeBizDate {
+				continue
+			}
+			if prev, exists := bestByCol[r.CollectionID]; exists && prev.bizDate >= r.BizDate {
+				continue
+			}
+			bestByCol[r.CollectionID] = bestStat{
+				bizDate: r.BizDate,
+				rows:    r.TotalRows,
+				bytes:   r.TotalBytes,
+			}
+		}
+		for _, bs := range bestByCol {
+			totalRows += bs.rows
+			totalBytes += bs.bytes
+		}
+	} else {
+		s.logf("ERROR: daily summary failed to load execution stats [%s..%s]: %v", fromBiz, toBiz, err)
+	}
+
+	severity := store.AlertSeverityInfo
+	if failed > 0 || notCollected > 0 || waitSchema > 0 {
+		severity = store.AlertSeverityWarning
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"bizDate":        summaryBizDate,
+		"tradeBizDate":   tradeBizDate,
+		"total":          total,
+		"succeeded":      succeeded,
+		"failed":         failed,
+		"running":        running,
+		"waiting":        waiting,
+		"waitSchema":     waitSchema,
+		"notCollected":   notCollected,
+		"paused":         paused,
+		"completionRate": completionRate,
+		"totalRows":      totalRows,
+		"totalBytes":     totalBytes,
+	})
+	title := fmt.Sprintf("每日采集汇总 (%s) 完成率 %.1f%%", summaryBizDate, completionRate)
+	msg := fmt.Sprintf(
+		"业务日期: %s (交易日: %s)\n有效表: %d | 成功: %d | 失败: %d | 未采: %d | 运行/等待: %d | 待更新结构: %d | 已停采: %d\n成功总行数: %d | 成功总字节: %d",
+		summaryBizDate, tradeBizDate, total, succeeded, failed, notCollected, running+waiting, waitSchema, paused, totalRows, totalBytes,
+	)
+	if _, err := s.alerts.EmitEvent(ctx, AlertEmitInput{
+		EventKey:       eventKey,
+		EventType:      store.AlertEventDailySummary,
+		Severity:       severity,
+		Title:          title,
+		Message:        msg,
+		Payload:        payload,
+		AutoResolved:   true,
+		SkipOpenDedupe: true,
+	}); err != nil {
+		s.logf("ERROR: emit daily summary event for %s failed: %v", summaryBizDate, err)
+		return
+	}
+	s.logf("INFO: daily summary emitted bizDate=%s severity=%s total=%d succeeded=%d failed=%d notCollected=%d rows=%d",
+		summaryBizDate, severity, total, succeeded, failed, notCollected, totalRows)
+}
+
 func (s *Server) handleDayCutOutcome(ctx context.Context, run *store.DayCutRun) {
 	if s.alerts == nil || run == nil {
 		return

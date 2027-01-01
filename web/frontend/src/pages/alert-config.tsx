@@ -57,6 +57,7 @@ const EVENT_TYPES = [
   { value: '*', label: '全部事件 (*)' },
   { value: 'COLLECTION_FAILED', label: '采集失败' },
   { value: 'COLLECTION_RECOVERED', label: '采集恢复' },
+  { value: 'DAILY_SUMMARY', label: '每日汇总' },
   { value: 'SECURITY', label: '安全告警' },
   { value: 'SYSTEM', label: '系统告警' },
 ];

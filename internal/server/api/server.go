@@ -96,6 +96,7 @@ func NewServer(st store.Store, sched *scheduler.Scheduler, opts Options) *Server
 		sched.SetOutcomeHook(alerts.RecordExecutionOutcome)
 		sched.SetDayCutRefreshFunc(s.refreshCollectionForDayCut)
 		sched.SetDayCutOutcomeHook(s.handleDayCutOutcome)
+		sched.SetDailySummaryHook(s.handleDailySummary)
 		sched.SetCalendarAlertHook(s.handleCalendarExpiredAlert)
 	}
 	s.registerRoutes()

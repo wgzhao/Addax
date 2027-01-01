@@ -18,6 +18,11 @@ type DayCutRefreshTableFunc func(ctx context.Context, col *store.Collection, rdc
 // emit or auto-resolve SYSTEM alerts.
 type DayCutOutcomeHook func(ctx context.Context, run *store.DayCutRun)
 
+// DailySummaryHook is invoked synchronously before day-cut resets collection
+// flags so the control plane can emit a DAILY_SUMMARY batch report event for
+// the business cycle that just ended without racing against RESET_FLAGS.
+type DailySummaryHook func(ctx context.Context, summaryBizDate, tradeBizDate string, cols []store.Collection)
+
 // CalendarAlertHook notifies the control plane when a collection calendar has
 // expired (deduplicated by alert eventKey).
 type CalendarAlertHook func(ctx context.Context, calendar, periodDate, maxCovered string)
@@ -34,6 +39,13 @@ func (s *Scheduler) SetDayCutRefreshFunc(fn DayCutRefreshTableFunc) {
 func (s *Scheduler) SetDayCutOutcomeHook(fn DayCutOutcomeHook) {
 	s.hookMu.Lock()
 	s.dayCutOutcomeFn = fn
+	s.hookMu.Unlock()
+}
+
+// SetDailySummaryHook registers a callback invoked before day-cut resets flags.
+func (s *Scheduler) SetDailySummaryHook(fn DailySummaryHook) {
+	s.hookMu.Lock()
+	s.dailySummaryFn = fn
 	s.hookMu.Unlock()
 }
 
@@ -157,6 +169,14 @@ func (s *Scheduler) RunDayCutRefresh(ctx context.Context, triggerType string, ro
 
 	run.Stage = "RESET_FLAGS"
 	periodDate := s.calendar.BusinessPeriodDate(runCtx, roundNow)
+	if triggerType != store.DayCutTriggerManual {
+		// Emit the daily batch summary before resetting collection_status to N,
+		// otherwise every table would be reported as not collected.
+		prevDay := periodDate.AddDate(0, 0, -1)
+		summaryBizDate := prevDay.Format(dashDateLayout)
+		tradeBizDate := s.calendar.CalendarDateAtOrBefore(runCtx, CalendarTradeDay, summaryBizDate)
+		s.notifyDailySummary(runCtx, summaryBizDate, tradeBizDate, cols)
+	}
 	dueCalendars := []string{CalendarNaturalDay}
 	for _, cal := range []string{CalendarWorkDay, CalendarTradeDay} {
 		if s.calendar.Evaluate(runCtx, cal, periodDate).Due {
@@ -312,4 +332,14 @@ func (s *Scheduler) notifyDayCutOutcome(run *store.DayCutRun) {
 	}
 	cp := *run
 	go fn(context.Background(), &cp)
+}
+
+func (s *Scheduler) notifyDailySummary(ctx context.Context, summaryBizDate, tradeBizDate string, cols []store.Collection) {
+	s.hookMu.RLock()
+	fn := s.dailySummaryFn
+	s.hookMu.RUnlock()
+	if fn == nil {
+		return
+	}
+	fn(ctx, summaryBizDate, tradeBizDate, cols)
 }
