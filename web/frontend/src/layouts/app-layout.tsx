@@ -3,6 +3,7 @@ import { Link, NavLink, Outlet, useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
   Bell,
+  BookOpen,
   ChevronDown,
   Database,
   DatabaseBackup,
@@ -159,6 +160,18 @@ export function AppLayout() {
             <Button
               variant="ghost"
               size="icon"
+              aria-label="帮助中心"
+              title="帮助中心"
+              asChild
+            >
+              <Link to="/help">
+                <BookOpen className="size-4" />
+              </Link>
+            </Button>
+
+            <Button
+              variant="ghost"
+              size="icon"
               aria-label={resolvedTheme === 'dark' ? '切换浅色模式' : '切换深色模式'}
               title={resolvedTheme === 'dark' ? '切换浅色模式' : '切换深色模式'}
               onClick={toggleTheme}
@@ -236,6 +249,14 @@ export function AppLayout() {
                   </div>
                 </div>
               ))}
+              <Link
+                to="/help"
+                onClick={() => setMobileOpen(false)}
+                className="flex items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-accent"
+              >
+                <BookOpen className="size-4 text-muted-foreground" />
+                帮助中心
+              </Link>
             </div>
           </aside>
         </div>
@@ -249,6 +270,7 @@ export function AppLayout() {
         <div className="flex w-full items-center justify-between px-4 text-xs text-muted-foreground sm:px-5 lg:px-6 2xl:px-8">
           <div className="flex items-center gap-4">
             <Link to="/status" className="hover:text-foreground">系统状态</Link>
+            <Link to="/help" className="hover:text-foreground">帮助中心</Link>
             <a href="https://github.com/wgzhao/Addax" target="_blank" rel="noreferrer" className="hover:text-foreground">
               GitHub
             </a>
