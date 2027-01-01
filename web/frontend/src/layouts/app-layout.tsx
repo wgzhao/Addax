@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Link, NavLink, Outlet, useNavigate } from 'react-router-dom';
 import {
+  Activity,
   AlertTriangle,
   Bell,
   BookOpen,
@@ -53,6 +54,7 @@ const NAV_GROUPS = [
       { to: '/task', label: '任务与补数', icon: PlaySquare, adminOnly: false },
       { to: '/logs', label: '实时日志', icon: FileText, adminOnly: false },
       { to: '/failures', label: '错误中心', icon: AlertTriangle, adminOnly: false },
+      { to: '/insights', label: '数据洞察', icon: Activity, adminOnly: false },
       { to: '/status', label: '系统状态', icon: Server, adminOnly: false },
     ],
   },

@@ -17,6 +17,7 @@ const ForceChangePasswordPage = lazy(() =>
   import('@/pages/force-change-password').then(m => ({ default: m.ForceChangePasswordPage }))
 );
 const HomePage = lazy(() => import('@/pages/home').then(m => ({ default: m.HomePage })));
+const InsightsPage = lazy(() => import('@/pages/insights').then(m => ({ default: m.InsightsPage })));
 const LoginPage = lazy(() => import('@/pages/login').then(m => ({ default: m.LoginPage })));
 const LogsPage = lazy(() => import('@/pages/logs').then(m => ({ default: m.LogsPage })));
 const SchemaChangesPage = lazy(() => import('@/pages/schema-changes').then(m => ({ default: m.SchemaChangesPage })));
@@ -123,6 +124,7 @@ export const router = createBrowserRouter([
       { path: 'task', element: withSuspense(<TaskPage />) },
       { path: 'logs', element: withSuspense(<LogsPage />) },
       { path: 'failures', element: withSuspense(<FailuresPage />) },
+      { path: 'insights', element: withSuspense(<InsightsPage />) },
       { path: 'status', element: withSuspense(<StatusPage />) },
       { path: 'alert-config', element: withSuspense(<AlertConfigPage />) },
       { path: 'accounts', element: withSuspense(<AccountsPage />) },

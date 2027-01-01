@@ -986,3 +986,108 @@ export interface DashboardAnalytics {
   durationHistogram: DashboardHistogramBucket[];
   slowTopTables: DashboardSlowTable[];
 }
+
+export type InsightAnomalyType =
+  | 'missingCollect'
+  | 'emptyCollect'
+  | 'noChange'
+  | 'lowChange'
+  | 'highChange'
+  | 'timeChange';
+
+export interface InsightThresholds {
+  lowChangeRatePct: number;
+  highChangeRatePct: number;
+  timeChangeRatePct: number;
+  minDays: number;
+  lookbackDays: number;
+}
+
+export interface InsightSummary {
+  monitoredTables: number;
+  observedTables: number;
+  anomalyTables: number;
+  ackedCount: number;
+  byType: Record<string, number>;
+}
+
+export interface InsightItem {
+  collectionId: string;
+  collectionName: string;
+  sourceId: string;
+  sourceName: string;
+  sourceSchema?: string;
+  sourceTable: string;
+  targetId: string;
+  targetName: string;
+  targetSchema?: string;
+  targetTable: string;
+  calendar: string;
+  writeMode?: string;
+  collectionStatus?: string;
+  types: InsightAnomalyType[];
+  severity: number;
+  staticDays?: number;
+  lastSuccessBizDate?: string;
+  startDate?: string;
+  endDate?: string;
+  dayCount?: number;
+  zeroDays?: number;
+  minRows?: number;
+  maxRows?: number;
+  changeRatePct?: number;
+  minSecs?: number;
+  maxSecs?: number;
+  timeChangeRatePct?: number;
+  expectedDays?: number;
+  actualDays?: number;
+  missingDays?: number;
+  firstMissingDate?: string;
+  lastMissingDate?: string;
+  missingDates?: string[];
+}
+
+export interface InsightQueryParams {
+  days?: number;
+  from?: string;
+  to?: string;
+  sourceId?: string;
+  targetId?: string;
+  calendar?: string;
+  types?: string;
+  keyword?: string;
+  minStaticDays?: number;
+  sortBy?: string;
+  sortDir?: 'asc' | 'desc';
+  page?: number;
+  pageSize?: number;
+}
+
+export interface InsightResponse {
+  bizDate: string;
+  from: string;
+  to: string;
+  days: number;
+  thresholds: InsightThresholds;
+  calendarWarnings?: string[];
+  summary: InsightSummary;
+  items: InsightItem[];
+  page: number;
+  pageSize: number;
+  total: number;
+}
+
+export interface InsightAckItem {
+  collectionId: string;
+  collectionName?: string;
+  sourceId?: string;
+  sourceName?: string;
+  sourceTable?: string;
+  targetTable?: string;
+  anomalyType: InsightAnomalyType;
+  reason?: string;
+  expiresOn: string;
+  createdBy?: string;
+  createdAt: number;
+  expired: boolean;
+}
