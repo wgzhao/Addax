@@ -156,6 +156,8 @@ func (s *sqlStore) migrate() error {
 			rows_per_sec DOUBLE PRECISION NOT NULL DEFAULT 0,
 			mb_per_sec DOUBLE PRECISION NOT NULL DEFAULT 0,
 			last_log_seq BIGINT NOT NULL DEFAULT 0,
+			next_attempt_at BIGINT NOT NULL DEFAULT 0,
+			retry_attempt INTEGER NOT NULL DEFAULT 0,
 			created_at BIGINT NOT NULL,
 			started_at BIGINT NOT NULL DEFAULT 0,
 			finished_at BIGINT NOT NULL DEFAULT 0
@@ -276,6 +278,8 @@ func (s *sqlStore) migrate() error {
 		{"executions", "fillback_batch_id", "TEXT NOT NULL DEFAULT ''"},
 		{"executions", "job_digest", "TEXT NOT NULL DEFAULT ''"},
 		{"executions", "definition_snapshot_json", "TEXT NOT NULL DEFAULT '{}'"},
+		{"executions", "next_attempt_at", "BIGINT NOT NULL DEFAULT 0"},
+		{"executions", "retry_attempt", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, ac := range alterColumns {
 		has, err := s.hasColumn(ac.table, ac.col)
@@ -294,6 +298,7 @@ func (s *sqlStore) migrate() error {
 		`CREATE INDEX IF NOT EXISTS idx_executions_collection_created ON executions(collection_id, created_at DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_executions_collection_bizdate ON executions(collection_id, biz_date, status);`,
 		`CREATE INDEX IF NOT EXISTS idx_executions_bizdate_stats ON executions(biz_date, collection_id, finished_at DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_executions_pending_next ON executions(status, next_attempt_at, created_at);`,
 		`CREATE INDEX IF NOT EXISTS idx_execution_logs_timestamp ON execution_logs(timestamp);`,
 	}
 	for _, stmt := range postIndexes {
@@ -1275,7 +1280,7 @@ const executionSelectCols = `
 	id, job_id, job_name, collection_id, trigger_type, biz_date, fillback_batch_id,
 	status, worker_id, job_digest, job_snapshot_json, definition_snapshot_json, exit_code, error_message,
 	total_rows, failed_rows, total_bytes, splits_done, splits_total, rows_per_sec, mb_per_sec,
-	last_log_seq, created_at, started_at, finished_at
+	last_log_seq, next_attempt_at, retry_attempt, created_at, started_at, finished_at
 `
 
 // executionListSelectCols omits the potentially large job_snapshot_json payload
@@ -1286,7 +1291,7 @@ const executionListSelectCols = `
 	CASE WHEN TRIM(job_snapshot_json) NOT IN ('', '{}', 'null') THEN 1 ELSE 0 END,
 	definition_snapshot_json, exit_code, error_message,
 	total_rows, failed_rows, total_bytes, splits_done, splits_total, rows_per_sec, mb_per_sec,
-	last_log_seq, created_at, started_at, finished_at
+	last_log_seq, next_attempt_at, retry_attempt, created_at, started_at, finished_at
 `
 
 const snapshotClearBatchSize = 5000
@@ -1387,6 +1392,46 @@ func (s *sqlStore) GetExecution(ctx context.Context, id string) (*Execution, err
 	return ex, err
 }
 
+func (s *sqlStore) ListPendingExecutions(ctx context.Context, nowMs int64, limit int) ([]Execution, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 50
+	}
+	rows, err := s.query(ctx, `
+		SELECT `+executionListSelectCols+`
+		FROM executions
+		WHERE status = 'pending' AND collection_id <> '' AND (next_attempt_at = 0 OR next_attempt_at <= ?)
+		ORDER BY next_attempt_at ASC, created_at ASC
+		LIMIT ?
+	`, nowMs, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []Execution{}
+	for rows.Next() {
+		ex, err := scanExecutionSummary(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *ex)
+	}
+	return out, rows.Err()
+}
+
+func (s *sqlStore) HasPendingScheduledExecution(ctx context.Context, collectionID, bizDate string) (bool, error) {
+	var count int
+	err := s.queryRow(ctx, `
+		SELECT COUNT(*)
+		FROM executions
+		WHERE collection_id = ? AND biz_date = ? AND trigger_type = ? AND status = 'pending'
+	`, collectionID, bizDate, TriggerSchedule).Scan(&count)
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
 func (s *sqlStore) CreateExecution(ctx context.Context, ex *Execution) error {
 	snapJSON := normalizeJSON(ex.JobSnapshot)
 	defSnapJSON := normalizeJSON(ex.DefinitionSnapshot)
@@ -1400,12 +1445,12 @@ func (s *sqlStore) CreateExecution(ctx context.Context, ex *Execution) error {
 			id, job_id, job_name, collection_id, trigger_type, biz_date, fillback_batch_id,
 			status, worker_id, job_digest, job_snapshot_json, definition_snapshot_json, exit_code, error_message,
 			total_rows, failed_rows, total_bytes, splits_done, splits_total, rows_per_sec, mb_per_sec,
-			last_log_seq, created_at, started_at, finished_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			last_log_seq, next_attempt_at, retry_attempt, created_at, started_at, finished_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, ex.ID, ex.JobID, ex.JobName, ex.CollectionID, triggerType, ex.BizDate, ex.FillbackBatchID,
 		ex.Status, ex.WorkerID, ex.JobDigest, snapJSON, defSnapJSON, ex.ExitCode, ex.ErrorMessage,
 		ex.TotalRows, ex.FailedRows, ex.TotalBytes, ex.SplitsDone, ex.SplitsTotal, ex.RowsPerSec, ex.MBPerSec,
-		ex.LastLogSeq, ex.CreatedAt, ex.StartedAt, ex.FinishedAt)
+		ex.LastLogSeq, ex.NextAttemptAt, ex.RetryAttempt, ex.CreatedAt, ex.StartedAt, ex.FinishedAt)
 	return err
 }
 
@@ -1458,11 +1503,36 @@ func (s *sqlStore) UpdateExecution(ctx context.Context, ex *Execution) error {
 		UPDATE executions
 		SET status = ?, worker_id = ?, exit_code = ?, error_message = ?,
 		    total_rows = ?, failed_rows = ?, total_bytes = ?, splits_done = ?, splits_total = ?,
-		    rows_per_sec = ?, mb_per_sec = ?, last_log_seq = ?, started_at = ?, finished_at = ?
+		    rows_per_sec = ?, mb_per_sec = ?, last_log_seq = ?, next_attempt_at = ?, retry_attempt = ?,
+		    started_at = ?, finished_at = ?
 		WHERE id = ?
 	`, ex.Status, ex.WorkerID, ex.ExitCode, ex.ErrorMessage,
 		ex.TotalRows, ex.FailedRows, ex.TotalBytes, ex.SplitsDone, ex.SplitsTotal,
-		ex.RowsPerSec, ex.MBPerSec, ex.LastLogSeq, ex.StartedAt, ex.FinishedAt, ex.ID)
+		ex.RowsPerSec, ex.MBPerSec, ex.LastLogSeq, ex.NextAttemptAt, ex.RetryAttempt,
+		ex.StartedAt, ex.FinishedAt, ex.ID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// PromotePendingExecution atomically transitions a pending execution row into
+// dispatched state and persists its frozen snapshots. Returns ErrNotFound if
+// the execution was concurrently cancelled or already promoted.
+func (s *sqlStore) PromotePendingExecution(ctx context.Context, ex *Execution) error {
+	snapJSON := normalizeJSON(ex.JobSnapshot)
+	defSnapJSON := normalizeJSON(ex.DefinitionSnapshot)
+	ex.HasJobSnapshot = HasNonEmptyJobSnapshotText(snapJSON)
+	res, err := s.exec(ctx, `
+		UPDATE executions
+		SET status = ?, worker_id = ?, job_digest = ?, job_snapshot_json = ?, definition_snapshot_json = ?,
+		    error_message = ?, next_attempt_at = 0, last_log_seq = ?
+		WHERE id = ? AND status = 'pending'
+	`, ex.Status, ex.WorkerID, ex.JobDigest, snapJSON, defSnapJSON, ex.ErrorMessage, ex.LastLogSeq, ex.ID)
 	if err != nil {
 		return err
 	}
@@ -1888,7 +1958,7 @@ func scanExecution(r rowScanner) (*Execution, error) {
 		&ex.ID, &ex.JobID, &ex.JobName, &ex.CollectionID, &ex.TriggerType, &ex.BizDate, &ex.FillbackBatchID,
 		&ex.Status, &ex.WorkerID, &ex.JobDigest, &snapText, &defSnapText, &ex.ExitCode, &ex.ErrorMessage,
 		&ex.TotalRows, &ex.FailedRows, &ex.TotalBytes, &ex.SplitsDone, &ex.SplitsTotal, &ex.RowsPerSec, &ex.MBPerSec,
-		&ex.LastLogSeq, &ex.CreatedAt, &ex.StartedAt, &ex.FinishedAt,
+		&ex.LastLogSeq, &ex.NextAttemptAt, &ex.RetryAttempt, &ex.CreatedAt, &ex.StartedAt, &ex.FinishedAt,
 	); err != nil {
 		return nil, err
 	}
@@ -1908,7 +1978,7 @@ func scanExecutionSummary(r rowScanner) (*Execution, error) {
 		&ex.ID, &ex.JobID, &ex.JobName, &ex.CollectionID, &ex.TriggerType, &ex.BizDate, &ex.FillbackBatchID,
 		&ex.Status, &ex.WorkerID, &ex.JobDigest, &hasSnap, &defSnapText, &ex.ExitCode, &ex.ErrorMessage,
 		&ex.TotalRows, &ex.FailedRows, &ex.TotalBytes, &ex.SplitsDone, &ex.SplitsTotal, &ex.RowsPerSec, &ex.MBPerSec,
-		&ex.LastLogSeq, &ex.CreatedAt, &ex.StartedAt, &ex.FinishedAt,
+		&ex.LastLogSeq, &ex.NextAttemptAt, &ex.RetryAttempt, &ex.CreatedAt, &ex.StartedAt, &ex.FinishedAt,
 	); err != nil {
 		return nil, err
 	}

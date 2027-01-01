@@ -66,6 +66,7 @@ type Scheduler struct {
 	cronFired  map[string]string // collectionId -> last fired minute key
 
 	fillbackMu sync.Mutex
+	pendingMu  sync.Mutex
 
 	calendar             *CalendarService
 	dayCutMu             sync.Mutex
@@ -266,7 +267,8 @@ func (s *Scheduler) HandleWorkerWS(w http.ResponseWriter, r *http.Request) {
 	s.logger.Printf("worker registered: id=%s host=%s slots=%d labels=%v active=%d pending=%d",
 		reg.WorkerID, reg.Hostname, reg.MaxSlots, reg.Labels, len(reg.ActiveExecs), len(reg.PendingResults))
 
-	// A newly connected worker may unblock pending fillback items.
+	// A newly connected worker may unblock pending executions and fillback items.
+	go s.ProcessPendingExecutions(context.Background())
 	go s.ProcessPendingFillbacks(context.Background())
 
 	for {
@@ -380,6 +382,7 @@ func (s *Scheduler) applyExecEvent(ctx context.Context, workerID string, ev work
 	if err != nil {
 		return
 	}
+	wasTerminal := workerproto.IsTerminalStatus(ex.Status)
 
 	if ev.Status != "" {
 		ex.Status = ev.Status
@@ -405,31 +408,39 @@ func (s *Scheduler) applyExecEvent(ctx context.Context, workerID string, ev work
 		s.logger.Printf("update execution %s: %v", ex.ID, err)
 	}
 
-	if ex.CollectionID != "" {
-		runAt := ex.FinishedAt
-		if runAt == 0 {
-			runAt = ex.StartedAt
+	// Duplicate terminal frames (e.g. worker reconnect replay) must not
+	// re-decrement retry_count, double-notify alerts, or enqueue a second retry.
+	if !wasTerminal {
+		if ex.CollectionID != "" {
+			runAt := ex.FinishedAt
+			if runAt == 0 {
+				runAt = ex.StartedAt
+			}
+			if runAt == 0 {
+				runAt = ex.CreatedAt
+			}
+			isManual := ex.TriggerType != store.TriggerSchedule
+			_ = s.store.UpdateCollectionRunState(ctx, ex.CollectionID, ex.Status, ex.ID, ex.BizDate, runAt, isManual)
 		}
-		if runAt == 0 {
-			runAt = ex.CreatedAt
+		if ex.FillbackBatchID != "" {
+			_ = s.store.UpdateFillbackItemByExecution(ctx, ex.ID, mapExecToFillbackStatus(ex.Status), ex.ErrorMessage, ex.StartedAt, ex.FinishedAt)
 		}
-		isManual := ex.TriggerType != store.TriggerSchedule
-		_ = s.store.UpdateCollectionRunState(ctx, ex.CollectionID, ex.Status, ex.ID, ex.BizDate, runAt, isManual)
-	}
-	if ex.FillbackBatchID != "" {
-		_ = s.store.UpdateFillbackItemByExecution(ctx, ex.ID, mapExecToFillbackStatus(ex.Status), ex.ErrorMessage, ex.StartedAt, ex.FinishedAt)
-	}
 
-	if workerproto.IsTerminalStatus(ex.Status) {
-		s.mu.Lock()
-		delete(s.execWorker, ex.ID)
-		delete(s.execSource, ex.ID)
-		if wc, ok := s.workers[workerID]; ok && wc.info.ActiveSlots > 0 {
-			wc.info.ActiveSlots--
+		if workerproto.IsTerminalStatus(ex.Status) {
+			s.mu.Lock()
+			delete(s.execWorker, ex.ID)
+			delete(s.execSource, ex.ID)
+			if wc, ok := s.workers[workerID]; ok && wc.info.ActiveSlots > 0 {
+				wc.info.ActiveSlots--
+			}
+			s.mu.Unlock()
+			s.notifyOutcome(ex)
+			if ev.Status == workerproto.StatusFailed {
+				s.scheduleAutoRetryIfEligible(ctx, ex)
+			}
+			go s.ProcessPendingExecutions(context.Background())
+			go s.ProcessPendingFillbacks(context.Background())
 		}
-		s.mu.Unlock()
-		s.notifyOutcome(ex)
-		go s.ProcessPendingFillbacks(context.Background())
 	}
 
 	s.publish(ex.ID, StreamEvent{Type: "status", Execution: ex})
@@ -535,31 +546,7 @@ func (s *Scheduler) TriggerCollection(
 		labels = src.WorkerLabels
 	}
 
-	var initialLogs []store.LogEntry
-	var snap CollectionRuntimeSnapshot
-	_ = json.Unmarshal(defSnap, &snap)
-	msg := strings.TrimSpace(snap.IncrementalWarning)
-	if snap.IncrementalFallback {
-		// LookupIncrementalRenderOptions already logs WARN for MaxValueFallback;
-		// emit WARN here for render-stage fallbacks (e.g. FormatIncrementalPredicate).
-		if !renderOpts.MaxValueFallback {
-			s.logger.Printf("WARN: collection %s (%s): incremental filter %q fell back to %s: %s",
-				col.ID, col.Name, snap.IncrementalFilter, snap.IncrementalResolved, msg)
-		}
-		detail := msg
-		if detail == "" {
-			detail = "watermark unavailable"
-		}
-		initialLogs = append(initialLogs, store.LogEntry{
-			Stream: "stderr",
-			Data:   fmt.Sprintf("WARN: incremental filter %q fell back to %s: %s\n", snap.IncrementalFilter, snap.IncrementalResolved, detail),
-		})
-	} else if msg != "" {
-		initialLogs = append(initialLogs, store.LogEntry{
-			Stream: "stdout",
-			Data:   fmt.Sprintf("INFO: %s\n", msg),
-		})
-	}
+	initialLogs := buildIncrementalInitialLogs(s.logger, col, renderOpts, defSnap)
 
 	ex, err := s.dispatchExecution(ctx, dispatchSpec{
 		JobID:              col.ID,
@@ -586,6 +573,7 @@ func (s *Scheduler) TriggerCollection(
 }
 
 type dispatchSpec struct {
+	ExistingExec       *store.Execution
 	JobID              string
 	JobName            string
 	CollectionID       string
@@ -617,24 +605,46 @@ func (s *Scheduler) dispatchExecution(ctx context.Context, spec dispatchSpec) (*
 	}
 
 	now := time.Now().UnixMilli()
-	ex := &store.Execution{
-		ID:                 "exec-" + newID(),
-		JobID:              spec.JobID,
-		JobName:            spec.JobName,
-		CollectionID:       spec.CollectionID,
-		TriggerType:        spec.TriggerType,
-		BizDate:            spec.BizDate,
-		FillbackBatchID:    spec.FillbackBatchID,
-		Status:             workerproto.StatusDispatched,
-		WorkerID:           wc.info.WorkerID,
-		JobDigest:          jobDigest,
-		HasJobSnapshot:     HasJobSnapshot(redactedSnap),
-		JobSnapshot:        redactedSnap,
-		DefinitionSnapshot: spec.DefinitionSnapshot,
-		CreatedAt:          now,
-	}
-	if err := s.store.CreateExecution(ctx, ex); err != nil {
-		return nil, fmt.Errorf("create execution: %w", err)
+	var ex *store.Execution
+	if spec.ExistingExec != nil {
+		// Atomically promote a pending row before writing logs or sending the
+		// frame so concurrent cancellations never race with worker dispatch.
+		ex = spec.ExistingExec
+		ex.Status = workerproto.StatusDispatched
+		ex.WorkerID = wc.info.WorkerID
+		ex.JobDigest = jobDigest
+		ex.HasJobSnapshot = HasJobSnapshot(redactedSnap)
+		ex.JobSnapshot = redactedSnap
+		ex.DefinitionSnapshot = spec.DefinitionSnapshot
+		ex.ErrorMessage = ""
+		ex.NextAttemptAt = 0
+		ex.LastLogSeq = 0
+		if err := s.store.PromotePendingExecution(ctx, ex); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("promote pending execution: %w", err)
+		}
+	} else {
+		ex = &store.Execution{
+			ID:                 "exec-" + newID(),
+			JobID:              spec.JobID,
+			JobName:            spec.JobName,
+			CollectionID:       spec.CollectionID,
+			TriggerType:        spec.TriggerType,
+			BizDate:            spec.BizDate,
+			FillbackBatchID:    spec.FillbackBatchID,
+			Status:             workerproto.StatusDispatched,
+			WorkerID:           wc.info.WorkerID,
+			JobDigest:          jobDigest,
+			HasJobSnapshot:     HasJobSnapshot(redactedSnap),
+			JobSnapshot:        redactedSnap,
+			DefinitionSnapshot: spec.DefinitionSnapshot,
+			CreatedAt:          now,
+		}
+		if err := s.store.CreateExecution(ctx, ex); err != nil {
+			return nil, fmt.Errorf("create execution: %w", err)
+		}
 	}
 
 	s.mu.Lock()
@@ -773,6 +783,10 @@ func (s *Scheduler) CancelExecution(ctx context.Context, execID string) (*store.
 		return nil, err
 	}
 	if workerproto.IsTerminalStatus(ex.Status) {
+		return ex, nil
+	}
+	if ex.Status == workerproto.StatusPending {
+		s.cancelPendingExecution(ctx, ex, "cancelled while waiting in dispatch queue")
 		return ex, nil
 	}
 
