@@ -71,6 +71,9 @@ func NewServer(st store.Store, sched *scheduler.Scheduler, opts Options) *Server
 		logger = log.New(os.Stderr, "[addax-server] ", log.LstdFlags)
 	}
 	secrets := NewSecretBox(opts.SecretKey, opts.PreviousSecretKey)
+	if st != nil && (strings.TrimSpace(opts.SecretKey) != "" || strings.TrimSpace(opts.PreviousSecretKey) != "") {
+		st.SetSecretBox(secrets)
+	}
 	alerts := NewAlertEngine(st, secrets, nil)
 	s := &Server{
 		store:           st,
@@ -184,6 +187,7 @@ func (s *Server) registerRoutes() {
 
 	// Health, dashboard summary, plugins, and worker pool.
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/v1/system/encryption-status", s.handleGetEncryptionStatus)
 	s.mux.HandleFunc("GET /api/v1/dashboard/summary", s.handleDashboardSummary)
 	s.mux.HandleFunc("GET /api/v1/dashboard/analytics", s.handleDashboardAnalytics)
 	s.mux.HandleFunc("GET /api/v1/plugins", s.handleListPlugins)
@@ -327,6 +331,19 @@ func (s *Server) registerRoutes() {
 
 	// Static frontend (external --web-dir overrides go:embed static assets).
 	s.mux.Handle("/", s.buildStaticHandler())
+}
+
+func (s *Server) handleGetEncryptionStatus(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	status, err := s.store.GetEncryptionStatus(r.Context())
+	if err != nil {
+		s.logf("ERROR: get encryption status failed: %v", err)
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {

@@ -22,6 +22,137 @@ const (
 type sqlStore struct {
 	db      *sql.DB
 	dialect sqlDialect
+	secrets *SecretBox
+}
+
+func (s *sqlStore) SetSecretBox(box *SecretBox) {
+	if s == nil {
+		return
+	}
+	s.secrets = box
+}
+
+func (s *sqlStore) encryptConfig(raw json.RawMessage) (string, error) {
+	norm := json.RawMessage(normalizeJSON(raw))
+	if s == nil || !s.secrets.Enabled() {
+		return string(norm), nil
+	}
+	enc, err := s.secrets.EncryptSensitiveJSON(norm)
+	if err != nil {
+		return "", err
+	}
+	return string(enc), nil
+}
+
+func (s *sqlStore) decryptConfig(raw json.RawMessage) (json.RawMessage, error) {
+	if s == nil || len(raw) == 0 {
+		return raw, nil
+	}
+	return s.secrets.DecryptSensitiveJSON(raw)
+}
+
+func (s *sqlStore) GetEncryptionStatus(ctx context.Context) (*EncryptionStatus, error) {
+	status := &EncryptionStatus{
+		Enabled:              s.secrets.Enabled(),
+		ActiveKeyFingerprint: s.secrets.ActiveKeyFingerprint(),
+	}
+	rows, err := s.query(ctx, `SELECT config_json FROM datasources`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var cfgText string
+		if err := rows.Scan(&cfgText); err != nil {
+			return nil, err
+		}
+		status.TotalDataSources++
+		raw := json.RawMessage(cfgText)
+		hasEnc, hasPlain := InspectSensitiveJSON(raw)
+		if hasEnc {
+			status.EncryptedDataSources++
+			if _, err := s.secrets.DecryptSensitiveJSON(raw); err != nil {
+				status.DecryptErrorCount++
+			}
+		}
+		if hasPlain {
+			status.PlaintextDataSources++
+		}
+	}
+	return status, rows.Err()
+}
+
+func (s *sqlStore) ReencryptDataSources(ctx context.Context) (*ReencryptReport, error) {
+	if !s.secrets.Enabled() {
+		return nil, errors.New("secret key is not configured for re-encryption")
+	}
+	report := &ReencryptReport{
+		ActiveKeyFingerprint: s.secrets.ActiveKeyFingerprint(),
+	}
+
+	type rowData struct {
+		id  string
+		cfg string
+	}
+	rows, err := s.query(ctx, `SELECT id, config_json FROM datasources ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	var items []rowData
+	for rows.Next() {
+		var it rowData
+		if err := rows.Scan(&it.id, &it.cfg); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+
+	type updateItem struct {
+		id     string
+		newCfg string
+		fields int
+	}
+	var updates []updateItem
+	for _, it := range items {
+		report.TotalDataSources++
+		newRaw, changed, err := s.secrets.ReencryptSensitiveJSON(json.RawMessage(it.cfg))
+		if err != nil {
+			return nil, fmt.Errorf("re-encrypt datasource %s: %w", it.id, err)
+		}
+		if changed == 0 {
+			report.SkippedDataSources++
+			continue
+		}
+		updates = append(updates, updateItem{id: it.id, newCfg: string(newRaw), fields: changed})
+	}
+	if len(updates) == 0 {
+		return report, nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for _, u := range updates {
+		if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE datasources SET config_json = ? WHERE id = ?`), u.newCfg, u.id); err != nil {
+			return nil, err
+		}
+		report.UpdatedDataSources++
+		report.FieldsReencrypted += u.fields
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return report, nil
 }
 
 func (s *sqlStore) Close() error {
@@ -360,6 +491,11 @@ func (s *sqlStore) ListDataSources(ctx context.Context) ([]DataSource, error) {
 		if err != nil {
 			return nil, err
 		}
+		decCfg, err := s.decryptConfig(ds.Config)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt datasource %s (%s): %w", ds.ID, ds.Name, err)
+		}
+		ds.Config = decCfg
 		out = append(out, *ds)
 	}
 	return out, rows.Err()
@@ -371,7 +507,15 @@ func (s *sqlStore) GetDataSource(ctx context.Context, id string) (*DataSource, e
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
-	return ds, err
+	if err != nil {
+		return nil, err
+	}
+	decCfg, err := s.decryptConfig(ds.Config)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt datasource %s (%s): %w", ds.ID, ds.Name, err)
+	}
+	ds.Config = decCfg
+	return ds, nil
 }
 
 func (s *sqlStore) CreateDataSource(ctx context.Context, ds *DataSource) error {
@@ -379,7 +523,10 @@ func (s *sqlStore) CreateDataSource(ctx context.Context, ds *DataSource) error {
 	if err != nil {
 		return err
 	}
-	cfgJSON := normalizeJSON(ds.Config)
+	cfgJSON, err := s.encryptConfig(ds.Config)
+	if err != nil {
+		return fmt.Errorf("encrypt datasource %s: %w", ds.Name, err)
+	}
 	isDefault := ds.Kind == "writer" && ds.IsDefault
 	ds.IsDefault = isDefault
 
@@ -412,7 +559,10 @@ func (s *sqlStore) UpdateDataSource(ctx context.Context, ds *DataSource) error {
 	if err != nil {
 		return err
 	}
-	cfgJSON := normalizeJSON(ds.Config)
+	cfgJSON, err := s.encryptConfig(ds.Config)
+	if err != nil {
+		return fmt.Errorf("encrypt datasource %s: %w", ds.Name, err)
+	}
 	isDefault := ds.Kind == "writer" && ds.IsDefault
 	ds.IsDefault = isDefault
 

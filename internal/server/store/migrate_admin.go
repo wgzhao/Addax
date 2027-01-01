@@ -177,6 +177,8 @@ func migrateFromAdminDB(
 
 	nowMs := time.Now().UnixMilli()
 
+	dst.SetSecretBox(NewSecretBox(opts.SecretKey, opts.PreviousSecretKey))
+
 	// --- Layer A: Native addax-server domain tables ---
 
 	if hasTable["etl_source"] {
@@ -1234,7 +1236,11 @@ func copyTableToLegacy(
 
 func upsertDataSource(ctx context.Context, dst *sqlStore, ds *DataSource) error {
 	isDefault := ds.Kind == "writer" && ds.IsDefault
-	_, err := dst.exec(ctx, `
+	cfgJSON, err := dst.encryptConfig(ds.Config)
+	if err != nil {
+		return fmt.Errorf("encrypt datasource %s: %w", ds.Name, err)
+	}
+	_, err = dst.exec(ctx, `
 		INSERT INTO datasources (
 			id, name, plugin, kind, config_json, worker_labels_json, description,
 			enabled, is_default, target_family, schedule_cron, calendar, max_concurrency,
@@ -1253,7 +1259,7 @@ func upsertDataSource(ctx context.Context, dst *sqlStore, ds *DataSource) error 
 			calendar = excluded.calendar,
 			max_concurrency = excluded.max_concurrency,
 			updated_at = excluded.updated_at
-	`, ds.ID, ds.Name, ds.Plugin, ds.Kind, migJSONStr(ds.Config, "{}"), migLabelsStr(ds.WorkerLabels),
+	`, ds.ID, ds.Name, ds.Plugin, ds.Kind, cfgJSON, migLabelsStr(ds.WorkerLabels),
 		ds.Description, boolToInt(ds.Enabled), boolToInt(isDefault), ds.TargetFamily, ds.ScheduleCron, ds.Calendar, ds.MaxConcurrency,
 		ds.CreatedAt, ds.UpdatedAt)
 	return err

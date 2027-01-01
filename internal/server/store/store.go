@@ -357,6 +357,9 @@ type CollectionWatermark struct {
 // Store is the database-agnostic persistence interface for addax-server.
 type Store interface {
 	Close() error
+	SetSecretBox(box *SecretBox)
+	GetEncryptionStatus(ctx context.Context) (*EncryptionStatus, error)
+	ReencryptDataSources(ctx context.Context) (*ReencryptReport, error)
 
 	// DataSources
 	ListDataSources(ctx context.Context) ([]DataSource, error)
