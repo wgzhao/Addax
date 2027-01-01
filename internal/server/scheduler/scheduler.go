@@ -91,6 +91,7 @@ type Scheduler struct {
 	hookMu          sync.RWMutex
 	dayCutRefreshFn DayCutRefreshTableFunc
 	dayCutOutcomeFn DayCutOutcomeHook
+	dailySummaryFn  DailySummaryHook
 	calendarAlertFn CalendarAlertHook
 
 	inspectMu      sync.Mutex

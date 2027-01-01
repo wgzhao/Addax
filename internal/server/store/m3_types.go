@@ -42,6 +42,7 @@ const (
 const (
 	AlertEventCollectionFailed    = "COLLECTION_FAILED"
 	AlertEventCollectionRecovered = "COLLECTION_RECOVERED"
+	AlertEventDailySummary        = "DAILY_SUMMARY"
 	AlertEventSecurity            = "SECURITY"
 	AlertEventSystem              = "SYSTEM"
 
