@@ -12,6 +12,7 @@ const DataSourcesPage = lazy(() => import('@/pages/datasources-page').then(m => 
 const ForbiddenPage = lazy(() => import('@/pages/error-pages').then(m => ({ default: m.ForbiddenPage })));
 const NotFoundPage = lazy(() => import('@/pages/error-pages').then(m => ({ default: m.NotFoundPage })));
 const FailuresPage = lazy(() => import('@/pages/failures').then(m => ({ default: m.FailuresPage })));
+const HelpPage = lazy(() => import('@/pages/help').then(m => ({ default: m.HelpPage })));
 const ForceChangePasswordPage = lazy(() =>
   import('@/pages/force-change-password').then(m => ({ default: m.ForceChangePasswordPage }))
 );
@@ -127,6 +128,7 @@ export const router = createBrowserRouter([
       { path: 'accounts', element: withSuspense(<AccountsPage />) },
       { path: 'audit', element: withSuspense(<AuditPage />) },
       { path: 'settings', element: withSuspense(<SettingsPage />) },
+      { path: 'help', element: withSuspense(<HelpPage />) },
       { path: 'forbidden', element: withSuspense(<ForbiddenPage />) },
       { path: '*', element: withSuspense(<NotFoundPage />) },
     ],
