@@ -41,6 +41,10 @@ import type {
   FillbackDetail,
   FillbackRequest,
   HealthResponse,
+  InsightAckItem,
+  InsightAnomalyType,
+  InsightQueryParams,
+  InsightResponse,
   JobPreviewResponse,
   LogCleanupRequest,
   LoginResponse,
@@ -432,4 +436,24 @@ export const auditService = {
     sinceMs?: number;
     limit?: number;
   } = {}) => (await api.get<{ auditEvents?: AuditEvent[] }>('/audit-events', params)).auditEvents || [],
+};
+
+export const insightService = {
+  query: (params: InsightQueryParams = {}) =>
+    api.get<InsightResponse>('/insights', params as Record<string, string | number | boolean | undefined | null>),
+  listAcks: async (includeExpired = false) =>
+    api.get<{ bizDate: string; acks: InsightAckItem[] }>(
+      '/insights/acks',
+      includeExpired ? { includeExpired: 'true' } : undefined
+    ),
+  createAck: (payload: {
+    collectionId: string;
+    anomalyType: InsightAnomalyType;
+    expiresOn: string;
+    reason?: string;
+  }) => api.post<InsightAckItem>('/insights/acks', payload),
+  deleteAck: (collectionId: string, anomalyType: InsightAnomalyType) =>
+    api.delete<{ ok: boolean }>(
+      `/insights/acks/${encodeURIComponent(collectionId)}/${encodeURIComponent(anomalyType)}`
+    ),
 };

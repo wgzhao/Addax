@@ -301,6 +301,49 @@ func (c *CalendarService) Evaluate(ctx context.Context, calendar string, date ti
 	return CalendarVerdict{Due: false, Reason: ReasonNotBusinessDay}
 }
 
+// BusinessDatesInWindow returns the expected business dates (YYYY-MM-DD,
+// ascending) within [from, to] for calendar. For dictionary-backed calendars
+// (WORK_DAY/TRADE_DAY), covered reports whether the dictionary contains any
+// dates at or after from so callers can warn instead of flagging every table
+// as missing when a calendar has not been imported yet.
+func (c *CalendarService) BusinessDatesInWindow(ctx context.Context, calendar string, from, to time.Time) (dates []string, covered bool, err error) {
+	if to.Before(from) {
+		return nil, true, nil
+	}
+	start := time.Date(from.Year(), from.Month(), from.Day(), 0, 0, 0, 0, time.UTC)
+	end := time.Date(to.Year(), to.Month(), to.Day(), 0, 0, 0, 0, time.UTC)
+
+	norm := NormalizeCalendar(calendar)
+	dictCode, backed := calendarDictCode(norm)
+	if !backed {
+		for d := start; !d.After(end); d = d.AddDate(0, 0, 1) {
+			dates = append(dates, d.Format(dashDateLayout))
+		}
+		return dates, true, nil
+	}
+
+	raw, err := c.store.ListCalendarDatesBetween(ctx, dictCode, start.Format(compactDateLayout), end.Format(compactDateLayout))
+	if err != nil {
+		return nil, false, err
+	}
+	if len(raw) == 0 {
+		maxD := c.maxCalendarDate(ctx, dictCode)
+		if maxD == "" || maxD < start.Format(compactDateLayout) {
+			return nil, false, nil
+		}
+		return nil, true, nil
+	}
+	dates = make([]string, 0, len(raw))
+	for _, r := range raw {
+		t, parseErr := time.Parse(compactDateLayout, r)
+		if parseErr != nil {
+			continue
+		}
+		dates = append(dates, t.Format(dashDateLayout))
+	}
+	return dates, true, nil
+}
+
 // CoverageWarning returns a human-readable warning when a dict-backed calendar
 // is missing, already expired, or will expire within 30 days.
 func (c *CalendarService) CoverageWarning(ctx context.Context, calendar string, now time.Time) string {

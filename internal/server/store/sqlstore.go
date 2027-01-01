@@ -440,6 +440,9 @@ func (s *sqlStore) migrate() error {
 	if err := s.migrateM3(); err != nil {
 		return err
 	}
+	if err := s.migrateInsight(); err != nil {
+		return err
+	}
 	return s.migrateDict()
 }
 

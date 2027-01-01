@@ -190,6 +190,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/system/encryption-status", s.handleGetEncryptionStatus)
 	s.mux.HandleFunc("GET /api/v1/dashboard/summary", s.handleDashboardSummary)
 	s.mux.HandleFunc("GET /api/v1/dashboard/analytics", s.handleDashboardAnalytics)
+	s.mux.HandleFunc("GET /api/v1/insights", s.handleGetInsights)
+	s.mux.HandleFunc("GET /api/v1/insights/acks", s.handleListInsightAcks)
+	s.mux.HandleFunc("POST /api/v1/insights/acks", s.handleCreateInsightAck)
+	s.mux.HandleFunc("DELETE /api/v1/insights/acks/{collectionId}/{anomalyType}", s.handleDeleteInsightAck)
 	s.mux.HandleFunc("GET /api/v1/plugins", s.handleListPlugins)
 	s.mux.HandleFunc("GET /api/v1/workers", s.handleListWorkers)
 

@@ -409,6 +409,7 @@ type Store interface {
 	ListExecutions(ctx context.Context, jobID string, limit int) ([]Execution, error)
 	ListExecutionsByCollection(ctx context.Context, collectionID string, limit int) ([]Execution, error)
 	ListExecutionStatsSince(ctx context.Context, sinceMs int64) ([]ExecutionStatRow, error)
+	ListSucceededExecutionStatsByBizDate(ctx context.Context, fromBizDate, toBizDate string) ([]ExecutionStatRow, error)
 	ListPendingExecutions(ctx context.Context, nowMs int64, limit int) ([]Execution, error)
 	HasPendingScheduledExecution(ctx context.Context, collectionID, bizDate string) (bool, error)
 	GetExecution(ctx context.Context, id string) (*Execution, error)
@@ -437,4 +438,7 @@ type Store interface {
 
 	// System dictionaries, configuration, calendars, and day-cut runs
 	DictStore
+
+	// Data-insight acknowledgements
+	InsightStore
 }
