@@ -192,7 +192,8 @@ func MatchesCalendar(calendar string, t time.Time) bool {
 // checker, and pending fillback dispatcher until ctx is cancelled.
 func (s *Scheduler) StartCron(ctx context.Context) {
 	go func() {
-		// Kick any pending fillback items left over from before server restart.
+		// Kick any pending executions or fillback items left over from before server restart.
+		s.ProcessPendingExecutions(ctx)
 		s.ProcessPendingFillbacks(ctx)
 		// Run catch-up day-cut refresh immediately if today's SWITCH_TIME passed
 		// while the server was down.
@@ -210,6 +211,7 @@ func (s *Scheduler) StartCron(ctx context.Context) {
 				s.MaybePurgeExpiredLogs(ctx, now)
 				s.MaybePurgeExpiredFailures(ctx, now)
 				s.EvaluateScheduledCollections(ctx, now)
+				s.ProcessPendingExecutions(ctx)
 				s.ProcessPendingFillbacks(ctx)
 			}
 		}
@@ -299,6 +301,15 @@ func (s *Scheduler) EvaluateScheduledCollections(ctx context.Context, now time.T
 
 		rdc := s.calendar.ContextForTable(ctx, normCal, now)
 		if _, err := s.TriggerCollection(ctx, col.ID, store.TriggerSchedule, rdc.Effective, "", nil); err != nil {
+			if isRetryableDispatchError(err) {
+				if pendingEx, created, enqErr := s.enqueueScheduledPending(ctx, &col, rdc.Effective, now.UnixMilli(), 0, "waiting for dispatch: "+err.Error()); enqErr != nil {
+					s.logger.Printf("cron: enqueue pending collection %s (%s): %v", col.ID, col.Name, enqErr)
+				} else if created {
+					s.logger.Printf("cron: queued pending collection %s (%s) bizDate=%s exec=%s: %v", col.ID, col.Name, rdc.Effective, pendingEx.ID, err)
+					triggered++
+				}
+				continue
+			}
 			s.logger.Printf("cron: trigger collection %s (%s): %v", col.ID, col.Name, err)
 			continue
 		}

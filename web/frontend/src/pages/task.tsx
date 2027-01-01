@@ -184,12 +184,32 @@ export function TaskPage() {
     {
       accessorKey: 'status',
       header: '状态 / Worker',
-      cell: ({ row }) => (
-        <div className="space-y-0.5">
-          <StatusBadge status={row.original.status} />
-          {row.original.workerId && <div className="font-mono text-xs text-muted-foreground">{row.original.workerId}</div>}
-        </div>
-      ),
+      cell: ({ row }) => {
+        const ex = row.original;
+        return (
+          <div className="space-y-0.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <StatusBadge status={ex.status} />
+              {(ex.retryAttempt ?? 0) > 0 && (
+                <Badge variant="outline" className="px-1.5 py-0 font-mono text-[10px]">
+                  重试 #{ex.retryAttempt}
+                </Badge>
+              )}
+            </div>
+            {ex.workerId && <div className="font-mono text-xs text-muted-foreground">{ex.workerId}</div>}
+            {ex.status === 'pending' && ex.nextAttemptAt ? (
+              <div className="text-[11px] tabular-nums text-muted-foreground">
+                下次派发：{formatTimestamp(ex.nextAttemptAt)}
+              </div>
+            ) : null}
+            {ex.status === 'pending' && ex.errorMessage && (
+              <div className="max-w-[260px] truncate text-[11px] text-amber-600 dark:text-amber-400" title={ex.errorMessage}>
+                {ex.errorMessage}
+              </div>
+            )}
+          </div>
+        );
+      },
     },
     {
       id: 'metrics',

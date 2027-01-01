@@ -213,6 +213,8 @@ type Execution struct {
 	RowsPerSec         float64         `json:"rowsPerSec"`
 	MBPerSec           float64         `json:"mbPerSec"`
 	LastLogSeq         int64           `json:"lastLogSeq"`
+	NextAttemptAt      int64           `json:"nextAttemptAt,omitempty"`
+	RetryAttempt       int             `json:"retryAttempt,omitempty"`
 	CreatedAt          int64           `json:"createdAt"`
 	StartedAt          int64           `json:"startedAt,omitempty"`
 	FinishedAt         int64           `json:"finishedAt,omitempty"`
@@ -404,9 +406,12 @@ type Store interface {
 	ListExecutions(ctx context.Context, jobID string, limit int) ([]Execution, error)
 	ListExecutionsByCollection(ctx context.Context, collectionID string, limit int) ([]Execution, error)
 	ListExecutionStatsSince(ctx context.Context, sinceMs int64) ([]ExecutionStatRow, error)
+	ListPendingExecutions(ctx context.Context, nowMs int64, limit int) ([]Execution, error)
+	HasPendingScheduledExecution(ctx context.Context, collectionID, bizDate string) (bool, error)
 	GetExecution(ctx context.Context, id string) (*Execution, error)
 	CreateExecution(ctx context.Context, exec *Execution) error
 	UpdateExecution(ctx context.Context, exec *Execution) error
+	PromotePendingExecution(ctx context.Context, exec *Execution) error
 	PurgeOldJobSnapshots(ctx context.Context, keepPerEntity int) (int64, error)
 	ListCollectedDates(ctx context.Context, collectionID string, dates []string) ([]CollectedDate, error)
 

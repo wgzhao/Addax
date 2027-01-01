@@ -533,6 +533,8 @@ export interface Execution {
   rowsPerSec: number;
   mbPerSec: number;
   lastLogSeq: number;
+  nextAttemptAt?: number;
+  retryAttempt?: number;
   createdAt: number;
   startedAt?: number;
   finishedAt?: number;
