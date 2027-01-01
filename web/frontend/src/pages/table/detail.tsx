@@ -7,6 +7,7 @@ import { ExecutionJobDialog } from '@/components/common/execution-job-dialog';
 import { PageHeader } from '@/components/common/page-header';
 import { CollectionStatusBadge, StatusBadge } from '@/components/common/status-badge';
 import { VariableHelpDialog } from '@/components/common/variable-help-dialog';
+import { TargetOptionsEditor } from '@/components/table/target-options-editor';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -32,7 +33,8 @@ import {
   shortDigest,
 } from '@/lib/format';
 import { collectionService, dataSourceService, dayCutService } from '@/services';
-import type { Collection, ColumnMapping, DDLPlan, Execution, PartitionBinding, TargetContractReport } from '@/types';
+import { isUnsupportedConstantColumnSource, resolveTargetKind } from '@/lib/target-options';
+import type { Collection, ColumnMapping, DataSource, DDLPlan, Execution, PartitionBinding, TargetContractReport } from '@/types';
 
 export function TableDetailPage() {
   const { id = '' } = useParams();
@@ -42,6 +44,8 @@ export function TableDetailPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [col, setCol] = useState<Collection | null>(null);
+  const [sourceDs, setSourceDs] = useState<DataSource | null>(null);
+  const [targetDs, setTargetDs] = useState<DataSource | null>(null);
   const [mappings, setMappings] = useState<ColumnMapping[]>([]);
   const [partitions, setPartitions] = useState<PartitionBinding[]>([]);
   const [executions, setExecutions] = useState<Execution[]>([]);
@@ -118,7 +122,11 @@ export function TableDetailPage() {
       setMappings(maps);
       setPartitions(parts);
       setExecutions(execs);
-      const sourceCal = src.find(d => d.id === detail.sourceId)?.calendar;
+      const sourceObj = src.find(d => d.id === detail.sourceId) || null;
+      const targetObj = src.find(d => d.id === detail.targetId) || null;
+      setSourceDs(sourceObj);
+      setTargetDs(targetObj);
+      const sourceCal = sourceObj?.calendar;
       const defaultDate = resolveBizDate(dcStatus, detail.calendar || sourceCal);
       if (defaultDate) {
         setPreviewBizDate(prev => prev || defaultDate);
@@ -415,9 +423,17 @@ export function TableDetailPage() {
                   </div>
                   <div className="space-y-1.5 sm:col-span-4"><Label>Worker 标签覆盖</Label><Input className="font-mono" value={workerLabelsText} disabled={!canOperate} onChange={e => setWorkerLabelsText(e.target.value)} placeholder="k=v, k2=v2" /></div>
                   <div className="space-y-1.5 sm:col-span-12"><Label>备注说明</Label><Input value={description} disabled={!canOperate} onChange={e => setDescription(e.target.value)} /></div>
-                  <div className="space-y-1.5 sm:col-span-4"><Label>targetOptions (JSON)</Label><Textarea rows={4} className="font-mono text-xs" value={targetOptionsText} disabled={!canOperate} onChange={e => setTargetOptionsText(e.target.value)} /></div>
-                  <div className="space-y-1.5 sm:col-span-4"><Label>readerOverrides (JSON)</Label><Textarea rows={4} className="font-mono text-xs" value={readerOverridesText} disabled={!canOperate} onChange={e => setReaderOverridesText(e.target.value)} /></div>
-                  <div className="space-y-1.5 sm:col-span-4"><Label>writerOverrides (JSON)</Label><Textarea rows={4} className="font-mono text-xs" value={writerOverridesText} disabled={!canOperate} onChange={e => setWriterOverridesText(e.target.value)} /></div>
+                  <div className="sm:col-span-12">
+                    <TargetOptionsEditor
+                      targetKind={resolveTargetKind(targetDs)}
+                      valueText={targetOptionsText}
+                      onChangeText={setTargetOptionsText}
+                      disabled={!canOperate}
+                      disableBusinessDate={isUnsupportedConstantColumnSource(sourceDs)}
+                    />
+                  </div>
+                  <div className="space-y-1.5 sm:col-span-6"><Label>readerOverrides (JSON)</Label><Textarea rows={4} className="font-mono text-xs" value={readerOverridesText} disabled={!canOperate} onChange={e => setReaderOverridesText(e.target.value)} /></div>
+                  <div className="space-y-1.5 sm:col-span-6"><Label>writerOverrides (JSON)</Label><Textarea rows={4} className="font-mono text-xs" value={writerOverridesText} disabled={!canOperate} onChange={e => setWriterOverridesText(e.target.value)} /></div>
                 </CardContent>
                 {canOperate && (
                   <CardFooter className="justify-end">
