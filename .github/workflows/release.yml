@@ -8,11 +8,12 @@ name: Release Go Distribution
 #
 # Archive layout after extraction:
 #   addax-<version>/
-#     bin/addax(.exe)    single static binary with all built-in plugins
-#     bin/addax.sh       thin compatibility wrapper (Unix archives)
-#     bridge/            optional shared JDBC bridge (prebuilt Java 8+ JAR, docs, drivers/)
-#     conf/core.json     default runtime configuration (auto-discovered)
-#     job/job.json       ready-to-run sample job
+#     bin/addax(.exe)         single static binary with all built-in plugins
+#     bin/addax-server(.exe)  control plane + embedded web console (auto-discovers bin/addax)
+#     bin/addax.sh            thin compatibility wrapper (Unix archives)
+#     bridge/                 optional shared JDBC bridge (prebuilt Java 8+ JAR, docs, drivers/)
+#     conf/core.json          default runtime configuration (auto-discovered)
+#     job/job.json            ready-to-run sample job
 #     LICENSE
 #     README.md
 
@@ -35,7 +36,53 @@ permissions:
   contents: write
 
 jobs:
+  web-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/frontend/package-lock.json
+
+      - name: Resolve frontend build metadata
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            ver="${{ github.event.inputs.version }}"
+          else
+            ver="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Install frontend dependencies
+        working-directory: web/frontend
+        run: npm ci
+
+      - name: Type-check and build frontend
+        working-directory: web/frontend
+        env:
+          VITE_APP_VERSION: ${{ steps.meta.outputs.version }}
+          VITE_APP_BUILD_SHA: ${{ steps.meta.outputs.commit }}
+          VITE_APP_BUILD_TIME: ${{ steps.meta.outputs.build_date }}
+          VITE_APP_ENV: production
+        run: npm run build
+
+      - name: Upload built static assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-static
+          path: web/static
+          retention-days: 1
+
   build:
+    needs: web-build
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -72,6 +119,12 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Download built static assets
+        uses: actions/download-artifact@v7
+        with:
+          name: web-static
+          path: web/static
+
       - name: Resolve version metadata
         id: meta
         run: |
@@ -97,6 +150,12 @@ jobs:
             -ldflags="-s -w -X main.version=${{ steps.meta.outputs.version }} -X main.commit=${{ steps.meta.outputs.commit }} -X main.buildDate=${{ steps.meta.outputs.build_date }}" \
             -o "${stage}/bin/addax${{ matrix.bin_ext }}" \
             ./cmd/addax
+          go build \
+            -tags embed_web \
+            -trimpath \
+            -ldflags="-s -w -X main.version=${{ steps.meta.outputs.version }} -X main.commit=${{ steps.meta.outputs.commit }} -X main.buildDate=${{ steps.meta.outputs.build_date }}" \
+            -o "${stage}/bin/addax-server${{ matrix.bin_ext }}" \
+            ./cmd/addax-server
           cp bridge/README.md "${stage}/bridge/README.md"
           cp bridge/jdbc-bridge/AddaxJdbcBridge.java "${stage}/bridge/jdbc-bridge/AddaxJdbcBridge.java"
           cp bridge/jdbc-bridge/README.md "${stage}/bridge/jdbc-bridge/README.md"
@@ -120,6 +179,7 @@ jobs:
           stage="dist/addax-${{ steps.meta.outputs.version }}"
           "${stage}/bin/addax" --version
           "${stage}/bin/addax" --list-plugins
+          "${stage}/bin/addax-server" --version
           "${stage}/bin/addax" --check "${stage}/job/job.json"
           "${stage}/bin/addax" "${stage}/job/job.json"
           "${stage}/bin/addax.sh" -v
@@ -188,11 +248,12 @@ jobs:
               echo "## Archive Layout"
               echo '```text'
               echo "addax-${ver}/"
-              echo "├── bin/addax       # Single static binary with all built-in plugins"
-              echo "├── bin/addax.sh    # Thin compatibility wrapper for legacy tools (Unix)"
-              echo "├── bridge/         # Optional shared JDBC bridge (prebuilt JAR, USAGE.md, drivers/)"
-              echo "├── conf/core.json  # Default runtime configuration (auto-discovered)"
-              echo "├── job/job.json    # Sample job"
+              echo "├── bin/addax         # Single static binary with all built-in plugins"
+              echo "├── bin/addax-server  # Control plane with embedded web console"
+              echo "├── bin/addax.sh      # Thin compatibility wrapper for legacy tools (Unix)"
+              echo "├── bridge/           # Optional shared JDBC bridge (prebuilt JAR, USAGE.md, drivers/)"
+              echo "├── conf/core.json    # Default runtime configuration (auto-discovered)"
+              echo "├── job/job.json      # Sample job"
               echo "├── LICENSE"
               echo "└── README.md"
               echo '```'
