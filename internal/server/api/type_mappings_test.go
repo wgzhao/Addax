@@ -19,7 +19,8 @@ func TestMapTargetTypeWithDict2011(t *testing.T) {
 		"varchar":         "string",
 		"decimal":         "decimal",
 		"money":           "decimal(19,4)",
-		"bigint unsigned": "bigint",
+		"bigint":          "bigint",
+		"bigint unsigned": "decimal(20,0)",
 	}
 
 	cases := []struct {
@@ -65,6 +66,18 @@ func TestMapTargetTypeWithDict2011(t *testing.T) {
 			want:    "INT",
 		},
 		{
+			name:    "bigint unsigned maps to decimal(20,0) for hive",
+			col:     spi.ColumnMetadata{Name: "u64", RawType: "bigint unsigned", CanonicalType: "string"},
+			dialect: "hive",
+			want:    "DECIMAL(20,0)",
+		},
+		{
+			name:    "mysql 5.7 bigint(20) unsigned matches bigint unsigned entry",
+			col:     spi.ColumnMetadata{Name: "u64", RawType: "bigint(20) unsigned", CanonicalType: "string"},
+			dialect: "hive",
+			want:    "DECIMAL(20,0)",
+		},
+		{
 			name:    "postgresql ignores dict 2011",
 			col:     spi.ColumnMetadata{Name: "id", RawType: "int", CanonicalType: "INT"},
 			dialect: "postgresql",
@@ -78,6 +91,15 @@ func TestMapTargetTypeWithDict2011(t *testing.T) {
 				t.Fatalf("MapTargetTypeWithDict(%+v, %s) = %q, want %q", tc.col, tc.dialect, got, tc.want)
 			}
 		})
+	}
+
+	// Stripping display width must not drop trailing modifiers and fall back to bare "bigint".
+	if got := MapTargetTypeWithDict(
+		spi.ColumnMetadata{Name: "u64", RawType: "bigint(20) unsigned", CanonicalType: "string"},
+		"hive",
+		map[string]string{"bigint": "bigint"},
+	); got != "STRING" {
+		t.Fatalf("expected fallback to STRING without matching unsigned entry, got %q", got)
 	}
 }
 
@@ -161,6 +183,39 @@ func TestTypeMappingsCRUDAndCacheInvalidation(t *testing.T) {
 	mappings, _ = DiffSourceSchemaWithDict(col, nil, meta, "hive", srv.getHiveTypeMapping(ctx), time.Now().UnixMilli())
 	if len(mappings) != 1 || mappings[0].TargetType != "INT" {
 		t.Fatalf("expected fallback to built-in INT after delete, got %+v", mappings)
+	}
+
+	// 6. Refreshing a managed Hive collection with unchanged source type must
+	// pick up dict 2011 changes; EXTERNAL Hive and non-Hive preserve old.TargetType.
+	u64Meta := &spi.TableMetadata{
+		Columns: []spi.ColumnMetadata{{Name: "test_bigint_unsigned", RawType: "bigint unsigned", CanonicalType: "string"}},
+	}
+	prevBigint := []store.ColumnMapping{{
+		CollectionID: col.ID,
+		OrdinalNo:    1,
+		SourceColumn: "test_bigint_unsigned",
+		TargetColumn: "test_bigint_unsigned",
+		SourceType:   "bigint unsigned",
+		TargetType:   "BIGINT",
+		SourceActive: true,
+	}}
+	if rec := doJSONReq(t, srv, http.MethodPut, "/api/v1/type-mappings/bigint%20unsigned", "", map[string]any{
+		"targetType": "decimal(20,0)",
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("update bigint unsigned failed: %d %s", rec.Code, rec.Body.String())
+	}
+	refreshed, _ := DiffSourceSchemaWithDict(col, prevBigint, u64Meta, "hive", srv.getHiveTypeMapping(ctx), time.Now().UnixMilli())
+	if len(refreshed) != 1 || refreshed[0].TargetType != "DECIMAL(20,0)" {
+		t.Fatalf("expected managed hive refresh to update TargetType to DECIMAL(20,0), got %+v", refreshed)
+	}
+	extCol := &store.Collection{ID: "col-ext", SourceTable: "orders", SchemaMode: store.SchemaModeExternal}
+	extRefreshed, _ := DiffSourceSchemaWithDict(extCol, prevBigint, u64Meta, "hive", srv.getHiveTypeMapping(ctx), time.Now().UnixMilli())
+	if len(extRefreshed) != 1 || extRefreshed[0].TargetType != "BIGINT" {
+		t.Fatalf("expected external hive refresh to keep existing TargetType BIGINT, got %+v", extRefreshed)
+	}
+	mysqlRefreshed, _ := DiffSourceSchemaWithDict(col, prevBigint, u64Meta, "mysql", srv.getHiveTypeMapping(ctx), time.Now().UnixMilli())
+	if len(mysqlRefreshed) != 1 || mysqlRefreshed[0].TargetType != "BIGINT" {
+		t.Fatalf("expected mysql refresh to keep existing TargetType BIGINT, got %+v", mysqlRefreshed)
 	}
 
 	// List returns JSON envelope without deleted int, with created jsonb.

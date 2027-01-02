@@ -1175,11 +1175,17 @@ func lookupHiveTypeMapping(rawType string, hiveTypeMap map[string]string) (strin
 		return strings.TrimSpace(v), true
 	}
 	// Fall back to stripping parenthesized length/precision qualifiers so e.g.
-	// "varchar(64)" or "decimal(18,2)" matches dict entries "varchar" / "decimal".
-	if idx := strings.IndexByte(key, '('); idx > 0 {
-		base := strings.TrimSpace(key[:idx])
-		if rest := strings.TrimSpace(key[idx:]); strings.HasSuffix(rest, ")") {
-			if v, ok := hiveTypeMap[base]; ok && strings.TrimSpace(v) != "" {
+	// "varchar(64)" -> "varchar", "decimal(18,2)" -> "decimal", and MySQL 5.7
+	// "bigint(20) unsigned" -> "bigint unsigned" without dropping modifiers.
+	if openIdx := strings.IndexByte(key, '('); openIdx > 0 {
+		if closeRel := strings.IndexByte(key[openIdx:], ')'); closeRel > 0 {
+			base := strings.TrimSpace(key[:openIdx])
+			suffix := strings.TrimSpace(key[openIdx+closeRel+1:])
+			candidate := base
+			if suffix != "" {
+				candidate = strings.Join(strings.Fields(base+" "+suffix), " ")
+			}
+			if v, ok := hiveTypeMap[candidate]; ok && strings.TrimSpace(v) != "" {
 				return strings.TrimSpace(v), true
 			}
 		}
@@ -1251,8 +1257,14 @@ func DiffSourceSchemaWithDict(
 					DetectedAt:   now,
 				})
 			}
+			d := strings.ToLower(strings.TrimSpace(targetDialect))
+			// For managed HDFS/Hive collections, dict 2011 is the source of truth
+			// for TargetType (the UI target-type column is read-only), so refresh
+			// must pick up dict edits even when the source column type is unchanged.
+			// EXTERNAL collections keep TargetType from the actual target table.
+			isHiveManaged := (d == "hive" || d == "hdfs") && !strings.EqualFold(col.SchemaMode, store.SchemaModeExternal)
 			targetType := old.TargetType
-			if targetType == "" || !strings.EqualFold(old.SourceType, sc.RawType) {
+			if targetType == "" || !strings.EqualFold(old.SourceType, sc.RawType) || isHiveManaged {
 				targetType = suggestedTargetType
 			}
 			updated = append(updated, store.ColumnMapping{
