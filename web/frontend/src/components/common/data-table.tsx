@@ -185,22 +185,24 @@ export function DataTable<T>({
 
       {(resolvedPageCount > 1 || (pageSizeOptions && resolvedTotal > 0)) && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-2.5 text-xs text-muted-foreground">
-          <div className="flex items-center gap-3">
-            <span>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+            <span className="whitespace-nowrap">
               共 {resolvedTotal} 条 · 第 {table.getState().pagination.pageIndex + 1} / {Math.max(1, resolvedPageCount)} 页
             </span>
             {pageSizeOptions && pageSizeOptions.length > 0 && (
-              <div className="flex items-center gap-1.5">
-                <span>每页</span>
-                <NativeSelect
-                  className="h-7 w-16 text-xs"
-                  value={String(table.getState().pagination.pageSize)}
-                  onChange={e => handlePaginationChange({ pageIndex: 0, pageSize: Number(e.target.value) })}
-                >
-                  {pageSizeOptions.map(n => (
-                    <option key={n} value={String(n)}>{n}</option>
-                  ))}
-                </NativeSelect>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <span className="whitespace-nowrap">每页</span>
+                <div className="w-[4.5rem] shrink-0">
+                  <NativeSelect
+                    className="h-7 pl-2.5 pr-7 text-xs"
+                    value={String(table.getState().pagination.pageSize)}
+                    onChange={e => handlePaginationChange({ pageIndex: 0, pageSize: Number(e.target.value) })}
+                  >
+                    {pageSizeOptions.map(n => (
+                      <option key={n} value={String(n)}>{n}</option>
+                    ))}
+                  </NativeSelect>
+                </div>
               </div>
             )}
           </div>
