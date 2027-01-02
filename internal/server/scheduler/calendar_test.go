@@ -259,6 +259,94 @@ func TestDayCutRefreshAndDedup(t *testing.T) {
 	}
 }
 
+func TestDayCutSkipsOffDaySchemaRefresh(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "daycut-offday.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	sched := New(st, "", nil)
+	defer sched.Close()
+
+	_ = st.UpsertSysItem(ctx, &store.SysItem{DictCode: store.DictCodeSystemConfig, ItemKey: store.SettingTimezone, ItemValue: "Asia/Shanghai", UpdatedAt: 1})
+	_ = st.UpsertSysItem(ctx, &store.SysItem{DictCode: store.DictCodeSystemConfig, ItemKey: store.SettingSwitchTime, ItemValue: "16:30", UpdatedAt: 1})
+	// Cover Fri 2026-12-25 and Mon 2026-12-28 so Sat 2026-12-26 is ReasonNotBusinessDay.
+	for _, d := range []string{"20261225", "20261228"} {
+		_ = st.UpsertSysItem(ctx, &store.SysItem{DictCode: store.DictCodeTradeDay, ItemKey: d, ItemValue: d, UpdatedAt: 1})
+		_ = st.UpsertSysItem(ctx, &store.SysItem{DictCode: store.DictCodeWorkDay, ItemKey: d, ItemValue: d, UpdatedAt: 1})
+	}
+	sched.Calendar().Invalidate()
+
+	_ = st.CreateDataSource(ctx, &store.DataSource{ID: "s-nat", Name: "nat", Plugin: "mysqlreader", Kind: "reader", Config: json.RawMessage(`{}`), Enabled: true, CreatedAt: 1, UpdatedAt: 1})
+	_ = st.CreateDataSource(ctx, &store.DataSource{ID: "s-trade", Name: "trade", Plugin: "mysqlreader", Kind: "reader", Config: json.RawMessage(`{}`), Enabled: true, Calendar: CalendarTradeDay, CreatedAt: 1, UpdatedAt: 1})
+	_ = st.CreateDataSource(ctx, &store.DataSource{ID: "s-work", Name: "work", Plugin: "mysqlreader", Kind: "reader", Config: json.RawMessage(`{}`), Enabled: true, Calendar: CalendarWorkDay, CreatedAt: 1, UpdatedAt: 1})
+
+	_ = st.CreateCollection(ctx, &store.Collection{ID: "c-nat", Name: "nat", SourceID: "s-nat", SourceTable: "t1", SchemaMode: store.SchemaModeManaged, CollectionStatus: store.CollectionStatusCollected, CreatedAt: 1, UpdatedAt: 1})
+	_ = st.CreateCollection(ctx, &store.Collection{ID: "c-trade", Name: "trade", SourceID: "s-trade", SourceTable: "t2", SchemaMode: store.SchemaModeManaged, CollectionStatus: store.CollectionStatusCollected, CreatedAt: 1, UpdatedAt: 1})
+	_ = st.CreateCollection(ctx, &store.Collection{ID: "c-work", Name: "work", SourceID: "s-work", SourceTable: "t3", SchemaMode: store.SchemaModeManaged, CollectionStatus: store.CollectionStatusFailed, CreatedAt: 1, UpdatedAt: 1})
+
+	var called []string
+	sched.SetDayCutRefreshFunc(func(_ context.Context, col *store.Collection, _ RunDateContext) store.DayCutTableResult {
+		called = append(called, col.ID)
+		if col.ID != "c-nat" {
+			return store.DayCutTableResult{Status: "failed", Error: "weekend maintenance"}
+		}
+		return store.DayCutTableResult{Status: "unchanged", ContractOK: true}
+	})
+
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	satCut := time.Date(2026, 12, 26, 16, 30, 5, 0, loc)
+	run, err := sched.RunDayCutRefresh(ctx, store.DayCutTriggerSchedule, satCut)
+	if err != nil {
+		t.Fatalf("scheduled sat day-cut: %v", err)
+	}
+	if run.Status != store.DayCutStatusSuccess || run.TablesTotal != 3 || run.TablesRefreshed != 1 || run.TablesSkipped != 2 || run.TablesFailed != 0 {
+		t.Fatalf("unexpected sat day-cut summary: %+v", run)
+	}
+	if len(called) != 1 || called[0] != "c-nat" {
+		t.Fatalf("expected only c-nat refreshed on Saturday, got %v", called)
+	}
+	cNat, _ := st.GetCollection(ctx, "c-nat")
+	cTrade, _ := st.GetCollection(ctx, "c-trade")
+	cWork, _ := st.GetCollection(ctx, "c-work")
+	if cNat.CollectionStatus != store.CollectionStatusNotCollected {
+		t.Fatalf("expected c-nat reset to N, got %s", cNat.CollectionStatus)
+	}
+	if cTrade.CollectionStatus != store.CollectionStatusCollected {
+		t.Fatalf("expected c-trade to stay Y (not reset or marked U), got %s", cTrade.CollectionStatus)
+	}
+	if cWork.CollectionStatus != store.CollectionStatusFailed {
+		t.Fatalf("expected c-work to stay E (not reset or marked U), got %s", cWork.CollectionStatus)
+	}
+
+	// Manual trigger still refreshes non-business-day tables when operators ask for it.
+	called = nil
+	_, err = sched.RunDayCutRefresh(ctx, store.DayCutTriggerManual, satCut)
+	if err != nil {
+		t.Fatalf("manual sat day-cut: %v", err)
+	}
+	if len(called) != 3 {
+		t.Fatalf("expected manual day-cut to refresh all 3 tables, got %v", called)
+	}
+	cTradeAfterManual, _ := st.GetCollection(ctx, "c-trade")
+	if cTradeAfterManual.CollectionStatus != store.CollectionStatusWaitSchema {
+		t.Fatalf("expected manual failed refresh on c-trade to mark U, got %s", cTradeAfterManual.CollectionStatus)
+	}
+
+	// Expired calendar (2026-12-30 > 2026-12-28) must NOT be skipped on auto day-cut.
+	called = nil
+	expiredCut := time.Date(2026, 12, 30, 16, 30, 5, 0, loc)
+	expRun, err := sched.RunDayCutRefresh(ctx, store.DayCutTriggerSchedule, expiredCut)
+	if err != nil {
+		t.Fatalf("expired day-cut: %v", err)
+	}
+	if len(called) != 3 || expRun.TablesSkipped != 0 {
+		t.Fatalf("expired calendar must not be treated as off-day, called=%v skipped=%d", called, expRun.TablesSkipped)
+	}
+}
+
 func TestDayCutRescheduleAndLogs(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "reschedule.db"))

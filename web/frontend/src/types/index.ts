@@ -871,11 +871,16 @@ export interface DashboardDayPoint {
 export interface DashboardSourceRatio {
   sourceId: string;
   sourceName: string;
+  calendar?: string;
+  dueToday?: boolean;
   total: number;
   done: number;
   failed: number;
   running: number;
   pending: number;
+  offDay?: number;
+  offDayFailed?: number;
+  offDayRunning?: number;
   completionRate: number;
 }
 
@@ -891,9 +896,17 @@ export interface DashboardSummary {
     disabled: number;
   };
   collections: {
+    total?: number;
     active: number;
+    eligible?: number;
     paused: number;
+    sourceDisabled?: number;
+    offDay?: number;
+    offDayFailed?: number;
+    offDayRunning?: number;
+    calendarExpired?: number;
     retired: number;
+    completionRate?: number;
     byStatus: Record<string, number>;
   };
   workers: {
