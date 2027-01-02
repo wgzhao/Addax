@@ -9,11 +9,13 @@ import (
 	"os/signal"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/wgzhao/addax/internal/config"
 	"github.com/wgzhao/addax/internal/engine"
+	"github.com/wgzhao/addax/internal/exitcode"
 	"github.com/wgzhao/addax/internal/spi"
 
 	// Register all built-in plugins via shared registration package.
@@ -119,10 +121,10 @@ func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
 		enc, err := config.EncryptPassword(*encryptText)
 		if err != nil {
 			fmt.Fprintf(stderr, "ERROR: %v\n", err)
-			return 1
+			return exitcode.SecretError
 		}
 		fmt.Fprintf(stdout, "${enc:%s}\n", enc)
-		return 0
+		return exitcode.OK
 	}
 
 	if len(positional) < 1 {
@@ -153,33 +155,47 @@ func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
 	cfg, err := config.LoadFileWithOptions(jobPath, loadOpts)
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
-		return 1
+		return exitcode.Classify(err, exitcode.ConfigError)
 	}
 
 	if *checkOnly {
 		if err := engine.Check(cfg, *jobID); err != nil {
 			fmt.Fprintf(stderr, "CHECK FAILED: %v\n", err)
-			return 1
+			return exitcode.CodeOf(err)
 		}
 		content := cfg.Job.Content[0]
 		fmt.Fprintf(stdout, "CHECK OK: reader=%s writer=%s parallelism=%d maxMemoryMB=%d reportIntervalMs=%d\n",
 			content.Reader.Name, content.Writer.Name,
 			cfg.Job.Setting.Parallelism, cfg.MaxMemoryMB, cfg.ReportInterval)
-		return 0
+		return exitcode.OK
 	}
 
 	if *dryRun {
 		res, err := engine.DryRun(cfg, *jobID)
 		if err != nil {
 			fmt.Fprintf(stderr, "DRY-RUN FAILED: %v\n", err)
-			return 1
+			return exitcode.CodeOf(err)
 		}
 		printDryRun(stdout, res)
-		return 0
+		return exitcode.OK
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	var caughtSigCode atomic.Int32
+	sigDone := make(chan struct{})
+	go func() {
+		select {
+		case s := <-sigCh:
+			caughtSigCode.Store(int32(exitcode.SignalExitCode(s)))
+			cancel()
+		case <-sigDone:
+		}
+	}()
+	defer close(sigDone)
 
 	var reportDur time.Duration
 	if cfg.ReportInterval < 0 {
@@ -211,7 +227,7 @@ func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
 	if logErr != nil {
 		if explicitLogDir {
 			fmt.Fprintf(stderr, "ERROR: %v\n", logErr)
-			return 1
+			return exitcode.SystemResource
 		}
 		if logLevel <= engine.LevelWarn {
 			fmt.Fprintf(stderr, "%s WARN  log        - %v (continuing with console output only)\n",
@@ -244,10 +260,13 @@ func runCLI(rawArgs []string, stdout, stderr io.Writer) int {
 	})
 	if err != nil {
 		fmt.Fprintf(logOut, "JOB FAILED: %v\n", err)
-		return 1
+		if sigCode := int(caughtSigCode.Load()); sigCode != 0 {
+			return sigCode
+		}
+		return exitcode.CodeOf(err)
 	}
 
-	return 0
+	return exitcode.OK
 }
 
 func mergeCLIVars(params, defines []string) (map[string]string, error) {

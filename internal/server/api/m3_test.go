@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wgzhao/addax/internal/exitcode"
 	"github.com/wgzhao/addax/internal/server/scheduler"
 	"github.com/wgzhao/addax/internal/server/store"
 	"github.com/wgzhao/addax/internal/workerproto"
@@ -111,6 +112,21 @@ func TestM3FailureClassificationAndFingerprint(t *testing.T) {
 	cAuth := ClassifyFailure("", "FATAL: password authentication failed for user \"etl\"", "")
 	if cAuth.Category != store.FailureCategoryAuth || cAuth.Stage != store.FailureStageExecution {
 		t.Fatalf("expected EXECUTION/AUTH, got stage=%s cat=%s", cAuth.Stage, cAuth.Category)
+	}
+
+	// Deterministic exit code wins over misleading text keywords.
+	cCode := ClassifyFailureWithExitCode(exitcode.DataError, "", "password field failed to parse", "")
+	if cCode.Stage != store.FailureStageExecution || cCode.Category != store.FailureCategoryData {
+		t.Fatalf("expected EXECUTION/DATA from exit code 42, got stage=%s cat=%s", cCode.Stage, cCode.Category)
+	}
+	cSchema := ClassifyFailureWithExitCode(exitcode.SourceSchemaError, "", "missing column foo", "")
+	if cSchema.Stage != store.FailureStageSourceSchema || cSchema.Category != store.FailureCategorySchema {
+		t.Fatalf("expected SOURCE_SCHEMA/SCHEMA from exit code 30, got stage=%s cat=%s", cSchema.Stage, cSchema.Category)
+	}
+	// Legacy/general exit code 1 falls back to keyword inference.
+	cFallback := ClassifyFailureWithExitCode(exitcode.GeneralError, "", "connection refused", "")
+	if cFallback.Category != store.FailureCategoryNetwork {
+		t.Fatalf("expected NETWORK fallback for exit code 1, got %s", cFallback.Category)
 	}
 }
 

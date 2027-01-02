@@ -16,6 +16,7 @@ import (
 	"github.com/wgzhao/addax/internal/checkpoint"
 	"github.com/wgzhao/addax/internal/columnar"
 	"github.com/wgzhao/addax/internal/config"
+	"github.com/wgzhao/addax/internal/exitcode"
 	"github.com/wgzhao/addax/internal/spi"
 	"github.com/wgzhao/addax/internal/transformer"
 )
@@ -95,7 +96,7 @@ func (s channelSink) Send(ctx context.Context, batch *columnar.Batch) error {
 // initialize cleanly without executing Prepare, Plan, or data transfer.
 func Check(cfg *config.JobConfig, jobID string) error {
 	if len(cfg.Job.Content) == 0 {
-		return fmt.Errorf("job.content must not be empty")
+		return exitcode.Wrap(exitcode.ConfigError, fmt.Errorf("job.content must not be empty"))
 	}
 	if jobID == "" {
 		jobID = "check"
@@ -104,24 +105,24 @@ func Check(cfg *config.JobConfig, jobID string) error {
 
 	reader, err := spi.NewReader(content.Reader.Name)
 	if err != nil {
-		return err
+		return exitcode.Wrap(exitcode.PluginNotFound, err)
 	}
 	defer reader.Close()
 
 	writer, err := spi.NewWriter(content.Writer.Name)
 	if err != nil {
-		return err
+		return exitcode.Wrap(exitcode.PluginNotFound, err)
 	}
 	defer writer.Close()
 
 	if err := reader.Init(content.Reader.Parameter); err != nil {
-		return fmt.Errorf("init reader %s: %w", content.Reader.Name, err)
+		return wrapSchemaOrCause(fmt.Errorf("init reader %s: %w", content.Reader.Name, err), exitcode.SourceSchemaError)
 	}
 	if err := writer.Init(content.Writer.Parameter, jobID); err != nil {
-		return fmt.Errorf("init writer %s: %w", content.Writer.Name, err)
+		return wrapSchemaOrCause(fmt.Errorf("init writer %s: %w", content.Writer.Name, err), exitcode.TargetSchemaError)
 	}
 	if _, err := transformer.NewChain(content.Transformer); err != nil {
-		return fmt.Errorf("init transformer: %w", err)
+		return exitcode.Wrap(exitcode.ConfigError, fmt.Errorf("init transformer: %w", err))
 	}
 	return nil
 }
@@ -130,7 +131,7 @@ func Check(cfg *config.JobConfig, jobID string) error {
 // resolved schema and split plan without calling Writer.Prepare or transferring data.
 func DryRun(cfg *config.JobConfig, jobID string) (*DryRunResult, error) {
 	if len(cfg.Job.Content) == 0 {
-		return nil, fmt.Errorf("job.content must not be empty")
+		return nil, exitcode.Wrap(exitcode.ConfigError, fmt.Errorf("job.content must not be empty"))
 	}
 	if jobID == "" {
 		jobID = "dry-run"
@@ -143,26 +144,27 @@ func DryRun(cfg *config.JobConfig, jobID string) (*DryRunResult, error) {
 
 	reader, err := spi.NewReader(content.Reader.Name)
 	if err != nil {
-		return nil, err
+		return nil, exitcode.Wrap(exitcode.PluginNotFound, err)
 	}
 	defer reader.Close()
 
 	writer, err := spi.NewWriter(content.Writer.Name)
 	if err != nil {
-		return nil, err
+		return nil, exitcode.Wrap(exitcode.PluginNotFound, err)
 	}
 	defer writer.Close()
 
 	if err := reader.Init(content.Reader.Parameter); err != nil {
-		return nil, fmt.Errorf("init reader %s: %w", content.Reader.Name, err)
+		return nil, wrapSchemaOrCause(fmt.Errorf("init reader %s: %w", content.Reader.Name, err), exitcode.SourceSchemaError)
 	}
 	if err := writer.Init(content.Writer.Parameter, jobID); err != nil {
-		return nil, fmt.Errorf("init writer %s: %w", content.Writer.Name, err)
+		return nil, wrapSchemaOrCause(fmt.Errorf("init writer %s: %w", content.Writer.Name, err), exitcode.TargetSchemaError)
 	}
 
 	splits, err := reader.Plan(concurrency)
 	if err != nil {
-		return nil, fmt.Errorf("plan reader splits: %w", err)
+		e := fmt.Errorf("plan reader splits: %w", err)
+		return nil, exitcode.Wrap(exitcode.Classify(e, exitcode.PartitionError), e)
 	}
 
 	return &DryRunResult{
@@ -387,14 +389,14 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 	readerInitStart := time.Now()
 	reader, err := spi.NewReader(content.Reader.Name)
 	if err != nil {
-		return nil, err
+		return nil, exitcode.Wrap(exitcode.PluginNotFound, err)
 	}
 	defer reader.Close()
 
 	writerInitStart := time.Now()
 	writer, err := spi.NewWriter(content.Writer.Name)
 	if err != nil {
-		return nil, err
+		return nil, exitcode.Wrap(exitcode.PluginNotFound, err)
 	}
 	defer writer.Close()
 
@@ -406,10 +408,10 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 	}
 
 	if err := reader.Init(content.Reader.Parameter); err != nil {
-		return nil, fmt.Errorf("init reader %s: %w", content.Reader.Name, err)
+		return nil, wrapSchemaOrCause(fmt.Errorf("init reader %s: %w", content.Reader.Name, err), exitcode.SourceSchemaError)
 	}
 	if err := writer.Init(content.Writer.Parameter, opts.JobID); err != nil {
-		return nil, fmt.Errorf("init writer %s: %w", content.Writer.Name, err)
+		return nil, wrapSchemaOrCause(fmt.Errorf("init writer %s: %w", content.Writer.Name, err), exitcode.TargetSchemaError)
 	}
 	// Mirror Java JobContainer's "perform prepare work" milestone logs so a
 	// plain INFO run shows how long plugin initialization/probing took.
@@ -418,7 +420,7 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 
 	txChain, err := transformer.NewChain(content.Transformer)
 	if err != nil {
-		return nil, fmt.Errorf("init transformer: %w", err)
+		return nil, exitcode.Wrap(exitcode.ConfigError, fmt.Errorf("init transformer: %w", err))
 	}
 	if len(content.Transformer) > 0 {
 		logger.Info("engine", "enabled %d built-in transformer(s)", len(content.Transformer))
@@ -427,7 +429,8 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 	schema := reader.Schema()
 	splits, err := reader.Plan(concurrency)
 	if err != nil {
-		return nil, fmt.Errorf("plan reader splits: %w", err)
+		e := fmt.Errorf("plan reader splits: %w", err)
+		return nil, exitcode.Wrap(exitcode.Classify(e, exitcode.PartitionError), e)
 	}
 
 	planRecords := make([]checkpoint.SplitRecord, len(splits))
@@ -444,7 +447,7 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 	store := checkpoint.NewStore(opts.StateDir, opts.JobID, opts.EnableCheckpoint)
 	pendingRecords, resumed, err := store.LoadOrInit(opts.JobID, opts.Resume, planRecords)
 	if err != nil {
-		return nil, err
+		return nil, exitcode.Wrap(exitcode.CheckpointError, err)
 	}
 
 	// If resuming a job whose CommitJob already succeeded, return idempotently
@@ -486,7 +489,7 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 
 	prepStart := time.Now()
 	if err := writer.Prepare(ctx, schema); err != nil {
-		return nil, fmt.Errorf("prepare writer %s: %w", content.Writer.Name, err)
+		return nil, wrapSchemaOrCause(fmt.Errorf("prepare writer %s: %w", content.Writer.Name, err), exitcode.TargetSchemaError)
 	}
 	logger.Info("writer", "%s writer prepared in %s", content.Writer.Name, time.Since(prepStart).Round(time.Millisecond))
 
@@ -602,7 +605,7 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 				logger.Debug("split", "finished split=%s rows=%d bytes=%d took=%s",
 					sp.ID, rows, bytes, time.Since(splitStart).Round(time.Millisecond))
 				if err := store.MarkCommitted(sp.ID, rows, bytes); err != nil {
-					setErr(fmt.Errorf("checkpoint split %s: %w", sp.ID, err))
+					setErr(exitcode.Wrap(exitcode.CheckpointError, fmt.Errorf("checkpoint split %s: %w", sp.ID, err)))
 					return
 				}
 				counters.completedSplits.Add(1)
@@ -618,14 +621,14 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 
 	if firstErr != nil {
 		logger.Error("engine", "job failed: %v", firstErr)
-		return nil, firstErr
+		return nil, exitcode.Wrap(exitcode.Classify(firstErr, exitcode.ExecutionError), firstErr)
 	}
 
 	rows := counters.totalRows.Load()
 	bytes := counters.totalBytes.Load()
 	if err := errTracker.checkFinalPercentage(rows); err != nil {
 		logger.Error("engine", "job failed: %v", err)
-		return nil, err
+		return nil, exitcode.Wrap(exitcode.DataError, err)
 	}
 
 	// Java's AbstractScheduler logs "The scheduler has completed all tasks"
@@ -635,11 +638,12 @@ func Run(ctx context.Context, cfg *config.JobConfig, opts Options) (*Stats, erro
 
 	commitStart := time.Now()
 	if err := writer.CommitJob(ctx, allSplitIDs); err != nil {
-		return nil, fmt.Errorf("commit job: %w", err)
+		e := fmt.Errorf("commit job: %w", err)
+		return nil, exitcode.Wrap(exitcode.Classify(e, exitcode.ExecutionError), e)
 	}
 	logger.Info("writer", "%s writer committed in %s", content.Writer.Name, time.Since(commitStart).Round(time.Millisecond))
 	if err := store.MarkJobCommitted(); err != nil {
-		return nil, fmt.Errorf("checkpoint commit job: %w", err)
+		return nil, exitcode.Wrap(exitcode.CheckpointError, fmt.Errorf("checkpoint commit job: %w", err))
 	}
 
 	end := time.Now()
@@ -767,4 +771,25 @@ func executeSplit(
 		return 0, 0, err
 	}
 	return rows, bytes, nil
+}
+
+func wrapSchemaOrCause(err error, schemaCode int) error {
+	if err == nil {
+		return nil
+	}
+	code := exitcode.Classify(err, exitcode.ExecutionError)
+	if code == exitcode.ExecutionError {
+		lower := strings.ToLower(err.Error())
+		if strings.Contains(lower, "does not exist") ||
+			strings.Contains(lower, "no such table") ||
+			strings.Contains(lower, "no such column") ||
+			strings.Contains(lower, "unknown column") ||
+			strings.Contains(lower, "table ") ||
+			strings.Contains(lower, "column ") ||
+			strings.Contains(lower, "schema") ||
+			strings.Contains(lower, "ddl") {
+			code = schemaCode
+		}
+	}
+	return exitcode.Wrap(code, err)
 }

@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/wgzhao/addax/internal/exitcode"
 	"github.com/wgzhao/addax/internal/server/store"
 )
 
@@ -29,14 +30,31 @@ type ClassifiedFailure struct {
 }
 
 // ClassifyFailure derives a deterministic fingerprint and taxonomy for Error
-// Center aggregation.
+// Center aggregation using text heuristics when no structured exit code is supplied.
 func ClassifyFailure(stage, errMsg, logTail string) ClassifiedFailure {
+	return ClassifyFailureWithExitCode(0, stage, errMsg, logTail)
+}
+
+// ClassifyFailureWithExitCode prefers the deterministic Addax exit code mapping
+// when a known specific exit code is provided, and falls back to keyword
+// inference for legacy workers or unclassified codes (0, 1, or unknown values).
+func ClassifyFailureWithExitCode(exitCode int, stage, errMsg, logTail string) ClassifiedFailure {
 	stage = strings.ToUpper(strings.TrimSpace(stage))
-	if stage == "" {
-		stage = inferFailureStage(errMsg, logTail)
-	}
+	mappedStage, mappedCategory, ok := failureTaxonomyFromExitCode(exitCode)
+
 	summary := extractFailureSummary(errMsg, logTail)
-	category := inferFailureCategory(summary, logTail)
+	var category string
+	if ok {
+		if stage == "" {
+			stage = mappedStage
+		}
+		category = mappedCategory
+	} else {
+		if stage == "" {
+			stage = inferFailureStage(errMsg, logTail)
+		}
+		category = inferFailureCategory(summary, logTail)
+	}
 	norm := normalizeForFingerprint(summary)
 
 	h := sha256.Sum256([]byte(stage + "|" + category + "|" + norm))
@@ -56,6 +74,38 @@ func ClassifyFailure(stage, errMsg, logTail string) ClassifiedFailure {
 		Fingerprint: fp,
 		Summary:     summary,
 		Detail:      detail,
+	}
+}
+
+func failureTaxonomyFromExitCode(code int) (stage, category string, ok bool) {
+	switch code {
+	case exitcode.CLIUsage:
+		return store.FailureStagePrepare, store.FailureCategoryContract, true
+	case exitcode.ConfigError, exitcode.PluginNotFound:
+		return store.FailureStageTemplate, store.FailureCategoryContract, true
+	case exitcode.SecretError:
+		return store.FailureStagePrepare, store.FailureCategoryAuth, true
+	case exitcode.AuthFailed:
+		return store.FailureStageExecution, store.FailureCategoryAuth, true
+	case exitcode.NetworkError:
+		return store.FailureStageExecution, store.FailureCategoryNetwork, true
+	case exitcode.Timeout:
+		return store.FailureStageExecution, store.FailureCategoryTimeout, true
+	case exitcode.SourceSchemaError:
+		return store.FailureStageSourceSchema, store.FailureCategorySchema, true
+	case exitcode.TargetSchemaError:
+		return store.FailureStageTargetSchema, store.FailureCategorySchema, true
+	case exitcode.PartitionError:
+		return store.FailureStagePartition, store.FailureCategoryRuntime, true
+	case exitcode.ExecutionError, exitcode.SystemResource, exitcode.ExternalProcError,
+		exitcode.InterruptedSIGINT, exitcode.InterruptedSIGTERM:
+		return store.FailureStageExecution, store.FailureCategoryRuntime, true
+	case exitcode.DataError:
+		return store.FailureStageExecution, store.FailureCategoryData, true
+	case exitcode.CheckpointError:
+		return store.FailureStageRecovery, store.FailureCategoryRuntime, true
+	default:
+		return "", "", false
 	}
 }
 
