@@ -279,6 +279,17 @@ export function TableListPage() {
     setRowSelection({});
   };
 
+  const handleQuery = () => {
+    const trimmed = keywordInput.trim();
+    if (trimmed === filters.q && pagination.pageIndex === 0) {
+      void refetch();
+      return;
+    }
+    // Mark cached pages stale without refetching the previous key so applyFilters issues one fresh request.
+    void qc.invalidateQueries({ queryKey: ['collections'], refetchType: 'none' });
+    applyFilters({ ...filters, q: trimmed });
+  };
+
   const resetFilters = () => {
     setKeywordInput('');
     applyFilters(defaultTableFilters());
@@ -1028,7 +1039,7 @@ export function TableListPage() {
               className="relative flex w-full items-center sm:w-64 lg:w-72 xl:w-80 2xl:w-96"
               onSubmit={e => {
                 e.preventDefault();
-                applyFilters({ ...filters, q: keywordInput.trim() });
+                handleQuery();
               }}
             >
               <Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -1144,7 +1155,7 @@ export function TableListPage() {
             <div className="ml-auto flex items-center gap-2">
               <Button
                 size="sm"
-                onClick={() => applyFilters({ ...filters, q: keywordInput.trim() })}
+                onClick={handleQuery}
               >
                 查询
               </Button>

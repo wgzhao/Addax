@@ -313,6 +313,7 @@ func (s *Scheduler) tryDispatchPending(ctx context.Context, ex *store.Execution)
 	mappings, _ := s.store.ListColumnMappings(ctx, col.ID)
 	partitions, _ := s.store.ListPartitionBindings(ctx, col.ID)
 	renderOpts := s.LookupIncrementalRenderOptions(ctx, col, dst, mappings, partitions, ex.TriggerType, bizDate, nil)
+	renderOpts.Templates = s.LoadJobTemplates(ctx)
 	jobCfg, defSnap, err := RenderCollectionJobWithOptions(col, src, dst, mappings, partitions, ex.TriggerType, rdc, s.calendar.NowInLocation(ctx, now), nil, renderOpts)
 	if err != nil {
 		ex.Status = workerproto.StatusFailed

@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -33,13 +34,65 @@ type CollectionRuntimeSnapshot struct {
 	IncrementalWarning    string                   `json:"incrementalWarning,omitempty"`
 }
 
+// JobTemplates carries optional user-editable templates loaded from sys_items
+// (dict 5000 for top-level job templates, dict 5001 for reader/writer modules).
+type JobTemplates struct {
+	R2HJob      string
+	R2RJob      string
+	RdbmsReader string
+	HdfsWriter  string
+	RdbmsWriter string
+	DorisWriter string
+}
+
 // RenderOptions carries optional runtime values resolved outside the pure
-// template renderer, such as target MAX values for __max__<col> filters.
+// template renderer, such as target MAX values for __max__<col> filters and
+// editable dict 5000/5001 job templates.
 type RenderOptions struct {
 	MaxValue           any
 	HasMaxValue        bool
 	MaxValueFallback   bool
 	IncrementalWarning string
+	Templates          *JobTemplates
+}
+
+// LoadJobTemplates reads dict 5000 (job) and dict 5001 (reader/writer module)
+// templates from the backing store so changes saved in Settings take effect on
+// subsequent renders without restarting the server.
+func (s *Scheduler) LoadJobTemplates(ctx context.Context) *JobTemplates {
+	if s == nil || s.store == nil {
+		return nil
+	}
+	tpl := &JobTemplates{}
+	if items, err := s.store.ListSysItems(ctx, store.DictCodeJobTemplate); err == nil {
+		for _, it := range items {
+			switch it.ItemKey {
+			case "R2H":
+				tpl.R2HJob = it.ItemValue
+			case "R2R":
+				tpl.R2RJob = it.ItemValue
+			}
+		}
+	} else if s.logger != nil {
+		s.logger.Printf("WARN: load job templates (dict %d) failed: %v", store.DictCodeJobTemplate, err)
+	}
+	if items, err := s.store.ListSysItems(ctx, store.DictCodePluginMod); err == nil {
+		for _, it := range items {
+			switch it.ItemKey {
+			case "rR":
+				tpl.RdbmsReader = it.ItemValue
+			case "wH":
+				tpl.HdfsWriter = it.ItemValue
+			case "wR":
+				tpl.RdbmsWriter = it.ItemValue
+			case "wD":
+				tpl.DorisWriter = it.ItemValue
+			}
+		}
+	} else if s.logger != nil {
+		s.logger.Printf("WARN: load module templates (dict %d) failed: %v", store.DictCodePluginMod, err)
+	}
+	return tpl
 }
 
 // SourceSummary captures non-secret endpoint metadata for execution snapshots.
@@ -252,7 +305,13 @@ func RenderCollectionJobWithOptions(
 		}
 	}
 
-	readerParam := cloneJSONMap(src.Config)
+	readerParam := map[string]any{}
+	if opts.Templates != nil && isRDBMSReader(src.Plugin) && strings.TrimSpace(opts.Templates.RdbmsReader) != "" {
+		if err := applyModuleTemplate(readerParam, opts.Templates.RdbmsReader); err != nil {
+			return nil, nil, fmt.Errorf("apply reader template rR: %w", err)
+		}
+	}
+	mergeJSONMap(readerParam, src.Config)
 	if isElasticsearchPlugin(src.Plugin) {
 		normalizeESReaderParam(readerParam)
 	}
@@ -325,7 +384,13 @@ func RenderCollectionJobWithOptions(
 	writerParam := map[string]any{"print": true}
 	if dst != nil {
 		writerPlugin = dst.Plugin
-		writerParam = cloneJSONMap(dst.Config)
+		writerParam = map[string]any{}
+		if opts.Templates != nil {
+			if err := applyWriterModuleTemplate(writerParam, dst.Plugin, dst.TargetFamily, opts.Templates); err != nil {
+				return nil, nil, err
+			}
+		}
+		mergeJSONMap(writerParam, dst.Config)
 		applyOverrides(writerParam, col.WriterOverrides)
 
 		targetTable := strings.TrimSpace(expandVars(col.TargetTable, vars))
@@ -408,6 +473,20 @@ func RenderCollectionJobWithOptions(
 	}
 
 	setting := map[string]any{}
+	if opts.Templates != nil && dst != nil {
+		jobTmpl := opts.Templates.R2RJob
+		defaultTmpl := store.DefaultRdbms2RdbmsJobTemplate
+		if isHDFSWriter(dst.Plugin, dst.TargetFamily) {
+			jobTmpl = opts.Templates.R2HJob
+			defaultTmpl = store.DefaultRdbms2HdfsJobTemplate
+		}
+		// Skip the untouched built-in seed so speed.byte=-1 does not shadow core.json rate limits.
+		if trimmed := strings.TrimSpace(jobTmpl); trimmed != "" && trimmed != strings.TrimSpace(defaultTmpl) {
+			if err := applyJobTemplateSettings(setting, trimmed); err != nil {
+				return nil, nil, fmt.Errorf("apply job template settings: %w", err)
+			}
+		}
+	}
 	if col.Parallelism > 0 {
 		setting["parallelism"] = col.Parallelism
 	}
@@ -726,6 +805,210 @@ func cloneJSONMap(raw json.RawMessage) map[string]any {
 	}
 	_ = json.Unmarshal(raw, &out)
 	return out
+}
+
+func mergeJSONMap(dst map[string]any, raw json.RawMessage) {
+	if len(raw) == 0 {
+		return
+	}
+	src := map[string]any{}
+	if err := json.Unmarshal(raw, &src); err != nil {
+		return
+	}
+	for k, v := range src {
+		dst[k] = v
+	}
+}
+
+const templateSlotPrefix = "__ADDAX_SLOT_"
+
+// MaskTemplatePlaceholders replaces unquoted ${...} placeholders with quoted
+// sentinel strings so templates with tokens like [${column}] or ${fetchSize}
+// remain valid JSON for validation and structured merging.
+func MaskTemplatePlaceholders(text string) string {
+	var out strings.Builder
+	inString := false
+	slot := 0
+	for i := 0; i < len(text); {
+		c := text[i]
+		if inString {
+			if c == '\\' && i+1 < len(text) {
+				out.WriteByte(c)
+				out.WriteByte(text[i+1])
+				i += 2
+				continue
+			}
+			if c == '"' {
+				inString = false
+			}
+			out.WriteByte(c)
+			i++
+			continue
+		}
+		if c == '"' {
+			inString = true
+			out.WriteByte(c)
+			i++
+			continue
+		}
+		if c == '$' && i+1 < len(text) && text[i+1] == '{' {
+			if end := strings.IndexByte(text[i+2:], '}'); end >= 0 {
+				fmt.Fprintf(&out, `"%s%d__"`, templateSlotPrefix, slot)
+				slot++
+				i += 2 + end + 1
+				continue
+			}
+		}
+		out.WriteByte(c)
+		i++
+	}
+	return out.String()
+}
+
+func isTemplatePlaceholderValue(v any) bool {
+	switch val := v.(type) {
+	case string:
+		return strings.Contains(val, templateSlotPrefix) || strings.Contains(val, "${")
+	case []any:
+		for _, item := range val {
+			if isTemplatePlaceholderValue(item) {
+				return true
+			}
+		}
+	case map[string]any:
+		for _, item := range val {
+			if isTemplatePlaceholderValue(item) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func applyModuleTemplate(dst map[string]any, rawTmpl string) error {
+	trimmed := strings.TrimSpace(rawTmpl)
+	if trimmed == "" {
+		return nil
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(MaskTemplatePlaceholders(trimmed)), &doc); err != nil {
+		return err
+	}
+	param, ok := doc["parameter"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	for k, v := range param {
+		// connection is always supplied by datasource config plus collection table refs.
+		if strings.EqualFold(k, "connection") {
+			continue
+		}
+		if isTemplatePlaceholderValue(v) {
+			continue
+		}
+		dst[k] = v
+	}
+	return nil
+}
+
+func applyJobTemplateSettings(dst map[string]any, rawTmpl string) error {
+	trimmed := strings.TrimSpace(rawTmpl)
+	if trimmed == "" {
+		return nil
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(MaskTemplatePlaceholders(trimmed)), &doc); err != nil {
+		return err
+	}
+	jobObj, ok := doc["job"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	settings, ok := jobObj["setting"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	for k, v := range settings {
+		if isTemplatePlaceholderValue(v) {
+			continue
+		}
+		dst[k] = v
+	}
+	return nil
+}
+
+func applyWriterModuleTemplate(dst map[string]any, plugin, targetFamily string, tpl *JobTemplates) error {
+	if tpl == nil {
+		return nil
+	}
+	switch {
+	case isHDFSWriter(plugin, targetFamily):
+		raw := strings.TrimSpace(tpl.HdfsWriter)
+		// Skip the untouched built-in wH seed because it hardcodes fileName="addax"
+		// and hdfsSitePath, which would override per-table defaults when unset in dst.Config.
+		if raw == "" || raw == strings.TrimSpace(store.DefaultHdfsWriterTemplate) {
+			return nil
+		}
+		if err := applyModuleTemplate(dst, raw); err != nil {
+			return fmt.Errorf("apply writer template wH: %w", err)
+		}
+	case isDorisWriter(plugin):
+		if strings.TrimSpace(tpl.DorisWriter) == "" {
+			return nil
+		}
+		if err := applyModuleTemplate(dst, tpl.DorisWriter); err != nil {
+			return fmt.Errorf("apply writer template wD: %w", err)
+		}
+	case isRDBMSWriter(plugin, targetFamily):
+		if strings.TrimSpace(tpl.RdbmsWriter) == "" {
+			return nil
+		}
+		if err := applyModuleTemplate(dst, tpl.RdbmsWriter); err != nil {
+			return fmt.Errorf("apply writer template wR: %w", err)
+		}
+	}
+	return nil
+}
+
+func isDorisWriter(plugin string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(plugin)), "doris")
+}
+
+func isNonRDBMSPlugin(plugin string) bool {
+	p := strings.ToLower(strings.TrimSpace(plugin))
+	return p == "" ||
+		isMongoPlugin(p) ||
+		isElasticsearchPlugin(p) ||
+		strings.Contains(p, "hdfs") ||
+		strings.Contains(p, "hive") ||
+		strings.Contains(p, "stream") ||
+		strings.Contains(p, "txtfile") ||
+		strings.Contains(p, "csv") ||
+		strings.Contains(p, "http") ||
+		strings.Contains(p, "ftp") ||
+		strings.Contains(p, "oss") ||
+		strings.Contains(p, "s3") ||
+		strings.Contains(p, "kafka") ||
+		strings.Contains(p, "excel") ||
+		strings.Contains(p, "json") ||
+		strings.Contains(p, "influx") ||
+		strings.Contains(p, "iotdb") ||
+		strings.Contains(p, "tdengine") ||
+		strings.Contains(p, "bigquery") ||
+		strings.Contains(p, "redis") ||
+		strings.Contains(p, "hbase") ||
+		strings.Contains(p, "kudu") ||
+		strings.Contains(p, "cassandra") ||
+		strings.Contains(p, "neo4j") ||
+		strings.Contains(p, "ldap")
+}
+
+func isRDBMSReader(plugin string) bool {
+	return !isNonRDBMSPlugin(plugin)
+}
+
+func isRDBMSWriter(plugin, targetFamily string) bool {
+	return !isHDFSWriter(plugin, targetFamily) && !isDorisWriter(plugin) && !isNonRDBMSPlugin(plugin)
 }
 
 func applyOverrides(dst map[string]any, raw json.RawMessage) {

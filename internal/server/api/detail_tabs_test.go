@@ -313,3 +313,79 @@ func TestCollectionRuntimeDefaultsAndOverrides(t *testing.T) {
 		t.Fatalf("cleared parallelism = %v, want 0", col["parallelism"])
 	}
 }
+
+func TestDict5001WRTemplateReflectedInPreviewAndAddaxJob(t *testing.T) {
+	env := newDetailTestEnv(t)
+	ctx := context.Background()
+
+	// Point the collection at an RDBMS writer target.
+	dst := &store.DataSource{
+		ID:           "ds-target-rdbms",
+		Name:         "pg-target",
+		Plugin:       "postgresqlwriter",
+		Kind:         "writer",
+		TargetFamily: store.TargetFamilyRDBMS,
+		Enabled:      true,
+		Config:       json.RawMessage(`{"username":"rw","password":"secret","connection":[{"jdbcUrl":"jdbc:postgresql://localhost/dw"}]}`),
+	}
+	if err := env.st.CreateDataSource(ctx, dst); err != nil {
+		t.Fatalf("CreateDataSource: %v", err)
+	}
+	existing, err := env.st.GetCollection(ctx, env.colID)
+	if err != nil {
+		t.Fatalf("GetCollection: %v", err)
+	}
+	rdbmsCol := &store.Collection{
+		ID:           "col-rdbms-wr-test",
+		Name:         "orders-rdbms",
+		SourceID:     existing.SourceID,
+		SourceSchema: existing.SourceSchema,
+		SourceTable:  existing.SourceTable,
+		TargetID:     dst.ID,
+		TargetSchema: "public",
+		TargetTable:  "orders",
+		WriteMode:    "overwrite",
+		SchemaMode:   store.SchemaModeManaged,
+	}
+	if err := env.st.CreateCollection(ctx, rdbmsCol); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	// Update dict 5001 wR with preSql.
+	updatedWR := `{
+  "name": "${name}",
+  "parameter": {
+    "username": "${username}",
+    "password": "${password}",
+    "column": [${column}],
+    "writeMode": "${writeMode}",
+    "batchSize": 1024,
+    "preSql": ["truncate table @table"],
+    "postSql": [],
+    "connection": {
+      "table": ["${table}"],
+      "jdbcUrl": "${jdbcUrl}"
+    }
+  }
+}`
+	rec := doJSON(t, env.srv, "PUT", "/api/v1/dicts/5001/items/wR", map[string]any{
+		"itemValue": updatedWR,
+		"remark":    "test preSql",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update dict 5001 wR: %d %s", rec.Code, rec.Body.String())
+	}
+
+	for _, endpoint := range []string{
+		"/api/v1/collections/" + rdbmsCol.ID + "/job-preview?bizDate=2027-01-01",
+		"/api/v1/collections/" + rdbmsCol.ID + "/addax-job",
+	} {
+		rec = doJSON(t, env.srv, "GET", endpoint, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: %d %s", endpoint, rec.Code, rec.Body.String())
+		}
+		if !bytes.Contains(rec.Body.Bytes(), []byte("truncate table @table")) {
+			t.Fatalf("GET %s missing preSql from dict 5001 wR: %s", endpoint, rec.Body.String())
+		}
+	}
+}
