@@ -155,32 +155,36 @@ export function FailuresTab({ collectionId }: FailuresTabProps) {
             <CardTitle className="text-sm">失败记录</CardTitle>
             <span className="text-xs text-muted-foreground">共 {total} 条</span>
             <div className="ml-auto flex flex-wrap items-center gap-2">
-              <NativeSelect
-                className="h-8 w-36 text-xs"
-                value={stage}
-                onChange={e => {
-                  setPage(0);
-                  setStage(e.target.value);
-                }}
-              >
-                <option value="">全部阶段</option>
-                {stageOptions.map(s => (
-                  <option key={s} value={s}>{STAGE_LABELS[s] || s}</option>
-                ))}
-              </NativeSelect>
-              <NativeSelect
-                className="h-8 w-36 text-xs"
-                value={category}
-                onChange={e => {
-                  setPage(0);
-                  setCategory(e.target.value);
-                }}
-              >
-                <option value="">全部类别</option>
-                {categoryOptions.map(c => (
-                  <option key={c} value={c}>{CATEGORY_LABELS[c] || c}</option>
-                ))}
-              </NativeSelect>
+              <div className="w-36 shrink-0">
+                <NativeSelect
+                  className="h-8 text-xs"
+                  value={stage}
+                  onChange={e => {
+                    setPage(0);
+                    setStage(e.target.value);
+                  }}
+                >
+                  <option value="">全部阶段</option>
+                  {stageOptions.map(s => (
+                    <option key={s} value={s}>{STAGE_LABELS[s] || s}</option>
+                  ))}
+                </NativeSelect>
+              </div>
+              <div className="w-36 shrink-0">
+                <NativeSelect
+                  className="h-8 text-xs"
+                  value={category}
+                  onChange={e => {
+                    setPage(0);
+                    setCategory(e.target.value);
+                  }}
+                >
+                  <option value="">全部类别</option>
+                  {categoryOptions.map(c => (
+                    <option key={c} value={c}>{CATEGORY_LABELS[c] || c}</option>
+                  ))}
+                </NativeSelect>
+              </div>
               <Button variant="ghost" size="sm" onClick={() => void load(page)} disabled={loading}>
                 <RefreshCw className={loading ? 'animate-spin' : ''} />刷新
               </Button>

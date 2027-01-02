@@ -422,51 +422,57 @@ export function InsightsPage() {
             </div>
           )}
 
-          <NativeSelect
-            className="h-8 w-40 text-xs"
-            value={sourceId}
-            onChange={e => {
-              setSourceId(e.target.value);
-              setPage(1);
-            }}
-          >
-            <option value="">全部采集源</option>
-            {sortedSources.map(ds => (
-              <option key={ds.id} value={ds.id}>
-                {ds.name}
-              </option>
-            ))}
-          </NativeSelect>
+          <div className="w-40 shrink-0">
+            <NativeSelect
+              className="h-8 text-xs"
+              value={sourceId}
+              onChange={e => {
+                setSourceId(e.target.value);
+                setPage(1);
+              }}
+            >
+              <option value="">全部采集源</option>
+              {sortedSources.map(ds => (
+                <option key={ds.id} value={ds.id}>
+                  {ds.name}
+                </option>
+              ))}
+            </NativeSelect>
+          </div>
 
-          <NativeSelect
-            className="h-8 w-40 text-xs"
-            value={targetId}
-            onChange={e => {
-              setTargetId(e.target.value);
-              setPage(1);
-            }}
-          >
-            <option value="">全部目标端</option>
-            {sortedTargets.map(ds => (
-              <option key={ds.id} value={ds.id}>
-                {ds.name}
-              </option>
-            ))}
-          </NativeSelect>
+          <div className="w-40 shrink-0">
+            <NativeSelect
+              className="h-8 text-xs"
+              value={targetId}
+              onChange={e => {
+                setTargetId(e.target.value);
+                setPage(1);
+              }}
+            >
+              <option value="">全部目标端</option>
+              {sortedTargets.map(ds => (
+                <option key={ds.id} value={ds.id}>
+                  {ds.name}
+                </option>
+              ))}
+            </NativeSelect>
+          </div>
 
-          <NativeSelect
-            className="h-8 w-28 text-xs"
-            value={calendar}
-            onChange={e => {
-              setCalendar(e.target.value);
-              setPage(1);
-            }}
-          >
-            <option value="">全部日历</option>
-            <option value="NATURAL_DAY">自然日</option>
-            <option value="WORK_DAY">工作日</option>
-            <option value="TRADE_DAY">交易日</option>
-          </NativeSelect>
+          <div className="w-28 shrink-0">
+            <NativeSelect
+              className="h-8 text-xs"
+              value={calendar}
+              onChange={e => {
+                setCalendar(e.target.value);
+                setPage(1);
+              }}
+            >
+              <option value="">全部日历</option>
+              <option value="NATURAL_DAY">自然日</option>
+              <option value="WORK_DAY">工作日</option>
+              <option value="TRADE_DAY">交易日</option>
+            </NativeSelect>
+          </div>
 
           <Input
             type="number"

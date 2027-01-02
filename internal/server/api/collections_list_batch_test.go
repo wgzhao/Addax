@@ -58,6 +58,12 @@ func TestCollectionListAdvancedFiltersAndSort(t *testing.T) {
 	seedCol("c2", "src-a", "dst-2", "dwd_fin", "ledger", "append", "EXTERNAL", "E", false, 0, "e2", 180, baseTime+86_400_000)
 	seedCol("c3", "src-b", "dst-1", "ods_app", "users", "insert", "MANAGED", "N", true, 0, "", 0, baseTime+2*86_400_000)
 	seedCol("c4", "src-a", "dst-1", "ods_app", "old_tbl", "overwrite", "MANAGED", "Y", false, baseTime, "e4", 120, baseTime)
+	if err := st.ReplacePartitionBindings(ctx, "c1", []store.PartitionBinding{
+		{CollectionID: "c1", OrdinalNo: 1, PartitionName: "logdate", PartitionType: "string", ValueType: store.PartitionValueBizDate, DateFormat: "yyyyMMdd", UpdatedAt: baseTime},
+		{CollectionID: "c1", OrdinalNo: 2, PartitionName: "logregion", PartitionType: "string", ValueType: store.PartitionValueConstant, ConstantValue: "cn", UpdatedAt: baseTime},
+	}); err != nil {
+		t.Fatalf("seed partition bindings: %v", err)
+	}
 
 	listIDs := func(qs string) []string {
 		t.Helper()
@@ -93,6 +99,36 @@ func TestCollectionListAdvancedFiltersAndSort(t *testing.T) {
 	// Keyword matches target name ("doris").
 	if got := listIDs("?q=doris"); len(got) != 1 || got[0] != "c2" {
 		t.Fatalf("target name search want [c2], got %v", got)
+	}
+	// Keyword matches qualified target_schema.target_table (case-insensitive).
+	if got := listIDs("?q=DWD_FIN.LEDGER"); len(got) != 1 || got[0] != "c2" {
+		t.Fatalf("qualified target search want [c2], got %v", got)
+	}
+	// Keyword matches qualified source_schema.source_table with escaped '%'.
+	if got := listIDs("?q=public.orders_100%25"); len(got) != 1 || got[0] != "c1" {
+		t.Fatalf("qualified source search want [c1], got %v", got)
+	}
+	// Keyword matches target endpoint ID.
+	if got := listIDs("?q=dst-2"); len(got) != 1 || got[0] != "c2" {
+		t.Fatalf("target id search want [c2], got %v", got)
+	}
+	// Keyword matching multiple partition bindings on c1 returns c1 exactly once (both unpaged and paged total).
+	if got := listIDs("?q=log"); len(got) != 1 || got[0] != "c1" {
+		t.Fatalf("partition binding search want [c1] once, got %v", got)
+	}
+	if rec := doJSON(t, srv, "GET", "/api/v1/collections?q=log&page=0&pageSize=10", nil); rec.Code != http.StatusOK {
+		t.Fatalf("paged partition search -> %d %s", rec.Code, rec.Body.String())
+	} else {
+		var out struct {
+			Collections []store.Collection `json:"collections"`
+			Total       int64              `json:"total"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode paged partition search: %v", err)
+		}
+		if len(out.Collections) != 1 || out.Total != 1 || out.Collections[0].ID != "c1" {
+			t.Fatalf("paged partition search want len=1 total=1 [c1], got len=%d total=%d %+v", len(out.Collections), out.Total, out.Collections)
+		}
 	}
 	// Multi-status mixing paused ('X') and failed ('E').
 	if got := listIDs("?statuses=E,X&sortField=id&sortOrder=asc"); len(got) != 2 || got[0] != "c2" || got[1] != "c3" {
@@ -452,5 +488,64 @@ func TestBatchRunAsyncEnqueueDedupAndAuth(t *testing.T) {
 	}
 	if res.Submitted != 0 || res.Skipped != 1 {
 		t.Fatalf("expected duplicate pending submission skipped, got %+v", res)
+	}
+}
+
+func TestCollectionKeywordSearchEmptySchema(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "empty-schema.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	sched := scheduler.New(st, "", nil)
+	defer sched.Close()
+	srv := NewServer(st, sched, Options{Version: "test"})
+
+	_ = st.CreateDataSource(ctx, &store.DataSource{ID: "src-1", Name: "src-1", Plugin: "mysqlreader", Kind: "reader", Config: json.RawMessage(`{}`), Enabled: true, CreatedAt: 1, UpdatedAt: 1})
+	if err := st.CreateCollection(ctx, &store.Collection{
+		ID: "c-noschema", Name: "noschema", SourceID: "src-1", SourceSchema: "", SourceTable: "all_datatypes_test",
+		TargetID: "", TargetSchema: "", TargetTable: "all_datatypes_test",
+		CollectionStatus: "N", CreatedAt: 1, UpdatedAt: 1,
+	}); err != nil {
+		t.Fatalf("seed c-noschema: %v", err)
+	}
+	if err := st.CreateCollection(ctx, &store.Collection{
+		ID: "c-withschema", Name: "withschema", SourceID: "src-1", SourceSchema: "odswg", SourceTable: "all_datatypes_test",
+		TargetID: "", TargetSchema: "odswg", TargetTable: "all_datatypes_test",
+		CollectionStatus: "N", CreatedAt: 2, UpdatedAt: 2,
+	}); err != nil {
+		t.Fatalf("seed c-withschema: %v", err)
+	}
+
+	searchIDs := func(q string) []string {
+		t.Helper()
+		rec := doJSON(t, srv, "GET", "/api/v1/collections?q="+q, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET q=%s -> %d %s", q, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Collections []store.Collection `json:"collections"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		ids := make([]string, len(out.Collections))
+		for i, c := range out.Collections {
+			ids[i] = c.ID
+		}
+		return ids
+	}
+
+	if got := searchIDs("odswg.all_datatypes_test"); len(got) != 1 || got[0] != "c-withschema" {
+		t.Fatalf("want [c-withschema], got %v", got)
+	}
+	// Leading dot matches "odswg.all_datatypes_test" as a substring, not the empty-schema row.
+	if got := searchIDs(".all_datatypes_test"); len(got) != 1 || got[0] != "c-withschema" {
+		t.Fatalf("want [c-withschema] for leading dot, got %v", got)
+	}
+	if got := searchIDs("all_datatypes_test"); len(got) != 2 {
+		t.Fatalf("want both collections matching table name, got %v", got)
 	}
 }
