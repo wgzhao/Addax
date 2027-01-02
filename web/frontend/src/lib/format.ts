@@ -113,6 +113,46 @@ export function parseLabelsList(items: string[]): Record<string, string> {
   return out;
 }
 
+export interface WorkerLabelAnalysis<T> {
+  availableLabels: string[];
+  missingLabels: string[];
+  matchedWorkers: T[];
+}
+
+export function analyzeWorkerLabels<T extends { labels?: Record<string, string> | null }>(
+  workers: T[],
+  selected: string[]
+): WorkerLabelAnalysis<T> {
+  const availableSet = new Set<string>();
+  for (const w of workers) {
+    for (const [k, v] of Object.entries(w.labels || {})) {
+      const key = k.trim();
+      if (key) availableSet.add(`${key}=${v}`);
+    }
+  }
+  const availableLabels = Array.from(availableSet).sort();
+
+  const entries = Object.entries(parseLabelsList(selected));
+  const missingLabels = entries
+    .map(([k, v]) => `${k}=${v}`)
+    .filter(lbl => !availableSet.has(lbl))
+    .sort();
+
+  const matchedWorkers =
+    entries.length === 0
+      ? workers
+      : workers.filter(w =>
+          entries.every(
+            ([k, v]) =>
+              Boolean(w.labels) &&
+              Object.prototype.hasOwnProperty.call(w.labels, k) &&
+              String(w.labels![k]) === v
+          )
+        );
+
+  return { availableLabels, missingLabels, matchedWorkers };
+}
+
 export function prettyJSON(value: unknown): string {
   if (value == null) return '{}';
   if (typeof value === 'string') return value;

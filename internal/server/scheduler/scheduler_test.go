@@ -251,3 +251,47 @@ func TestServerRestartReconciliation(t *testing.T) {
 		t.Fatalf("expected replayed tail log 'after-restart', got %q", combined.String())
 	}
 }
+
+func TestSelectWorkerLabelErrorMessages(t *testing.T) {
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "labels.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	sched := New(st, "", log.New(io.Discard, "", 0))
+	defer sched.Close()
+
+	if _, err := sched.selectWorker(map[string]string{"zone": "a"}, true); err == nil || !strings.Contains(err.Error(), "no connected workers") {
+		t.Fatalf("expected no connected workers error, got %v", err)
+	}
+
+	sched.mu.Lock()
+	sched.workers["w1"] = &workerConn{
+		info: WorkerInfo{
+			WorkerID:    "w1",
+			Labels:      map[string]string{"zone": "b", "env": "prod"},
+			MaxSlots:    1,
+			ActiveSlots: 1,
+		},
+	}
+	sched.mu.Unlock()
+	defer func() {
+		sched.mu.Lock()
+		delete(sched.workers, "w1")
+		sched.mu.Unlock()
+	}()
+
+	_, err = sched.selectWorker(map[string]string{"zone": "a", "env": "prod"}, true)
+	if err == nil || err.Error() != "no available worker matching labels env=prod, zone=a" {
+		t.Fatalf("expected deterministic missing-label error, got %v", err)
+	}
+
+	_, err = sched.selectWorker(map[string]string{"zone": "b"}, true)
+	if err == nil || err.Error() != "all workers matching labels zone=b are currently at full capacity" {
+		t.Fatalf("expected matching-but-full error, got %v", err)
+	}
+	if !isRetryableDispatchError(err) {
+		t.Fatalf("expected full-capacity error to remain retryable: %v", err)
+	}
+}

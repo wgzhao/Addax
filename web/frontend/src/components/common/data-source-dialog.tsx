@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Eye, EyeOff, Loader2, PlugZap } from 'lucide-react';
+import { AlertTriangle, Eye, EyeOff, Loader2, PlugZap, Plus, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -17,7 +17,7 @@ import { Label } from '@/components/ui/label';
 import { NativeSelect } from '@/components/ui/native-select';
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
-import { labelsToList, parseLabelsList, prettyJSON } from '@/lib/format';
+import { analyzeWorkerLabels, labelsToList, parseLabelsList, prettyJSON } from '@/lib/format';
 import {
   detectJdbcPlugin,
   extractEsEndpoints,
@@ -56,6 +56,9 @@ export function DataSourceDialog({
   const [jsonError, setJsonError] = useState('');
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [workers, setWorkers] = useState<WorkerInfo[]>([]);
+  const [workersLoading, setWorkersLoading] = useState(false);
+  const [workersError, setWorkersError] = useState(false);
+  const [customLabelInput, setCustomLabelInput] = useState('');
 
   const [name, setName] = useState('');
   const [scheduleCron, setScheduleCron] = useState('');
@@ -204,7 +207,27 @@ export function DataSourceDialog({
       setRawJsonText('{}');
     }
 
-    systemService.workers().then(setWorkers).catch(() => setWorkers([]));
+    setCustomLabelInput('');
+    let cancelled = false;
+    setWorkersLoading(true);
+    setWorkersError(false);
+    systemService
+      .workers()
+      .then(list => {
+        if (!cancelled) setWorkers(list);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setWorkers([]);
+          setWorkersError(true);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setWorkersLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [open, item, kind]);
 
   const pluginOptions = useMemo(
@@ -230,24 +253,26 @@ export function DataSourceDialog({
 
   const effectivePlugin = connectionType === 'CUSTOM' ? customPlugin.trim() : detected?.plugin || '';
 
-  const availableLabels = useMemo(() => {
-    const set = new Set<string>();
-    for (const w of workers) {
-      for (const [k, v] of Object.entries(w.labels || {})) {
-        set.add(`${k}=${v}`);
-      }
-    }
-    return Array.from(set).sort();
-  }, [workers]);
-
-  const matchedWorkers = useMemo(() => {
-    const entries = Object.entries(parseLabelsList(selectedLabels));
-    if (entries.length === 0) return workers;
-    return workers.filter(w => entries.every(([k, v]) => w.labels && String(w.labels[k]) === v));
-  }, [workers, selectedLabels]);
+  const { availableLabels, missingLabels, matchedWorkers } = useMemo(
+    () => analyzeWorkerLabels(workers, selectedLabels),
+    [workers, selectedLabels]
+  );
 
   const toggleLabel = (lbl: string) => {
     setSelectedLabels(prev => (prev.includes(lbl) ? prev.filter(x => x !== lbl) : [...prev, lbl]));
+  };
+
+  const addCustomLabel = () => {
+    const trimmed = customLabelInput.trim();
+    if (!trimmed) return;
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0 || !trimmed.slice(0, eq).trim()) {
+      toast.warning('标签格式应为 key=value，例如 zone=finance');
+      return;
+    }
+    const normalized = `${trimmed.slice(0, eq).trim()}=${trimmed.slice(eq + 1).trim()}`;
+    setSelectedLabels(prev => (prev.includes(normalized) ? prev : [...prev, normalized]));
+    setCustomLabelInput('');
   };
 
   const buildStructuredConfig = (): Record<string, any> | null => {
@@ -828,41 +853,115 @@ export function DataSourceDialog({
             <div className="border-t border-border" />
 
             {/* Worker Labels */}
-            <section className="space-y-2">
-              <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                Worker 调度路由（可选）
-              </h4>
-              <div className="flex flex-wrap gap-1.5">
-                {availableLabels.length === 0 ? (
-                  <span className="text-xs text-muted-foreground">当前在线 Worker 未声明标签</span>
-                ) : (
-                  availableLabels.map(lbl => {
-                    const active = selectedLabels.includes(lbl);
-                    return (
-                      <button
-                        key={lbl}
-                        type="button"
-                        onClick={() => toggleLabel(lbl)}
-                        className={`cursor-pointer rounded-md border px-2 py-1 font-mono text-xs transition-colors ${
-                          active
-                            ? 'border-primary bg-primary/12 text-primary'
-                            : 'border-border bg-card text-muted-foreground hover:bg-accent hover:text-foreground'
-                        }`}
-                      >
-                        {lbl}
-                      </button>
-                    );
-                  })
+            <section className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                  Worker 调度路由（可选）
+                </h4>
+                {selectedLabels.length > 0 && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-auto px-2 py-0.5 text-xs text-muted-foreground hover:text-foreground"
+                    onClick={() => setSelectedLabels([])}
+                  >
+                    清空标签
+                  </Button>
                 )}
               </div>
-              <p className={`text-xs ${matchedWorkers.length > 0 ? 'text-muted-foreground' : 'text-warning'}`}>
-                {workers.length === 0
-                  ? '当前无在线 Worker'
-                  : selectedLabels.length === 0
-                    ? `未限制标签：可匹配全部 ${workers.length} 个在线 Worker（${workers.map(w => w.workerId).join(', ')}）`
-                    : matchedWorkers.length > 0
-                      ? `匹配 ${matchedWorkers.length} 个在线 Worker：${matchedWorkers.map(w => w.workerId).join(', ')}`
-                      : '警告：没有在线 Worker 同时满足所选标签'}
+
+              <div className="flex flex-wrap gap-1.5">
+                {availableLabels.map(lbl => {
+                  const active = selectedLabels.includes(lbl);
+                  return (
+                    <button
+                      key={lbl}
+                      type="button"
+                      onClick={() => toggleLabel(lbl)}
+                      className={`cursor-pointer rounded-md border px-2 py-1 font-mono text-xs transition-colors ${
+                        active
+                          ? 'border-primary bg-primary/12 text-primary'
+                          : 'border-border bg-card text-muted-foreground hover:bg-accent hover:text-foreground'
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  );
+                })}
+                {missingLabels.map(lbl => (
+                  <button
+                    key={lbl}
+                    type="button"
+                    onClick={() => toggleLabel(lbl)}
+                    title={
+                      workersLoading || workersError
+                        ? '点击移除该标签'
+                        : '当前没有在线 Worker 声明此标签，点击移除'
+                    }
+                    className={`inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-1 font-mono text-xs transition-colors ${
+                      workersLoading || workersError
+                        ? 'border-primary bg-primary/12 text-primary hover:bg-primary/20'
+                        : 'border-warning bg-warning/10 text-warning hover:bg-warning/20'
+                    }`}
+                  >
+                    {!workersLoading && !workersError && <AlertTriangle className="size-3 shrink-0" />}
+                    <span>{lbl}</span>
+                    <X className="size-3 shrink-0" />
+                  </button>
+                ))}
+                {availableLabels.length === 0 && missingLabels.length === 0 && (
+                  <span className="text-xs text-muted-foreground">
+                    {workersLoading
+                      ? '正在加载在线 Worker 标签…'
+                      : workersError
+                        ? 'Worker 标签加载失败'
+                        : '当前在线 Worker 未声明标签'}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <Input
+                  className="h-8 max-w-xs font-mono text-xs"
+                  value={customLabelInput}
+                  onChange={e => setCustomLabelInput(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      addCustomLabel();
+                    }
+                  }}
+                  placeholder="手动添加标签，如 zone=finance"
+                />
+                <Button type="button" variant="outline" size="sm" onClick={addCustomLabel}>
+                  <Plus />
+                  添加
+                </Button>
+              </div>
+
+              <p
+                className={`text-xs ${
+                  workersLoading || workersError || selectedLabels.length === 0 || matchedWorkers.length > 0
+                    ? 'text-muted-foreground'
+                    : 'text-warning'
+                }`}
+              >
+                {workersLoading
+                  ? '正在检查在线 Worker 匹配情况…'
+                  : workersError
+                    ? '无法获取在线 Worker 列表，已保存的标签仍可点击移除'
+                    : workers.length === 0
+                      ? selectedLabels.length > 0
+                        ? `当前无在线 Worker；已选标签 ${selectedLabels.join('、')} 可点击移除或清空`
+                        : '当前无在线 Worker'
+                      : selectedLabels.length === 0
+                        ? `未限制标签：可匹配全部 ${workers.length} 个在线 Worker（${workers.map(w => w.workerId).join(', ')}）`
+                        : matchedWorkers.length > 0
+                          ? `匹配 ${matchedWorkers.length} 个在线 Worker：${matchedWorkers.map(w => w.workerId).join(', ')}`
+                          : missingLabels.length > 0
+                            ? `警告：以下已选标签无在线 Worker 匹配：${missingLabels.join('、')}；请点击移除失效标签或恢复对应 Worker 标签`
+                            : '警告：没有单个在线 Worker 同时满足全部所选标签'}
               </p>
             </section>
 

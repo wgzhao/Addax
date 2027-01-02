@@ -535,6 +535,9 @@ func (s *Server) handleUpdateDataSource(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
+	if req.WorkerLabels == nil {
+		req.WorkerLabels = existing.WorkerLabels
+	}
 	if len(req.Config) == 0 {
 		req.Config = existing.Config
 	} else {

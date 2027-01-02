@@ -24,7 +24,7 @@ import { Card, CardContent } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { NativeSelect } from '@/components/ui/native-select';
 import { useAuth } from '@/hooks/use-auth';
-import { calendarLabel, formatTimestamp } from '@/lib/format';
+import { analyzeWorkerLabels, calendarLabel, formatTimestamp, labelsToList } from '@/lib/format';
 import { endpointSummary } from '@/lib/plugin-detect';
 import { dataSourceService, systemService } from '@/services';
 import type { DataSource } from '@/types';
@@ -51,6 +51,15 @@ export function DataSourcesPage({ kind }: { kind: 'reader' | 'writer' }) {
     queryKey: ['plugins'],
     queryFn: systemService.plugins,
   });
+  const {
+    data: workers,
+    isSuccess: workersLoaded,
+    refetch: refetchWorkers,
+  } = useQuery({
+    queryKey: ['workers'],
+    queryFn: systemService.workers,
+    refetchInterval: 10000,
+  });
 
   const filtered = useMemo(() => {
     const q = keyword.trim().toLowerCase();
@@ -59,10 +68,12 @@ export function DataSourcesPage({ kind }: { kind: 'reader' | 'writer' }) {
       .filter(ds => {
         if (kind === 'writer' && familyFilter && ds.targetFamily !== familyFilter) return false;
         if (!q) return true;
+        const labelsText = labelsToList(ds.workerLabels).join(' ').toLowerCase();
         return (
           ds.name.toLowerCase().includes(q) ||
           ds.plugin.toLowerCase().includes(q) ||
-          ds.id.toLowerCase().includes(q)
+          ds.id.toLowerCase().includes(q) ||
+          labelsText.includes(q)
         );
       });
   }, [allSources, kind, keyword, familyFilter]);
@@ -147,10 +158,48 @@ export function DataSourcesPage({ kind }: { kind: 'reader' | 'writer' }) {
         header: '连接摘要',
         enableSorting: false,
         cell: ({ row }) => (
-          <span className="block max-w-[320px] truncate font-mono text-xs text-muted-foreground" title={endpointSummary(row.original.config, row.original.description)}>
+          <span className="block max-w-[260px] truncate font-mono text-xs text-muted-foreground" title={endpointSummary(row.original.config, row.original.description)}>
             {endpointSummary(row.original.config, row.original.description)}
           </span>
         ),
+      },
+      {
+        id: 'workerLabels',
+        header: '标签',
+        enableSorting: false,
+        cell: ({ row }) => {
+          const entries = labelsToList(row.original.workerLabels).sort();
+          if (entries.length === 0) {
+            return <span className="text-xs text-muted-foreground">不限</span>;
+          }
+          const analysis = workersLoaded && workers ? analyzeWorkerLabels(workers, entries) : null;
+          const missingSet = new Set(analysis?.missingLabels || []);
+          return (
+            <div className="flex flex-col gap-1">
+              <div className="flex flex-wrap gap-1">
+                {entries.map(lbl => {
+                  const missing = missingSet.has(lbl);
+                  return (
+                    <Badge
+                      key={lbl}
+                      variant={missing ? 'warning' : 'outline'}
+                      className="font-mono text-[11px]"
+                      title={missing ? '当前无在线 Worker 拥有此标签，任务无法调度' : lbl}
+                    >
+                      {lbl}
+                    </Badge>
+                  );
+                })}
+              </div>
+              {analysis && analysis.missingLabels.length > 0 && (
+                <span className="text-[11px] text-warning">无在线节点匹配</span>
+              )}
+              {analysis && analysis.missingLabels.length === 0 && analysis.matchedWorkers.length === 0 && (
+                <span className="text-[11px] text-warning">无单节点同时满足</span>
+              )}
+            </div>
+          );
+        },
       },
       {
         id: 'schedule',
@@ -211,7 +260,7 @@ export function DataSourcesPage({ kind }: { kind: 'reader' | 'writer' }) {
         },
       },
     ],
-    [kind, isAdmin, testingId, canOperateSource, navigate]
+    [kind, isAdmin, testingId, canOperateSource, navigate, workers, workersLoaded]
   );
 
   return (
@@ -225,7 +274,7 @@ export function DataSourcesPage({ kind }: { kind: 'reader' | 'writer' }) {
         }
         actions={
           <>
-            <Button variant="outline" size="sm" onClick={() => void refetch()} disabled={isFetching}>
+            <Button variant="outline" size="sm" onClick={() => { void refetch(); void refetchWorkers(); }} disabled={isFetching}>
               <RefreshCw className={isFetching ? 'animate-spin' : ''} />
               刷新
             </Button>
@@ -245,7 +294,7 @@ export function DataSourcesPage({ kind }: { kind: 'reader' | 'writer' }) {
             <Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input
               className="pl-8"
-              placeholder="搜索名称 / 插件 / ID"
+              placeholder="搜索名称 / 插件 / ID / 标签"
               value={keyword}
               onChange={e => setKeyword(e.target.value)}
             />

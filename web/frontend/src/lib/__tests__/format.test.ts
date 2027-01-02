@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  analyzeWorkerLabels,
   calendarLabel,
   formatBytes,
   formatDuration,
@@ -78,6 +79,33 @@ describe('status, label and JSON helpers', () => {
     expect(parsed).toEqual({ zone: 'az1', tier: 'fast=1' });
     expect(labelsToList(parsed)).toEqual(['zone=az1', 'tier=fast=1']);
     expect(labelsToList(null)).toEqual([]);
+  });
+
+  it('analyzes online, missing, and unsatisfiable worker label selections', () => {
+    const workers: Array<{ id: string; labels: Record<string, string> }> = [
+      { id: 'w1', labels: { zone: 'b', env: 'prod' } },
+      { id: 'w2', labels: { zone: 'c', flag: '' } },
+    ];
+    const missing = analyzeWorkerLabels(workers, ['zone=a', 'env=prod']);
+    expect(missing.availableLabels).toEqual(['env=prod', 'flag=', 'zone=b', 'zone=c']);
+    expect(missing.missingLabels).toEqual(['zone=a']);
+    expect(missing.matchedWorkers).toEqual([]);
+
+    const conflict = analyzeWorkerLabels(workers, ['zone=b', 'flag=']);
+    expect(conflict.missingLabels).toEqual([]);
+    expect(conflict.matchedWorkers).toEqual([]);
+
+    const matched = analyzeWorkerLabels(workers, ['zone=c', 'flag=']);
+    expect(matched.missingLabels).toEqual([]);
+    expect(matched.matchedWorkers.map(w => w.id)).toEqual(['w2']);
+
+    const protoSafe = analyzeWorkerLabels(workers, ['toString=']);
+    expect(protoSafe.missingLabels).toEqual(['toString=']);
+    expect(protoSafe.matchedWorkers).toEqual([]);
+
+    const unrestricted = analyzeWorkerLabels(workers, []);
+    expect(unrestricted.missingLabels).toEqual([]);
+    expect(unrestricted.matchedWorkers).toHaveLength(2);
   });
 
   it('pretty-prints JSON safely including circular objects', () => {
