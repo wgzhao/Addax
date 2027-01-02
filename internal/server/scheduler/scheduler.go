@@ -7,6 +7,7 @@ package scheduler
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1129,9 +1130,18 @@ func cloneLabels(src map[string]string) map[string]string {
 }
 
 func newID() string {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("%d", time.Now().UnixNano())
+	// Prefix with a 48-bit big-endian Unix millisecond timestamp so B-tree inserts
+	// stay near the right edge on both SQLite and PostgreSQL without changing TEXT PKs.
+	var b [10]byte
+	ms := uint64(time.Now().UnixMilli())
+	b[0] = byte(ms >> 40)
+	b[1] = byte(ms >> 32)
+	b[2] = byte(ms >> 24)
+	b[3] = byte(ms >> 16)
+	b[4] = byte(ms >> 8)
+	b[5] = byte(ms)
+	if _, err := rand.Read(b[6:]); err != nil {
+		binary.BigEndian.PutUint32(b[6:], uint32(time.Now().UnixNano()))
 	}
 	return hex.EncodeToString(b[:])
 }

@@ -295,3 +295,24 @@ func TestSelectWorkerLabelErrorMessages(t *testing.T) {
 		t.Fatalf("expected full-capacity error to remain retryable: %v", err)
 	}
 }
+
+func TestNewIDTimeOrderedAndUnique(t *testing.T) {
+	seen := make(map[string]struct{}, 1000)
+	for i := 0; i < 1000; i++ {
+		id := newID()
+		if len(id) != 20 {
+			t.Fatalf("expected 20 hex chars, got %d (%q)", len(id), id)
+		}
+		if _, dup := seen[id]; dup {
+			t.Fatalf("duplicate id generated: %q", id)
+		}
+		seen[id] = struct{}{}
+	}
+
+	first := newID()
+	time.Sleep(2 * time.Millisecond)
+	second := newID()
+	if !(first < second) {
+		t.Fatalf("expected lexicographically increasing id across ms boundary: %q >= %q", first, second)
+	}
+}
