@@ -70,6 +70,7 @@ type Scheduler struct {
 
 	calendar             *CalendarService
 	dayCutMu             sync.Mutex
+	dayCutStateMu        sync.Mutex
 	dayCutLastFailedDate string
 	dayCutRetryCount     int
 	dayCutNextRetryAt    time.Time

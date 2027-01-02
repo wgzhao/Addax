@@ -1,15 +1,47 @@
 package scheduler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/wgzhao/addax/internal/server/store"
 )
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *syncLogBuffer) Len() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Len()
+}
+
+func (b *syncLogBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
 
 func seedCalendarDates(t *testing.T, st store.Store, dictCode int, dates ...string) {
 	t.Helper()
@@ -224,5 +256,185 @@ func TestDayCutRefreshAndDedup(t *testing.T) {
 	colAfterOK, _ := st.GetCollection(ctx, "c-active")
 	if colAfterOK.CollectionStatus != store.CollectionStatusNotCollected {
 		t.Fatalf("expected U cleared back to N after successful refresh, got %s", colAfterOK.CollectionStatus)
+	}
+}
+
+func TestDayCutRescheduleAndLogs(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "reschedule.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	var logBuf syncLogBuffer
+	logger := log.New(&logBuf, "", 0)
+	sched := New(st, "", logger)
+	defer sched.Close()
+
+	// Seed a fixed timezone and an initial SWITCH_TIME=15:00.
+	_ = st.UpsertSysItem(ctx, &store.SysItem{DictCode: store.DictCodeSystemConfig, ItemKey: store.SettingTimezone, ItemValue: "Asia/Shanghai", UpdatedAt: 1})
+	_ = st.UpsertSysItem(ctx, &store.SysItem{DictCode: store.DictCodeSystemConfig, ItemKey: store.SettingSwitchTime, ItemValue: "15:00", UpdatedAt: 1})
+	sched.Calendar().Invalidate()
+
+	loc := sched.Calendar().Location(ctx)
+	bizDate := "2026-12-30"
+	dayStart := time.Date(2026, 12, 30, 0, 0, 0, 0, loc)
+
+	// 1. Simulate a succeeded day-cut run at 15:00:05.
+	if err := st.CreateDayCutRun(ctx, &store.DayCutRun{
+		ID:          "dc-1500",
+		BizDate:     bizDate,
+		TriggerType: store.DayCutTriggerSchedule,
+		Status:      store.DayCutStatusSuccess,
+		Stage:       "DONE",
+		StartedAt:   dayStart.Add(15*time.Hour + 5*time.Second).UnixMilli(),
+		FinishedAt:  dayStart.Add(15*time.Hour + 10*time.Second).UnixMilli(),
+	}); err != nil {
+		t.Fatalf("create 15:00 run: %v", err)
+	}
+
+	// Simulate exhausted retry state from before the reschedule.
+	sched.dayCutStateMu.Lock()
+	sched.dayCutLastFailedDate = bizDate
+	sched.dayCutRetryCount = 1
+	sched.dayCutNextRetryAt = time.Time{}
+	sched.dayCutStateMu.Unlock()
+
+	// 2. Unchanged reschedule must be a no-op (no log, retry state untouched).
+	sched.rescheduleDayCutAt(ctx, "15:00", "Asia/Shanghai", dayStart.Add(15*time.Hour+30*time.Minute))
+	if logBuf.Len() != 0 {
+		t.Fatalf("expected no log for unchanged switch time, got: %s", logBuf.String())
+	}
+
+	// 3. Move SWITCH_TIME forward to 16:00 while now=15:30.
+	_ = st.UpsertSysItem(ctx, &store.SysItem{DictCode: store.DictCodeSystemConfig, ItemKey: store.SettingSwitchTime, ItemValue: "16:00", UpdatedAt: 2})
+	sched.rescheduleDayCutAt(ctx, "15:00", "Asia/Shanghai", dayStart.Add(15*time.Hour+30*time.Minute))
+	out := logBuf.String()
+	for _, want := range []string{
+		"INFO: rescheduling day-cut schema refresh trigger (switchTime: 15:00 -> 16:00",
+		"INFO: scheduling day-cut refresh at 16:00 (cron: 0 0 16 * * *",
+		"earlier day-cut run succeeded at 15:00:05",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in reschedule log, got:\n%s", want, out)
+		}
+	}
+	sched.dayCutStateMu.Lock()
+	if sched.dayCutLastFailedDate != "" || sched.dayCutRetryCount != 0 || !sched.dayCutNextRetryAt.IsZero() {
+		sched.dayCutStateMu.Unlock()
+		t.Fatalf("expected retry state reset on reschedule")
+	}
+	sched.dayCutStateMu.Unlock()
+
+	// 4. At 16:00:05, MaybeRunScheduledDayCut MUST trigger despite the earlier 15:00 run.
+	triggered := make(chan string, 1)
+	sched.SetDayCutRefreshFunc(func(_ context.Context, col *store.Collection, _ RunDateContext) store.DayCutTableResult {
+		return store.DayCutTableResult{Status: "unchanged", ContractOK: true}
+	})
+	sched.SetDayCutOutcomeHook(func(_ context.Context, run *store.DayCutRun) {
+		triggered <- run.TriggerType
+	})
+	sched.MaybeRunScheduledDayCut(ctx, dayStart.Add(16*time.Hour+5*time.Second))
+	select {
+	case tr := <-triggered:
+		if tr != store.DayCutTriggerSchedule {
+			t.Fatalf("expected schedule trigger at rescheduled time, got %s", tr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("expected rescheduled day-cut refresh to trigger at 16:00:05")
+	}
+
+	// 5. Subsequent tick at 16:00:20 must NOT re-trigger (the new run started after 16:00:00).
+	sched.MaybeRunScheduledDayCut(ctx, dayStart.Add(16*time.Hour+20*time.Second))
+	select {
+	case tr := <-triggered:
+		t.Fatalf("expected no duplicate trigger after rescheduled run succeeded, got %s", tr)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// 6. Move SWITCH_TIME backward to 15:30 when latest succeeded run started after 15:30.
+	logBuf.Reset()
+	_ = st.UpsertSysItem(ctx, &store.SysItem{DictCode: store.DictCodeSystemConfig, ItemKey: store.SettingSwitchTime, ItemValue: "15:30", UpdatedAt: 3})
+	sched.rescheduleDayCutAt(ctx, "16:00", "Asia/Shanghai", dayStart.Add(16*time.Hour+30*time.Minute))
+	if !strings.Contains(logBuf.String(), "WARN: updated day-cut time 15:30 has already passed") ||
+		!strings.Contains(logBuf.String(), "skipping today and taking effect tomorrow") {
+		t.Fatalf("expected WARN skip log when moving SWITCH_TIME behind succeeded run, got:\n%s", logBuf.String())
+	}
+
+	// 7. Move SWITCH_TIME to a past time with no run since that time (catch-up expected).
+	// Use a fresh date with no runs yet.
+	logBuf.Reset()
+	nextDay := dayStart.AddDate(0, 0, 1)
+	_ = st.UpsertSysItem(ctx, &store.SysItem{DictCode: store.DictCodeSystemConfig, ItemKey: store.SettingSwitchTime, ItemValue: "14:00", UpdatedAt: 4})
+	sched.rescheduleDayCutAt(ctx, "15:30", "Asia/Shanghai", nextDay.Add(14*time.Hour+10*time.Minute))
+	if !strings.Contains(logBuf.String(), "catch-up day-cut refresh will trigger on the next scheduler tick") {
+		t.Fatalf("expected WARN catch-up log when new SWITCH_TIME already passed with no run, got:\n%s", logBuf.String())
+	}
+
+	// 8. RescheduleDayCut must never block on an in-flight day-cut refresh holding dayCutMu.
+	sched.dayCutMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = st.UpsertSysItem(ctx, &store.SysItem{DictCode: store.DictCodeSystemConfig, ItemKey: store.SettingSwitchTime, ItemValue: "17:00", UpdatedAt: 5})
+		sched.rescheduleDayCutAt(ctx, "14:00", "Asia/Shanghai", nextDay.Add(15*time.Hour))
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		sched.dayCutMu.Unlock()
+		t.Fatalf("rescheduleDayCutAt blocked on dayCutMu")
+	}
+	sched.dayCutMu.Unlock()
+}
+
+func TestManualDayCutBeforeSwitchTimeDoesNotSuppressScheduled(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "manual-before-switch.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	sched := New(st, "", nil)
+	defer sched.Close()
+
+	_ = st.UpsertSysItem(ctx, &store.SysItem{DictCode: store.DictCodeSystemConfig, ItemKey: store.SettingTimezone, ItemValue: "Asia/Shanghai", UpdatedAt: 1})
+	_ = st.UpsertSysItem(ctx, &store.SysItem{DictCode: store.DictCodeSystemConfig, ItemKey: store.SettingSwitchTime, ItemValue: "16:30", UpdatedAt: 1})
+	sched.Calendar().Invalidate()
+
+	loc := sched.Calendar().Location(ctx)
+	bizDate := "2026-12-30"
+	dayStart := time.Date(2026, 12, 30, 0, 0, 0, 0, loc)
+
+	// Manual run succeeded at 10:00:00 (before 16:30).
+	if err := st.CreateDayCutRun(ctx, &store.DayCutRun{
+		ID:          "dc-manual-1000",
+		BizDate:     bizDate,
+		TriggerType: store.DayCutTriggerManual,
+		Status:      store.DayCutStatusSuccess,
+		Stage:       "DONE",
+		StartedAt:   dayStart.Add(10 * time.Hour).UnixMilli(),
+		FinishedAt:  dayStart.Add(10*time.Hour + 5*time.Second).UnixMilli(),
+	}); err != nil {
+		t.Fatalf("create manual run: %v", err)
+	}
+
+	triggered := make(chan string, 1)
+	sched.SetDayCutRefreshFunc(func(_ context.Context, col *store.Collection, _ RunDateContext) store.DayCutTableResult {
+		return store.DayCutTableResult{Status: "unchanged", ContractOK: true}
+	})
+	sched.SetDayCutOutcomeHook(func(_ context.Context, run *store.DayCutRun) {
+		triggered <- run.TriggerType
+	})
+	sched.MaybeRunScheduledDayCut(ctx, dayStart.Add(16*time.Hour+30*time.Minute+5*time.Second))
+	select {
+	case tr := <-triggered:
+		if tr != store.DayCutTriggerSchedule {
+			t.Fatalf("expected scheduled run at 16:30 after morning manual run, got %s", tr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("expected scheduled day-cut refresh at 16:30 to fire despite morning manual run")
 	}
 }

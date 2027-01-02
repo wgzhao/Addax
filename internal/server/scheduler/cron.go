@@ -195,8 +195,9 @@ func (s *Scheduler) StartCron(ctx context.Context) {
 		// Kick any pending executions or fillback items left over from before server restart.
 		s.ProcessPendingExecutions(ctx)
 		s.ProcessPendingFillbacks(ctx)
-		// Run catch-up day-cut refresh immediately if today's SWITCH_TIME passed
-		// while the server was down.
+		// Log the active day-cut schedule (aligned with addax-admin) and run
+		// catch-up refresh immediately if today's SWITCH_TIME passed while down.
+		s.LogDayCutSchedule(ctx)
 		s.MaybeRunScheduledDayCut(ctx, time.Now())
 
 		ticker := time.NewTicker(15 * time.Second)

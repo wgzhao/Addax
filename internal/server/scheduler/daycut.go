@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -61,24 +62,101 @@ func (s *Scheduler) Calendar() *CalendarService {
 	return s.calendar
 }
 
+// formatDayCutCron formats a daily HH:mm switch time as a 6-field cron
+// expression matching addax-admin's SchemaRefreshScheduler.
+func formatDayCutCron(hour, min int) string {
+	return fmt.Sprintf("0 %d %d * * *", min, hour)
+}
+
+// LogDayCutSchedule logs the currently configured daily day-cut refresh time,
+// cron expression, and timezone (mirroring addax-admin's startup log).
+func (s *Scheduler) LogDayCutSchedule(ctx context.Context) {
+	switchTime, sh, sm := s.calendar.SwitchTime(ctx)
+	loc := s.calendar.Location(ctx)
+	s.logger.Printf("INFO: scheduling day-cut refresh at %s (cron: %s, timezone=%s)",
+		switchTime, formatDayCutCron(sh, sm), loc.String())
+}
+
+// RescheduleDayCut invalidates cached calendar settings, clears any failed-run
+// retry backoff for the previous schedule, and logs the updated cutover trigger
+// (mirroring addax-admin's SchemaRefreshScheduler.reschedule). It never blocks
+// on an in-flight day-cut refresh.
+func (s *Scheduler) RescheduleDayCut(ctx context.Context, prevSwitchTime, prevTimezone string) {
+	s.rescheduleDayCutAt(ctx, prevSwitchTime, prevTimezone, time.Now())
+}
+
+func (s *Scheduler) rescheduleDayCutAt(ctx context.Context, prevSwitchTime, prevTimezone string, now time.Time) {
+	s.calendar.Invalidate()
+	newSwitch, sh, sm := s.calendar.SwitchTime(ctx)
+	loc := s.calendar.Location(ctx)
+	newTZ := loc.String()
+
+	if prevSwitchTime == newSwitch && prevTimezone == newTZ {
+		return
+	}
+
+	// Reset retry backoff under dayCutStateMu so a previous failure under the
+	// old SWITCH_TIME cannot suppress the newly configured cutover.
+	s.dayCutStateMu.Lock()
+	s.dayCutLastFailedDate = ""
+	s.dayCutRetryCount = 0
+	s.dayCutNextRetryAt = time.Time{}
+	s.dayCutStateMu.Unlock()
+
+	cron := formatDayCutCron(sh, sm)
+	s.logger.Printf("INFO: rescheduling day-cut schema refresh trigger (switchTime: %s -> %s, timezone: %s -> %s)",
+		prevSwitchTime, newSwitch, prevTimezone, newTZ)
+
+	local := now.In(loc)
+	bizDate := local.Format(dashDateLayout)
+	switchAt := time.Date(local.Year(), local.Month(), local.Day(), sh, sm, 0, 0, loc)
+	latest, err := s.store.GetLatestSucceededDayCutRun(ctx, bizDate)
+	hasDBErr := err != nil && !errors.Is(err, store.ErrNotFound)
+
+	if local.Before(switchAt) {
+		s.logger.Printf("INFO: scheduling day-cut refresh at %s (cron: %s, timezone=%s, nextRun=%s)",
+			newSwitch, cron, newTZ, switchAt.Format(time.RFC3339))
+		if err == nil && latest != nil && latest.StartedAt < switchAt.UnixMilli() {
+			s.logger.Printf("INFO: earlier day-cut run succeeded at %s for %s; new cutover at %s will still execute",
+				time.UnixMilli(latest.StartedAt).In(loc).Format("15:04:05"), bizDate, newSwitch)
+		}
+		return
+	}
+
+	if hasDBErr {
+		s.logger.Printf("WARN: updated day-cut time %s has already passed for %s (cron: %s, timezone=%s); failed to check today's run history: %v",
+			newSwitch, bizDate, cron, newTZ, err)
+		return
+	}
+	if latest != nil && latest.StartedAt >= switchAt.UnixMilli() {
+		s.logger.Printf("WARN: updated day-cut time %s has already passed for %s, and a day-cut run already succeeded at %s; skipping today and taking effect tomorrow (cron: %s, timezone=%s)",
+			newSwitch, bizDate, time.UnixMilli(latest.StartedAt).In(loc).Format("15:04:05"), cron, newTZ)
+		return
+	}
+	s.logger.Printf("WARN: updated day-cut time %s has already passed for %s with no completed run since %s; catch-up day-cut refresh will trigger on the next scheduler tick (cron: %s, timezone=%s)",
+		newSwitch, bizDate, newSwitch, cron, newTZ)
+}
+
 // MaybeRunScheduledDayCut triggers the daily day-cut refresh once SWITCH_TIME
-// has passed for the current local business day and no successful run has been
-// persisted yet. This handles both the normal daily cutover and post-restart
-// catch-up without Redis.
+// has passed for the current local business day and no successful run has
+// started at or after today's SWITCH_TIME yet. Checking started_at against the
+// current switch instant ensures a rescheduled SWITCH_TIME (or an earlier
+// manual run) does not suppress the new cutover point, even across restarts.
 func (s *Scheduler) MaybeRunScheduledDayCut(ctx context.Context, now time.Time) {
 	local := s.calendar.NowInLocation(ctx, now)
-	_, sh, sm := s.calendar.SwitchTime(ctx)
-	if local.Hour()*60+local.Minute() < sh*60+sm {
+	switchTime, sh, sm := s.calendar.SwitchTime(ctx)
+	switchAt := time.Date(local.Year(), local.Month(), local.Day(), sh, sm, 0, 0, local.Location())
+	if local.Before(switchAt) {
 		return
 	}
 
 	bizDate := local.Format(dashDateLayout)
-	done, err := s.store.HasSucceededDayCutRun(ctx, bizDate)
-	if err != nil {
-		s.logger.Printf("day-cut: check completed run for %s: %v", bizDate, err)
+	latest, err := s.store.GetLatestSucceededDayCutRun(ctx, bizDate)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		s.logger.Printf("WARN: day-cut: check completed run for %s (since %s): %v", bizDate, switchTime, err)
 		return
 	}
-	if done {
+	if latest != nil && latest.StartedAt >= switchAt.UnixMilli() {
 		return
 	}
 
@@ -96,11 +174,14 @@ func (s *Scheduler) MaybeRunScheduledDayCut(ctx context.Context, now time.Time) 
 	if !s.dayCutMu.TryLock() {
 		return
 	}
+	s.dayCutStateMu.Lock()
 	if !s.dayCutNextRetryAt.IsZero() && now.Before(s.dayCutNextRetryAt) {
+		s.dayCutStateMu.Unlock()
 		s.dayCutMu.Unlock()
 		return
 	}
 	if s.dayCutLastFailedDate == bizDate && s.dayCutRetryCount >= 1 && s.dayCutNextRetryAt.IsZero() {
+		s.dayCutStateMu.Unlock()
 		s.dayCutMu.Unlock()
 		return
 	}
@@ -108,11 +189,12 @@ func (s *Scheduler) MaybeRunScheduledDayCut(ctx context.Context, now time.Time) 
 		trigger = store.DayCutTriggerRetry
 		s.dayCutNextRetryAt = time.Time{}
 	}
+	s.dayCutStateMu.Unlock()
 	s.dayCutMu.Unlock()
 
 	go func() {
 		if _, err := s.RunDayCutRefresh(ctx, trigger, now); err != nil {
-			s.logger.Printf("day-cut: %s run failed: %v", trigger, err)
+			s.logger.Printf("ERROR: day-cut: %s run failed: %v", trigger, err)
 		}
 	}()
 }
@@ -300,6 +382,8 @@ func (s *Scheduler) RunDayCutRefresh(ctx context.Context, triggerType string, ro
 // recordDayCutRetryState enforces a single 5-minute retry after a failed or
 // timed-out scheduled/catch-up refresh to avoid retry storms.
 func (s *Scheduler) recordDayCutRetryState(bizDate, triggerType string, succeeded bool) {
+	s.dayCutStateMu.Lock()
+	defer s.dayCutStateMu.Unlock()
 	if succeeded {
 		s.dayCutLastFailedDate = ""
 		s.dayCutRetryCount = 0
