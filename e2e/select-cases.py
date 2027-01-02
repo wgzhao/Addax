@@ -30,6 +30,13 @@ DOC_ONLY_PREFIXES = (
     ".github/ISSUE_TEMPLATE/",
 )
 
+# Paths that cannot affect the pure-Go `cmd/addax` engine binary or E2E suites.
+NON_ENGINE_PREFIXES = (
+    "web/",
+    "internal/server/",
+    "cmd/addax-server/",
+)
+
 HARNESS_LOCAL_PLUGIN_TRIGGERS = (
     "e2e/lib/",
     "e2e/run.sh",
@@ -83,6 +90,10 @@ def is_doc_only_path(path: str) -> bool:
     if path in DOC_ONLY_FILES:
         return True
     return any(path.startswith(p) for p in DOC_ONLY_PREFIXES)
+
+
+def is_non_engine_path(path: str) -> bool:
+    return any(path.startswith(p) for p in NON_ENGINE_PREFIXES)
 
 
 def read_case_env(case_dir: Path) -> dict[str, str]:
@@ -251,12 +262,15 @@ def main() -> int:
                 changed = git_changed_files(root, "HEAD~1", "HEAD")
 
             non_doc_changed = [f for f in changed if not is_doc_only_path(f)]
+            engine_changed = [f for f in non_doc_changed if not is_non_engine_path(f)]
             if not non_doc_changed:
                 reasons.append("docs-only change; skipping E2E")
+            elif not engine_changed:
+                reasons.append("web/server-only change; skipping engine E2E")
             else:
                 run_core = True
                 selected_core_cases = list(core_case_names)
-                reasons.append(f"non-doc changes trigger core E2E ({len(non_doc_changed)} files)")
+                reasons.append(f"engine changes trigger core E2E ({len(engine_changed)} files)")
 
             touched_plugins: set[str] = set()
             touched_local_cases: set[str] = set()

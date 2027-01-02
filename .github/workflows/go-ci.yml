@@ -6,6 +6,7 @@ on:
       - next
     paths-ignore:
       - '**.md'
+      - '!web/frontend/src/help/manual/**'
       - 'LICENSE'
       - 'NOTICE'
       - 'CITATION.cff'
@@ -16,6 +17,7 @@ on:
       - next
     paths-ignore:
       - '**.md'
+      - '!web/frontend/src/help/manual/**'
       - 'LICENSE'
       - 'NOTICE'
       - 'CITATION.cff'
@@ -23,7 +25,74 @@ on:
       - '.github/pull_request_template.md'
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      run_go: ${{ steps.filter.outputs.run_go }}
+      run_web: ${{ steps.filter.outputs.run_web }}
+      run_server: ${{ steps.filter.outputs.run_server }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed paths
+        id: filter
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+            head="${{ github.event.pull_request.head.sha }}"
+          else
+            base="${{ github.event.before }}"
+            head="${{ github.sha }}"
+          fi
+
+          run_go=false
+          run_web=false
+          run_server=false
+
+          if [ -z "$base" ] || [[ "$base" =~ ^0+$ ]]; then
+            files=""
+            run_go=true
+            run_web=true
+            run_server=true
+          elif ! files=$(git diff --name-only "$base...$head" 2>/dev/null); then
+            run_go=true
+            run_web=true
+            run_server=true
+          else
+            while IFS= read -r path; do
+              [ -z "$path" ] && continue
+              case "$path" in
+                web/*)
+                  # Includes web/frontend/src/help/manual/**/*.md bundled by Vite.
+                  run_web=true
+                  run_server=true
+                  ;;
+                .github/workflows/go-ci.yml)
+                  run_go=true
+                  run_web=true
+                  run_server=true
+                  ;;
+                *.md|LICENSE|NOTICE|CITATION.cff|.github/ISSUE_TEMPLATE/*|.github/pull_request_template.md)
+                  ;;
+                *)
+                  run_go=true
+                  run_server=true
+                  ;;
+              esac
+            done <<< "$files"
+          fi
+
+          echo "run_go=$run_go" >> "$GITHUB_OUTPUT"
+          echo "run_web=$run_web" >> "$GITHUB_OUTPUT"
+          echo "run_server=$run_server" >> "$GITHUB_OUTPUT"
+          echo "Routing: run_go=$run_go run_web=$run_web run_server=$run_server"
+
   build-and-test:
+    needs: changes
+    if: needs.changes.outputs.run_go == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -59,6 +128,8 @@ jobs:
         run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/addax-linux ./cmd/addax
 
   web-build:
+    needs: changes
+    if: needs.changes.outputs.run_web == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -89,7 +160,11 @@ jobs:
           retention-days: 1
 
   server-build:
-    needs: web-build
+    needs: [changes, web-build]
+    if: >-
+      always() &&
+      needs.changes.outputs.run_server == 'true' &&
+      (needs.web-build.result == 'success' || needs.web-build.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -99,10 +174,16 @@ jobs:
           go-version-file: go.mod
 
       - name: Download built static assets
+        if: needs.web-build.result == 'success'
         uses: actions/download-artifact@v7
         with:
           name: web-static
           path: web/static
 
       - name: Build static addax-server with embedded UI
+        if: needs.web-build.result == 'success'
         run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags embed_web -o bin/addax-server-linux ./cmd/addax-server
+
+      - name: Build static addax-server
+        if: needs.web-build.result == 'skipped'
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/addax-server-linux ./cmd/addax-server
