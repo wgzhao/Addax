@@ -30,6 +30,7 @@ e2e/perf/results/
 # Local secrets & agent worktrees
 *.secret
 .env.*
+conf/server.env
 .claude/settings.local.json
 .claude/worktrees/
 .alma-snapshots/
