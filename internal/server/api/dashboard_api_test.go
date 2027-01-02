@@ -27,11 +27,14 @@ func TestDashboardSummaryAPI(t *testing.T) {
 
 	nowMs := time.Now().UnixMilli()
 	_ = st.CreateDataSource(ctx, &store.DataSource{ID: "s1", Name: "src", Plugin: "mysqlreader", Kind: "reader", Config: json.RawMessage(`{}`), Enabled: true, CreatedAt: nowMs, UpdatedAt: nowMs})
+	_ = st.CreateDataSource(ctx, &store.DataSource{ID: "s-off", Name: "src-disabled", Plugin: "mysqlreader", Kind: "reader", Config: json.RawMessage(`{}`), Enabled: false, CreatedAt: nowMs, UpdatedAt: nowMs})
 	_ = st.CreateDataSource(ctx, &store.DataSource{ID: "t1", Name: "dst", Plugin: "hdfswriter", Kind: "writer", Config: json.RawMessage(`{}`), Enabled: false, CreatedAt: nowMs, UpdatedAt: nowMs})
 
 	_ = st.CreateCollection(ctx, &store.Collection{ID: "c1", Name: "c1", SourceID: "s1", SourceTable: "a", TargetTable: "a", CollectionStatus: store.CollectionStatusCollected, CreatedAt: nowMs, UpdatedAt: nowMs})
 	_ = st.CreateCollection(ctx, &store.Collection{ID: "c2", Name: "c2", SourceID: "s1", SourceTable: "b", TargetTable: "b", Paused: true, CollectionStatus: store.CollectionStatusNotCollected, CreatedAt: nowMs, UpdatedAt: nowMs})
 	_ = st.CreateCollection(ctx, &store.Collection{ID: "c3", Name: "c3", SourceID: "s1", SourceTable: "c", TargetTable: "c", RetiredAt: nowMs, CreatedAt: nowMs, UpdatedAt: nowMs})
+	// Collection on a disabled source must stay outside eligible/sourceRatios/collectible byStatus.
+	_ = st.CreateCollection(ctx, &store.Collection{ID: "c4", Name: "c4", SourceID: "s-off", SourceTable: "d", TargetTable: "d", CollectionStatus: store.CollectionStatusFailed, CreatedAt: nowMs, UpdatedAt: nowMs})
 
 	_ = st.CreateExecution(ctx, &store.Execution{ID: "e1", JobID: "c1", JobName: "c1", CollectionID: "c1", Status: workerproto.StatusSucceeded, TotalRows: 100, TotalBytes: 2048, JobSnapshot: json.RawMessage(`{"huge":true}`), CreatedAt: nowMs})
 	_ = st.CreateExecution(ctx, &store.Execution{ID: "e2", JobID: "c1", JobName: "c1", CollectionID: "c1", Status: workerproto.StatusFailed, CreatedAt: nowMs})
@@ -53,11 +56,19 @@ func TestDashboardSummaryAPI(t *testing.T) {
 			Disabled int `json:"disabled"`
 		} `json:"datasources"`
 		Collections struct {
-			Active   int            `json:"active"`
-			Paused   int            `json:"paused"`
-			Retired  int            `json:"retired"`
-			ByStatus map[string]int `json:"byStatus"`
+			Total           int            `json:"total"`
+			Active          int            `json:"active"`
+			Eligible        int            `json:"eligible"`
+			Paused          int            `json:"paused"`
+			SourceDisabled  int            `json:"sourceDisabled"`
+			OffDay          int            `json:"offDay"`
+			OffDayFailed    int            `json:"offDayFailed"`
+			CalendarExpired int            `json:"calendarExpired"`
+			Retired         int            `json:"retired"`
+			CompletionRate  float64        `json:"completionRate"`
+			ByStatus        map[string]int `json:"byStatus"`
 		} `json:"collections"`
+		SourceRatios []dashboardSourceRatio `json:"sourceRatios"`
 		Executions7d struct {
 			Total       int     `json:"total"`
 			Succeeded   int     `json:"succeeded"`
@@ -72,14 +83,20 @@ func TestDashboardSummaryAPI(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if body.DataSources.Readers != 1 || body.DataSources.Writers != 1 || body.DataSources.Disabled != 1 {
+	if body.DataSources.Readers != 2 || body.DataSources.Writers != 1 || body.DataSources.Disabled != 2 {
 		t.Fatalf("unexpected datasources: %+v", body.DataSources)
 	}
-	if body.Collections.Active != 2 || body.Collections.Paused != 1 || body.Collections.Retired != 1 {
+	if body.Collections.Total != 4 || body.Collections.Active != 3 || body.Collections.Eligible != 1 || body.Collections.Paused != 1 || body.Collections.SourceDisabled != 1 || body.Collections.Retired != 1 {
 		t.Fatalf("unexpected collections: %+v", body.Collections)
 	}
-	if body.Collections.ByStatus["Y"] != 1 || body.Collections.ByStatus["X"] != 1 {
+	if body.Collections.CompletionRate != 100.0 {
+		t.Fatalf("expected completionRate=100.0 (excluding paused & disabled source), got %v", body.Collections.CompletionRate)
+	}
+	if body.Collections.ByStatus["Y"] != 1 || body.Collections.ByStatus["X"] != 1 || body.Collections.ByStatus["E"] != 0 {
 		t.Fatalf("unexpected byStatus: %+v", body.Collections.ByStatus)
+	}
+	if len(body.SourceRatios) != 1 || body.SourceRatios[0].SourceID != "s1" || body.SourceRatios[0].CompletionRate != 100.0 {
+		t.Fatalf("expected only enabled source s1 at 100%% in sourceRatios, got %+v", body.SourceRatios)
 	}
 	if body.Executions7d.Total != 2 || body.Executions7d.SuccessRate != 50 || body.Executions7d.TotalRows != 100 || len(body.Executions7d.Trend) != 7 {
 		t.Fatalf("unexpected executions7d: %+v", body.Executions7d)
@@ -197,5 +214,106 @@ func TestDashboardAnalyticsDedupAndNo500Cap(t *testing.T) {
 	}
 	if len(anBody.DurationHistogram) != 6 {
 		t.Fatalf("expected 6 histogram buckets, got %d", len(anBody.DurationHistogram))
+	}
+}
+
+func TestDashboardSummaryCalendarEligibility(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "dash-cal.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+	sched := scheduler.New(st, "", nil)
+	defer sched.Close()
+	srv := NewServer(st, sched, Options{Version: "test"})
+
+	// Configure timezone=Asia/Shanghai, switch=16:30.
+	nowMs := time.Now().UnixMilli()
+	_ = st.UpsertSysItem(ctx, &store.SysItem{DictCode: store.DictCodeSystemConfig, ItemKey: store.SettingTimezone, ItemValue: "Asia/Shanghai", UpdatedAt: nowMs})
+	_ = st.UpsertSysItem(ctx, &store.SysItem{DictCode: store.DictCodeSystemConfig, ItemKey: store.SettingSwitchTime, ItemValue: "16:30", UpdatedAt: nowMs})
+	// Friday 2026-12-25 is a WORK_DAY and TRADE_DAY; Saturday 2026-12-26 & Sunday 2026-12-27 are off.
+	// Monday 2026-12-28 is covered so 2026-12-26/27 evaluate as ReasonNotBusinessDay (not expired).
+	for _, d := range []string{"20261224", "20261225", "20261228"} {
+		_ = st.UpsertSysItem(ctx, &store.SysItem{DictCode: store.DictCodeWorkDay, ItemKey: d, ItemValue: d, UpdatedAt: nowMs})
+		_ = st.UpsertSysItem(ctx, &store.SysItem{DictCode: store.DictCodeTradeDay, ItemKey: d, ItemValue: d, UpdatedAt: nowMs})
+	}
+	sched.Calendar().Invalidate()
+
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	sourceNames := map[string]string{
+		"s-nat":   "natural-src",
+		"s-trade": "trade-src",
+		"s-work":  "work-src",
+		"s-off":   "disabled-src",
+	}
+	sourceCals := map[string]string{
+		"s-nat":   "",
+		"s-trade": scheduler.CalendarTradeDay,
+		"s-work":  scheduler.CalendarWorkDay,
+		"s-off":   "",
+	}
+	_ = st.CreateDataSource(ctx, &store.DataSource{ID: "s-nat", Name: "natural-src", Plugin: "mysqlreader", Kind: "reader", Config: json.RawMessage(`{}`), Enabled: true, CreatedAt: nowMs, UpdatedAt: nowMs})
+	_ = st.CreateDataSource(ctx, &store.DataSource{ID: "s-trade", Name: "trade-src", Plugin: "mysqlreader", Kind: "reader", Config: json.RawMessage(`{}`), Enabled: true, Calendar: scheduler.CalendarTradeDay, CreatedAt: nowMs, UpdatedAt: nowMs})
+	_ = st.CreateDataSource(ctx, &store.DataSource{ID: "s-work", Name: "work-src", Plugin: "mysqlreader", Kind: "reader", Config: json.RawMessage(`{}`), Enabled: true, Calendar: scheduler.CalendarWorkDay, CreatedAt: nowMs, UpdatedAt: nowMs})
+	_ = st.CreateDataSource(ctx, &store.DataSource{ID: "s-off", Name: "disabled-src", Plugin: "mysqlreader", Kind: "reader", Config: json.RawMessage(`{}`), Enabled: false, CreatedAt: nowMs, UpdatedAt: nowMs})
+
+	// 6 total rows: 1 natural Y, 1 trade E (Fri unresolved failure), 1 work N, 1 paused X, 1 disabled source, 1 retired.
+	_ = st.CreateCollection(ctx, &store.Collection{ID: "c-nat", Name: "nat", SourceID: "s-nat", SourceTable: "t1", TargetTable: "t1", CollectionStatus: store.CollectionStatusCollected, CreatedAt: nowMs, UpdatedAt: nowMs})
+	_ = st.CreateCollection(ctx, &store.Collection{ID: "c-trade", Name: "trade", SourceID: "s-trade", SourceTable: "t2", TargetTable: "t2", CollectionStatus: store.CollectionStatusFailed, CreatedAt: nowMs, UpdatedAt: nowMs})
+	_ = st.CreateCollection(ctx, &store.Collection{ID: "c-work", Name: "work", SourceID: "s-work", SourceTable: "t3", TargetTable: "t3", CollectionStatus: store.CollectionStatusNotCollected, CreatedAt: nowMs, UpdatedAt: nowMs})
+	_ = st.CreateCollection(ctx, &store.Collection{ID: "c-paused", Name: "paused", SourceID: "s-nat", SourceTable: "t4", TargetTable: "t4", Paused: true, CollectionStatus: store.CollectionStatusNotCollected, CreatedAt: nowMs, UpdatedAt: nowMs})
+	_ = st.CreateCollection(ctx, &store.Collection{ID: "c-disabled", Name: "dis", SourceID: "s-off", SourceTable: "t5", TargetTable: "t5", CollectionStatus: store.CollectionStatusNotCollected, CreatedAt: nowMs, UpdatedAt: nowMs})
+	_ = st.CreateCollection(ctx, &store.Collection{ID: "c-retired", Name: "ret", SourceID: "s-nat", SourceTable: "t6", TargetTable: "t6", RetiredAt: nowMs, CreatedAt: nowMs, UpdatedAt: nowMs})
+
+	// 1. Saturday 01:30 (< 16:30) belongs to Friday's business period: all 3 enabled unpaused tables are eligible.
+	satBefore := time.Date(2026, 12, 26, 1, 30, 0, 0, loc)
+	sum, ratios, err := srv.summarizeDashboardCollections(ctx, satBefore, sourceNames, sourceCals)
+	if err != nil {
+		t.Fatalf("satBefore: %v", err)
+	}
+	if sum.Total != 6 || sum.Active != 5 || sum.Eligible != 3 || sum.OffDay != 0 || sum.Paused != 1 || sum.SourceDisabled != 1 || sum.Retired != 1 {
+		t.Fatalf("satBefore unexpected summary: %+v", sum)
+	}
+	if sum.CompletionRate != 33.3 || sum.ByStatus["E"] != 1 || sum.ByStatus["N"] != 1 || sum.ByStatus["Y"] != 1 {
+		t.Fatalf("satBefore expected 1/3=33.3%%, got %+v", sum)
+	}
+	if len(ratios) != 3 {
+		t.Fatalf("satBefore expected 3 due sources, got %+v", ratios)
+	}
+
+	// 2. Saturday 18:00 (>= 16:30) & Sunday 10:00/18:00: trade & work leave denominator; natural is 1/1 = 100%,
+	// while the unresolved failure on trade-src stays surfaced via offDayFailed=1.
+	for _, ts := range []time.Time{
+		time.Date(2026, 12, 26, 18, 0, 0, 0, loc),
+		time.Date(2026, 12, 27, 10, 0, 0, 0, loc),
+		time.Date(2026, 12, 27, 18, 0, 0, 0, loc),
+	} {
+		sum, ratios, err = srv.summarizeDashboardCollections(ctx, ts, sourceNames, sourceCals)
+		if err != nil {
+			t.Fatalf("%v: %v", ts, err)
+		}
+		if sum.Total != 6 || sum.Eligible != 1 || sum.OffDay != 2 || sum.OffDayFailed != 1 || sum.CalendarExpired != 0 {
+			t.Fatalf("%v unexpected summary: %+v", ts, sum)
+		}
+		if sum.CompletionRate != 100.0 || sum.ByStatus["Y"] != 1 || sum.ByStatus["E"] != 0 || sum.ByStatus["N"] != 0 {
+			t.Fatalf("%v expected natural 1/1=100%%, got %+v", ts, sum)
+		}
+		if !ratios[0].DueToday || ratios[0].SourceID != "s-nat" || ratios[0].CompletionRate != 100.0 {
+			t.Fatalf("%v expected s-nat due first, got %+v", ts, ratios)
+		}
+		if ratios[1].DueToday || ratios[1].SourceID != "s-trade" || ratios[1].OffDayFailed != 1 {
+			t.Fatalf("%v expected s-trade off-day with offDayFailed=1 second, got %+v", ts, ratios)
+		}
+	}
+
+	// 3. Past calendar coverage (2026-12-30 > maxCoveredDate 2026-12-28): MUST NOT disguise expired calendars as off-day.
+	expired := time.Date(2026, 12, 30, 18, 0, 0, 0, loc)
+	sum, _, err = srv.summarizeDashboardCollections(ctx, expired, sourceNames, sourceCals)
+	if err != nil {
+		t.Fatalf("expired: %v", err)
+	}
+	if sum.CalendarExpired != 2 || sum.OffDay != 0 || sum.Eligible != 3 {
+		t.Fatalf("expired calendars must stay eligible/flagged, got %+v", sum)
 	}
 }

@@ -23,15 +23,29 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { formatBytes, formatNumber, formatTimestamp, formatUptime } from '@/lib/format';
 import { systemService } from '@/services';
 
-const STATUS_ITEMS: { code: string; label: string; tone: string }[] = [
+const ELIGIBLE_STATUS_ITEMS: { code: string; label: string; tone: string }[] = [
   { code: 'Y', label: '已采集', tone: 'bg-success' },
   { code: 'N', label: '待采集', tone: 'bg-muted-foreground/50' },
   { code: 'R', label: '采集中', tone: 'bg-info' },
   { code: 'W', label: '等待采集', tone: 'bg-info/70' },
   { code: 'E', label: '采集失败', tone: 'bg-destructive' },
   { code: 'U', label: '待更新结构', tone: 'bg-warning' },
-  { code: 'X', label: '已停采', tone: 'bg-warning/70' },
 ];
+
+// Floor incomplete percentages so 99.96% never displays as 100.0%.
+function floorPct(done: number, total: number): number {
+  if (total <= 0) return 0;
+  if (done >= total) return 100;
+  return Math.floor((done * 1000) / total) / 10;
+}
+
+function formatPctText(count: number, total: number): string {
+  if (total <= 0) return '—';
+  if (count >= total) return '100%';
+  const v = floorPct(count, total);
+  if (v === 0) return count === 0 ? '0%' : '<0.1%';
+  return `${v.toFixed(1)}%`;
+}
 
 const RANGE_OPTIONS = [7, 14, 30] as const;
 
@@ -83,8 +97,56 @@ export function HomePage() {
   const trend = summary?.executions7d?.trend || [];
   const maxDayTotal = Math.max(1, ...trend.map(d => d.total));
   const byStatus = summary?.collections?.byStatus || {};
-  const colTotal = Math.max(1, summary?.collections?.active || 0);
+  const colTotal = summary?.collections?.total ?? (summary ? summary.collections.active + summary.collections.retired : 0);
+  const colPaused = summary?.collections?.paused ?? byStatus.X ?? 0;
+  const colSourceDisabled = summary?.collections?.sourceDisabled ?? 0;
+  const colOffDay = summary?.collections?.offDay ?? 0;
+  const colOffDayFailed = summary?.collections?.offDayFailed ?? 0;
+  const colOffDayRunning = summary?.collections?.offDayRunning ?? 0;
+  const colCalendarExpired = summary?.collections?.calendarExpired ?? 0;
+  const colRetired = summary?.collections?.retired ?? 0;
+  const colActive = summary?.collections?.active ?? 0;
+  // Denominator strictly uses period-eligible tables (current business period due,
+  // unretired, not paused X, source enabled).
+  const colEligible =
+    summary?.collections?.eligible ?? Math.max(0, colActive - colPaused - colSourceDisabled - colOffDay);
+  const doneCount = byStatus.Y || 0;
+  const failedCount = byStatus.E || 0;
+  const runningCount = (byStatus.R || 0) + (byStatus.W || 0);
+  const pendingCount = (byStatus.N || 0) + (byStatus.U || 0);
+  const waitSchemaCount = byStatus.U || 0;
+  const restCount = Math.max(0, colEligible - doneCount - failedCount);
+  const completionRate =
+    summary?.collections?.completionRate != null
+      ? summary.collections.completionRate
+      : floorPct(doneCount, colEligible);
+  const healthStatus = (() => {
+    if (!summary) return { label: '-', variant: 'secondary' as const, message: '加载中…' };
+    if (colEligible === 0) {
+      return {
+        label: '无当期应采',
+        variant: 'secondary' as const,
+        message: colOffDay > 0 ? '当前业务周期无应采表（仅含非采集日/排除表）' : '当前没有纳入采集范围的启用表',
+      };
+    }
+    if (failedCount > 0) {
+      return { label: '需关注', variant: 'destructive' as const, message: `${failedCount} 张当期应采表失败` };
+    }
+    if (runningCount > 0) {
+      return { label: '进行中', variant: 'default' as const, message: `${runningCount} 张当期应采表正在执行/排队` };
+    }
+    if (pendingCount > 0) {
+      const msg =
+        waitSchemaCount > 0 && byStatus.N === 0
+          ? `${waitSchemaCount} 张当期应采表待更新结构`
+          : `${pendingCount} 张当期应采表待完成`;
+      return { label: '待完成', variant: 'warning' as const, message: msg };
+    }
+    return { label: '健康', variant: 'success' as const, message: '当期应采表全部完成' };
+  })();
   const sourceRatios = summary?.sourceRatios || [];
+  const dueSourceRatios = sourceRatios.filter(sr => sr.dueToday !== false && sr.total > 0);
+  const offDaySourceRatios = sourceRatios.filter(sr => sr.total === 0 && (sr.offDay || 0) > 0);
 
   const pulse = analytics?.hourlyPulse24h || [];
   const maxPulse = Math.max(1, ...pulse.map(p => p.total));
@@ -134,20 +196,112 @@ export function HomePage() {
         </Alert>
       )}
 
+      {/* Today collection health hero (aligned with addax-admin HealthHero) */}
+      <Card>
+        <CardContent className="grid grid-cols-1 items-center gap-5 py-4 lg:grid-cols-[minmax(0,1.25fr)_minmax(280px,0.75fr)]">
+          <div className="space-y-2">
+            <div className="text-xs font-medium text-muted-foreground">今日采集健康度</div>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="font-mono text-3xl font-bold leading-none tabular-nums">
+                {summary ? completionRate.toFixed(1) : '-'}
+                <span className="ml-0.5 text-lg font-semibold text-muted-foreground">%</span>
+              </div>
+              <Badge variant={healthStatus.variant}>{healthStatus.label}</Badge>
+              <span className="text-xs text-muted-foreground">{healthStatus.message}</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground tabular-nums">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="size-2 rounded-full bg-success" />
+                已采 <b className="font-semibold text-foreground">{doneCount}</b>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="size-2 rounded-full bg-info" />
+                进行中 <b className="font-semibold text-foreground">{runningCount}</b>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="size-2 rounded-full bg-destructive" />
+                失败 <b className={`font-semibold ${failedCount > 0 ? 'text-destructive' : 'text-foreground'}`}>{failedCount}</b>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="size-2 rounded-full bg-muted-foreground/50" />
+                待采 <b className="font-semibold text-foreground">{pendingCount}</b>
+              </span>
+              <span className="text-muted-foreground/80">
+                当期应采 {colEligible} / {colTotal} 张
+                {(colPaused > 0 || colSourceDisabled > 0 || colOffDay > 0) && (
+                  <>
+                    （排除：停采 {colPaused}
+                    {colSourceDisabled > 0 ? ` · 源停用 ${colSourceDisabled}` : ''}
+                    {colOffDay > 0 ? ` · 非采集日 ${colOffDay}` : ''}）
+                  </>
+                )}
+              </span>
+            </div>
+            {(colOffDayFailed > 0 || colOffDayRunning > 0 || colCalendarExpired > 0) && (
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] tabular-nums">
+                {colOffDayFailed > 0 && (
+                  <span className="font-medium text-destructive">
+                    非采集日存在 {colOffDayFailed} 张未解决失败（未计入当期分母）
+                  </span>
+                )}
+                {colOffDayRunning > 0 && (
+                  <span className="text-info">
+                    非采集日有 {colOffDayRunning} 张正在执行/排队
+                  </span>
+                )}
+                {colCalendarExpired > 0 && (
+                  <span className="text-warning">
+                    含 {colCalendarExpired} 张日历已过期表（未按休市排除）
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-lg border border-border bg-muted/30 px-4 py-3">
+            <div className="mb-2 flex items-center justify-between text-[11px] text-muted-foreground tabular-nums">
+              <span>当期应采进度</span>
+              <span className="font-mono font-medium text-foreground">{doneCount} / {colEligible}</span>
+            </div>
+            <div className="flex h-3 gap-0.5 overflow-hidden rounded-full bg-muted">
+              {doneCount > 0 && (
+                <div className="bg-success" style={{ flexGrow: doneCount, flexBasis: 0 }} />
+              )}
+              {failedCount > 0 && (
+                <div className="min-w-[4px] bg-destructive" style={{ flexGrow: failedCount, flexBasis: 0 }} />
+              )}
+              {restCount > 0 && (
+                <div className="min-w-[3px] bg-muted-foreground/30" style={{ flexGrow: restCount, flexBasis: 0 }} />
+              )}
+            </div>
+            <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+              <span className="tabular-nums">完成率 {summary ? `${completionRate.toFixed(1)}%` : '-'}</span>
+              <span>周期 {summary?.dayCut?.periodDate || '-'} · 排除停采/停用源/休市</span>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
       {/* Top KPI row */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <Link to="/table" className="block">
           <Card className="h-full transition-colors hover:border-primary/40">
             <CardContent className="space-y-1.5 py-4">
               <div className="flex items-center justify-between text-xs text-muted-foreground">
-                <span>活跃采集表</span>
+                <span>当期应采表</span>
                 <Table2 className="size-4" />
               </div>
               <div className="font-mono text-2xl font-semibold tabular-nums">
-                {summary ? summary.collections.active : '-'}
+                {summary ? colEligible : '-'}
+                {summary && (
+                  <span className="ml-1.5 text-sm font-normal text-muted-foreground">/ {colTotal}</span>
+                )}
               </div>
               <div className="text-xs text-muted-foreground tabular-nums">
-                已采 {byStatus.Y || 0} · 失败 {byStatus.E || 0} · 停采 {summary?.collections.paused || 0}
+                停采(X) {colPaused}
+                {colSourceDisabled > 0 ? ` · 源停用 ${colSourceDisabled}` : ''}
+                {colOffDay > 0 ? ` · 休市 ${colOffDay}` : ''}
+                {' · '}退役 {colRetired}
               </div>
             </CardContent>
           </Card>
@@ -290,13 +444,14 @@ export function HomePage() {
             </Card>
 
             <Card>
-              <CardHeader className="border-b border-border py-3">
+              <CardHeader className="flex-row items-center justify-between border-b border-border py-3">
                 <CardTitle className="text-sm">采集表状态分布</CardTitle>
+                <span className="text-[11px] text-muted-foreground tabular-nums">分母：应采 {colEligible}</span>
               </CardHeader>
               <CardContent className="space-y-2.5 py-4">
-                {STATUS_ITEMS.map(it => {
+                {ELIGIBLE_STATUS_ITEMS.map(it => {
                   const count = byStatus[it.code] || 0;
-                  const pct = Math.round((count / colTotal) * 100);
+                  const pct = colEligible > 0 ? (count >= colEligible ? 100 : floorPct(count, colEligible)) : 0;
                   return (
                     <div key={it.code} className="space-y-1">
                       <div className="flex items-center justify-between text-xs">
@@ -304,7 +459,12 @@ export function HomePage() {
                           <span className="font-mono text-[11px] text-muted-foreground">{it.code}</span>
                           <span>{it.label}</span>
                         </span>
-                        <span className="font-mono tabular-nums">{count}</span>
+                        <span className="font-mono tabular-nums">
+                          {count}
+                          <span className="ml-1.5 inline-block w-11 text-right text-[11px] text-muted-foreground">
+                            {formatPctText(count, colEligible)}
+                          </span>
+                        </span>
                       </div>
                       <div className="h-1.5 overflow-hidden rounded-full bg-muted">
                         <div className={`h-full rounded-full ${it.tone}`} style={{ width: `${count > 0 ? Math.max(4, pct) : 0}%` }} />
@@ -312,8 +472,35 @@ export function HomePage() {
                     </div>
                   );
                 })}
-                <div className="pt-1 text-right text-xs text-muted-foreground">
-                  已退役 {summary?.collections.retired ?? 0} 条 · <Link to="/table" className="text-primary hover:underline">查看全部</Link>
+                <div className="space-y-1 border-t border-border pt-2.5 text-xs text-muted-foreground">
+                  <div className="flex items-center justify-between">
+                    <span className="flex items-center gap-1.5">
+                      <span className="font-mono text-[11px]">X</span>
+                      <span>已停采（不计入完成率）</span>
+                    </span>
+                    <span className="font-mono tabular-nums text-foreground">{colPaused}</span>
+                  </div>
+                  {colOffDay > 0 && (
+                    <div className="flex items-center justify-between">
+                      <span>
+                        非当期日历 / 休市
+                        {colOffDayFailed > 0 && (
+                          <span className="ml-1 text-[11px] font-medium text-destructive">含失败 {colOffDayFailed}</span>
+                        )}
+                      </span>
+                      <span className="font-mono tabular-nums text-foreground">{colOffDay}</span>
+                    </div>
+                  )}
+                  {colSourceDisabled > 0 && (
+                    <div className="flex items-center justify-between">
+                      <span>源已停用（不计入完成率）</span>
+                      <span className="font-mono tabular-nums text-foreground">{colSourceDisabled}</span>
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between pt-0.5 text-[11px]">
+                    <span>已退役 {colRetired} / 总计 {colTotal} 条</span>
+                    <Link to="/table" className="text-primary hover:underline">查看全部</Link>
+                  </div>
                 </div>
               </CardContent>
             </Card>
@@ -327,40 +514,69 @@ export function HomePage() {
                   <Database className="size-4 text-primary" />
                   采集源完成率（按完成率升序）
                 </CardTitle>
+                <div className="mt-0.5 text-[11px] text-muted-foreground">
+                  仅统计当前周期应采表（启用源 · 未停采 X · 未退役 · 日历命中）；未完成时向下取整
+                </div>
               </div>
               <Link to="/table" className="text-xs text-primary hover:underline">前往采集表</Link>
             </CardHeader>
-            <CardContent className="py-3">
-              {sourceRatios.length === 0 ? (
-                <div className="py-6 text-center text-xs text-muted-foreground">暂无活跃采集源数据。</div>
+            <CardContent className="space-y-3 py-3">
+              {dueSourceRatios.length === 0 ? (
+                <div className="py-6 text-center text-xs text-muted-foreground">当前周期暂无应采采集源数据。</div>
               ) : (
                 <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
-                  {sourceRatios.slice(0, 9).map(sr => {
-                    const barColor =
+                  {dueSourceRatios.slice(0, 9).map(sr => {
+                    const gap = Math.max(0, sr.total - sr.done);
+                    const rest = Math.max(0, sr.total - sr.done - sr.failed);
+                    const pctText = formatPctText(sr.done, sr.total);
+                    const valueTone =
+                      gap === 0
+                        ? 'text-success'
+                        : sr.failed > 0
+                          ? 'text-destructive'
+                          : 'text-warning';
+                    const gapText =
                       sr.failed > 0
-                        ? 'bg-destructive'
-                        : sr.completionRate >= 100
-                          ? 'bg-success'
-                          : 'bg-info';
+                        ? `失败 ${sr.failed}`
+                        : sr.running > 0
+                          ? `进行中 ${sr.running}`
+                          : gap > 0
+                            ? `差 ${gap} 张`
+                            : '全部完成';
+                    const tooltip = `${sr.sourceName}：当期已完成 ${sr.done} / ${sr.total}，失败 ${sr.failed}，待采 ${sr.pending}，排队/进行中 ${sr.running}${sr.offDay ? `，另有休市 ${sr.offDay} 张` : ''}`;
                     return (
                       <Link
                         key={sr.sourceId}
                         to={`/table?sourceId=${encodeURIComponent(sr.sourceId)}`}
-                        className="block rounded-md border border-border p-3 transition-colors hover:border-primary/40"
+                        title={tooltip}
+                        className={`block rounded-md border p-3 transition-colors hover:border-primary/40 ${
+                          sr.failed > 0 ? 'border-destructive/35 bg-destructive/5' : 'border-border'
+                        }`}
                       >
                         <div className="flex items-center justify-between gap-2 text-xs">
                           <span className="truncate font-medium">{sr.sourceName}</span>
-                          <span className={`font-mono font-semibold tabular-nums ${sr.failed > 0 ? 'text-destructive' : ''}`}>
-                            {sr.completionRate.toFixed(1)}%
+                          <span className={`font-mono font-semibold tabular-nums ${valueTone}`}>
+                            {pctText}
                           </span>
                         </div>
-                        <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-muted">
-                          <div className={`h-full rounded-full ${barColor}`} style={{ width: `${Math.min(100, sr.completionRate)}%` }} />
+                        <div className="mt-2 flex h-2 gap-0.5 overflow-hidden rounded-full bg-muted">
+                          {sr.done > 0 && (
+                            <div className="bg-success" style={{ flexGrow: sr.done, flexBasis: 0 }} />
+                          )}
+                          {sr.failed > 0 && (
+                            <div className="min-w-[4px] bg-destructive" style={{ flexGrow: sr.failed, flexBasis: 0 }} />
+                          )}
+                          {rest > 0 && (
+                            <div className="min-w-[3px] bg-muted-foreground/30" style={{ flexGrow: rest, flexBasis: 0 }} />
+                          )}
                         </div>
                         <div className="mt-1.5 flex items-center justify-between text-[11px] text-muted-foreground tabular-nums">
-                          <span>已采 {sr.done}/{sr.total}</span>
                           <span>
-                            {sr.failed > 0 ? `失败 ${sr.failed}` : sr.running > 0 ? `进行中 ${sr.running}` : sr.pending > 0 ? `待采 ${sr.pending}` : '全部完成'}
+                            已采 {sr.done}/{sr.total}
+                            {(sr.offDay || 0) > 0 && <span className="ml-1">· 休市 {sr.offDay}</span>}
+                          </span>
+                          <span className={sr.failed > 0 ? 'text-destructive' : gap > 0 ? 'text-warning' : 'text-success'}>
+                            {gapText}
                           </span>
                         </div>
                       </Link>
@@ -368,9 +584,31 @@ export function HomePage() {
                   })}
                 </div>
               )}
-              {sourceRatios.length > 9 && (
-                <div className="mt-2 text-right text-xs text-muted-foreground">
-                  已优先显示完成率最低的 9 个源（共 {sourceRatios.length} 个）
+              {dueSourceRatios.length > 9 && (
+                <div className="text-right text-xs text-muted-foreground">
+                  已优先显示完成率最低的 9 个当期应采源（共 {dueSourceRatios.length} 个）
+                </div>
+              )}
+              {offDaySourceRatios.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 border-t border-border pt-2.5 text-xs">
+                  <span className="text-muted-foreground">非当期日历（休市）：</span>
+                  {offDaySourceRatios.map(sr => (
+                    <Link
+                      key={sr.sourceId}
+                      to={`/table?sourceId=${encodeURIComponent(sr.sourceId)}`}
+                      className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] transition-colors hover:border-primary/40 ${
+                        (sr.offDayFailed || 0) > 0
+                          ? 'border-destructive/40 bg-destructive/5 text-destructive'
+                          : 'border-border bg-muted/40 text-muted-foreground'
+                      }`}
+                    >
+                      <span>{sr.sourceName}</span>
+                      <span className="font-mono tabular-nums">({sr.offDay}表)</span>
+                      {(sr.offDayFailed || 0) > 0 && (
+                        <span className="font-medium">· 遗留失败 {sr.offDayFailed}</span>
+                      )}
+                    </Link>
+                  ))}
                 </div>
               )}
             </CardContent>

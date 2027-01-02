@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"math"
 	"net/http"
 	"sort"
@@ -25,12 +26,32 @@ type dashboardDayPoint struct {
 type dashboardSourceRatio struct {
 	SourceID       string  `json:"sourceId"`
 	SourceName     string  `json:"sourceName"`
+	Calendar       string  `json:"calendar,omitempty"`
+	DueToday       bool    `json:"dueToday"`
 	Total          int     `json:"total"`
 	Done           int     `json:"done"`
 	Failed         int     `json:"failed"`
 	Running        int     `json:"running"`
 	Pending        int     `json:"pending"`
+	OffDay         int     `json:"offDay,omitempty"`
+	OffDayFailed   int     `json:"offDayFailed,omitempty"`
+	OffDayRunning  int     `json:"offDayRunning,omitempty"`
 	CompletionRate float64 `json:"completionRate"`
+}
+
+type dashboardCollectionsSummary struct {
+	Total           int
+	Active          int
+	Eligible        int
+	Paused          int
+	SourceDisabled  int
+	OffDay          int
+	OffDayFailed    int
+	OffDayRunning   int
+	CalendarExpired int
+	Retired         int
+	CompletionRate  float64
+	ByStatus        map[string]int
 }
 
 type dashboardSourceContribution struct {
@@ -106,6 +127,17 @@ func round1(v float64) float64 {
 	return math.Round(v*10) / 10
 }
 
+// floorPercent floors incomplete ratios to one decimal so 99.96% never reads as 100.0%.
+func floorPercent(done, total int) float64 {
+	if total <= 0 {
+		return 0
+	}
+	if done >= total {
+		return 100.0
+	}
+	return math.Floor(float64(done)*1000/float64(total)) / 10
+}
+
 // dedupExecutionStats collapses repeated runs of the same (collection_id, biz_date)
 // down to the latest execution so retries do not double-count rows, bytes, or SLA
 // samples. Runs without a collection_id or biz_date are preserved individually.
@@ -145,6 +177,172 @@ func dedupExecutionStats(rows []store.ExecutionStatRow) []store.ExecutionStatRow
 	return out
 }
 
+// summarizeDashboardCollections computes period-aware collection health metrics
+// using BusinessPeriodDate(now) so non-business days (e.g. WORK_DAY / TRADE_DAY
+// after Saturday cutover or on Sunday) leave the denominator while Saturday
+// pre-cutover keeps Friday's business period. Expired calendars stay visible and
+// are never disguised as off-days.
+func (s *Server) summarizeDashboardCollections(
+	ctx context.Context,
+	now time.Time,
+	sourceNames map[string]string,
+	sourceCalendars map[string]string,
+) (dashboardCollectionsSummary, []dashboardSourceRatio, error) {
+	cal := s.scheduler.Calendar()
+	periodDate := cal.BusinessPeriodDate(ctx, now)
+	verdictCache := make(map[string]scheduler.CalendarVerdict, 3)
+	evalCal := func(normCal string) scheduler.CalendarVerdict {
+		if v, ok := verdictCache[normCal]; ok {
+			return v
+		}
+		v := cal.Evaluate(ctx, normCal, periodDate)
+		verdictCache[normCal] = v
+		return v
+	}
+
+	summary := dashboardCollectionsSummary{
+		ByStatus: map[string]int{
+			store.CollectionStatusNotCollected: 0,
+			store.CollectionStatusWaiting:      0,
+			store.CollectionStatusRunning:      0,
+			store.CollectionStatusCollected:    0,
+			store.CollectionStatusFailed:       0,
+			store.CollectionStatusWaitSchema:   0,
+			store.CollectionStatusPaused:       0,
+		},
+	}
+
+	cols, err := s.store.ListCollections(ctx, store.CollectionFilter{Scope: store.ScopeAll})
+	if err != nil {
+		return summary, nil, err
+	}
+
+	ratioMap := make(map[string]*dashboardSourceRatio)
+	getRatio := func(sid string) *dashboardSourceRatio {
+		if rm := ratioMap[sid]; rm != nil {
+			return rm
+		}
+		name := sourceNames[sid]
+		if name == "" {
+			name = sid
+		}
+		rm := &dashboardSourceRatio{
+			SourceID:   sid,
+			SourceName: name,
+			Calendar:   scheduler.NormalizeCalendar(sourceCalendars[sid]),
+		}
+		ratioMap[sid] = rm
+		return rm
+	}
+
+	for _, c := range cols {
+		summary.Total++
+		if c.RetiredAt > 0 {
+			summary.Retired++
+			continue
+		}
+		summary.Active++
+		if c.Paused {
+			summary.Paused++
+			summary.ByStatus[store.CollectionStatusPaused]++
+			continue
+		}
+		if !c.SourceEnabled {
+			summary.SourceDisabled++
+			continue
+		}
+
+		st := strings.ToUpper(strings.TrimSpace(c.CollectionStatus))
+		if st == "" {
+			st = store.CollectionStatusNotCollected
+		}
+
+		effCal := strings.TrimSpace(c.Calendar)
+		if effCal == "" {
+			effCal = sourceCalendars[c.SourceID]
+		}
+		normCal := scheduler.NormalizeCalendar(effCal)
+		verdict := evalCal(normCal)
+
+		sid := strings.TrimSpace(c.SourceID)
+		if verdict.Reason == scheduler.ReasonNotBusinessDay {
+			summary.OffDay++
+			if st == store.CollectionStatusFailed {
+				summary.OffDayFailed++
+			} else if st == store.CollectionStatusRunning || st == store.CollectionStatusWaiting {
+				summary.OffDayRunning++
+			}
+			if sid != "" {
+				rm := getRatio(sid)
+				rm.OffDay++
+				if st == store.CollectionStatusFailed {
+					rm.OffDayFailed++
+				} else if st == store.CollectionStatusRunning || st == store.CollectionStatusWaiting {
+					rm.OffDayRunning++
+				}
+			}
+			continue
+		}
+
+		if verdict.Reason == scheduler.ReasonCalendarExpired {
+			summary.CalendarExpired++
+		}
+		summary.Eligible++
+		summary.ByStatus[st]++
+
+		if sid == "" {
+			continue
+		}
+		rm := getRatio(sid)
+		rm.DueToday = true
+		rm.Total++
+		switch st {
+		case store.CollectionStatusCollected:
+			rm.Done++
+		case store.CollectionStatusFailed:
+			rm.Failed++
+		case store.CollectionStatusRunning, store.CollectionStatusWaiting:
+			rm.Running++
+		default:
+			rm.Pending++
+		}
+	}
+
+	summary.CompletionRate = floorPercent(summary.ByStatus[store.CollectionStatusCollected], summary.Eligible)
+
+	sourceRatios := make([]dashboardSourceRatio, 0, len(ratioMap))
+	for _, rm := range ratioMap {
+		rm.CompletionRate = floorPercent(rm.Done, rm.Total)
+		sourceRatios = append(sourceRatios, *rm)
+	}
+	sort.Slice(sourceRatios, func(i, j int) bool {
+		// Due-today sources always precede off-day-only sources so inactive
+		// calendars never mask or dilute incomplete sources.
+		iDue := sourceRatios[i].Total > 0
+		jDue := sourceRatios[j].Total > 0
+		if iDue != jDue {
+			return iDue
+		}
+		if iDue {
+			if sourceRatios[i].CompletionRate != sourceRatios[j].CompletionRate {
+				return sourceRatios[i].CompletionRate < sourceRatios[j].CompletionRate
+			}
+			if sourceRatios[i].Failed != sourceRatios[j].Failed {
+				return sourceRatios[i].Failed > sourceRatios[j].Failed
+			}
+		} else {
+			if sourceRatios[i].OffDayFailed != sourceRatios[j].OffDayFailed {
+				return sourceRatios[i].OffDayFailed > sourceRatios[j].OffDayFailed
+			}
+			if sourceRatios[i].OffDayRunning != sourceRatios[j].OffDayRunning {
+				return sourceRatios[i].OffDayRunning > sourceRatios[j].OffDayRunning
+			}
+		}
+		return sourceRatios[i].SourceName < sourceRatios[j].SourceName
+	})
+	return summary, sourceRatios, nil
+}
+
 func (s *Server) handleDashboardSummary(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	now := time.Now()
@@ -159,9 +357,11 @@ func (s *Server) handleDashboardSummary(w http.ResponseWriter, r *http.Request) 
 	// 1. Datasources
 	var readers, writers, dsDisabled int
 	sourceNames := make(map[string]string)
+	sourceCalendars := make(map[string]string)
 	if dss, err := s.store.ListDataSources(ctx); err == nil {
 		for _, ds := range dss {
 			sourceNames[ds.ID] = ds.Name
+			sourceCalendars[ds.ID] = ds.Calendar
 			if strings.EqualFold(ds.Kind, "writer") {
 				writers++
 			} else {
@@ -177,88 +377,13 @@ func (s *Server) handleDashboardSummary(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// 2. Collections, daily status distribution & per-source completion ratios
-	byStatus := map[string]int{
-		store.CollectionStatusNotCollected: 0,
-		store.CollectionStatusWaiting:      0,
-		store.CollectionStatusRunning:      0,
-		store.CollectionStatusCollected:    0,
-		store.CollectionStatusFailed:       0,
-		store.CollectionStatusWaitSchema:   0,
-		store.CollectionStatusPaused:       0,
-	}
-	ratioMap := make(map[string]*dashboardSourceRatio)
-	var colActive, colPaused, colRetired int
-	if cols, err := s.store.ListCollections(ctx, store.CollectionFilter{Scope: store.ScopeAll}); err == nil {
-		for _, c := range cols {
-			if c.RetiredAt > 0 {
-				colRetired++
-				continue
-			}
-			colActive++
-			if c.Paused {
-				colPaused++
-				byStatus[store.CollectionStatusPaused]++
-				continue
-			}
-			st := strings.ToUpper(strings.TrimSpace(c.CollectionStatus))
-			if st == "" {
-				st = store.CollectionStatusNotCollected
-			}
-			byStatus[st]++
-
-			sid := strings.TrimSpace(c.SourceID)
-			if sid == "" {
-				continue
-			}
-			rm := ratioMap[sid]
-			if rm == nil {
-				name := sourceNames[sid]
-				if name == "" {
-					name = sid
-				}
-				rm = &dashboardSourceRatio{SourceID: sid, SourceName: name}
-				ratioMap[sid] = rm
-			}
-			rm.Total++
-			switch st {
-			case store.CollectionStatusCollected:
-				rm.Done++
-			case store.CollectionStatusFailed:
-				rm.Failed++
-			case store.CollectionStatusRunning, store.CollectionStatusWaiting:
-				rm.Running++
-			default:
-				rm.Pending++
-			}
-		}
-	} else {
+	// 2. Collections, period-aware daily status distribution & per-source completion ratios.
+	colSummary, sourceRatios, err := s.summarizeDashboardCollections(ctx, now, sourceNames, sourceCalendars)
+	if err != nil {
 		s.logf("ERROR: dashboard summary failed to list collections: %v", err)
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-
-	sourceRatios := make([]dashboardSourceRatio, 0, len(ratioMap))
-	for _, rm := range ratioMap {
-		if rm.Total > 0 {
-			// Floor incomplete ratios so 99.96% never displays as 100.0%.
-			if rm.Done == rm.Total {
-				rm.CompletionRate = 100.0
-			} else {
-				rm.CompletionRate = math.Floor(float64(rm.Done)*1000/float64(rm.Total)) / 10
-			}
-		}
-		sourceRatios = append(sourceRatios, *rm)
-	}
-	sort.Slice(sourceRatios, func(i, j int) bool {
-		if sourceRatios[i].CompletionRate != sourceRatios[j].CompletionRate {
-			return sourceRatios[i].CompletionRate < sourceRatios[j].CompletionRate
-		}
-		if sourceRatios[i].Failed != sourceRatios[j].Failed {
-			return sourceRatios[i].Failed > sourceRatios[j].Failed
-		}
-		return sourceRatios[i].SourceName < sourceRatios[j].SourceName
-	})
 
 	// 3. Workers (using effectiveSlots after NODE_WEIGHTS)
 	workers := s.scheduler.ListWorkers()
@@ -388,10 +513,18 @@ func (s *Server) handleDashboardSummary(w http.ResponseWriter, r *http.Request) 
 			"disabled": dsDisabled,
 		},
 		"collections": map[string]any{
-			"active":   colActive,
-			"paused":   colPaused,
-			"retired":  colRetired,
-			"byStatus": byStatus,
+			"total":           colSummary.Total,
+			"active":          colSummary.Active,
+			"eligible":        colSummary.Eligible,
+			"paused":          colSummary.Paused,
+			"sourceDisabled":  colSummary.SourceDisabled,
+			"offDay":          colSummary.OffDay,
+			"offDayFailed":    colSummary.OffDayFailed,
+			"offDayRunning":   colSummary.OffDayRunning,
+			"calendarExpired": colSummary.CalendarExpired,
+			"retired":         colSummary.Retired,
+			"completionRate":  colSummary.CompletionRate,
+			"byStatus":        colSummary.ByStatus,
 		},
 		"workers": map[string]any{
 			"online":      len(workers),
