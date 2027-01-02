@@ -111,7 +111,7 @@ func (eng *AlertEngine) RecordExecutionOutcome(ctx context.Context, ex *store.Ex
 			logTail = sb.String()
 		}
 
-		cf := ClassifyFailure("", ex.ErrorMessage, logTail)
+		cf := ClassifyFailureWithExitCode(ex.ExitCode, "", ex.ErrorMessage, logTail)
 		now := time.Now().UnixMilli()
 		fact := &store.FailureFact{
 			ID:             "ff-" + randomHex(6),
