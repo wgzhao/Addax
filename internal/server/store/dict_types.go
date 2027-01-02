@@ -117,6 +117,7 @@ type DictStore interface {
 	CreateDayCutRun(ctx context.Context, run *DayCutRun) error
 	UpdateDayCutRun(ctx context.Context, run *DayCutRun) error
 	GetLatestDayCutRunForDate(ctx context.Context, bizDate string) (*DayCutRun, error)
+	GetLatestSucceededDayCutRun(ctx context.Context, bizDate string) (*DayCutRun, error)
 	HasSucceededDayCutRun(ctx context.Context, bizDate string) (bool, error)
 	ListDayCutRuns(ctx context.Context, limit int) ([]DayCutRun, error)
 }

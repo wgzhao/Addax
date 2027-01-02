@@ -452,6 +452,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		normalized[key] = val
 	}
 
+	prevSwitchTime, _, _ := s.scheduler.Calendar().SwitchTime(r.Context())
+	prevTimezone := s.scheduler.Calendar().Location(r.Context()).String()
+
 	now := time.Now().UnixMilli()
 	for key, val := range normalized {
 		remark := ""
@@ -471,6 +474,11 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.scheduler.Calendar().Invalidate()
+	_, touchedSwitch := normalized[store.SettingSwitchTime]
+	_, touchedTZ := normalized[store.SettingTimezone]
+	if touchedSwitch || touchedTZ {
+		s.scheduler.RescheduleDayCut(r.Context(), prevSwitchTime, prevTimezone)
+	}
 	if nw, touchedWeights := normalized[store.SettingNodeWeights]; touchedWeights {
 		s.scheduler.InvalidateConcurrencyConfig()
 		s.logf("INFO: updated %s=%s", store.SettingNodeWeights, nw)
@@ -556,6 +564,13 @@ func (s *Server) handleUpsertDictItem(w http.ResponseWriter, r *http.Request) {
 		req.ItemValue = canon
 	}
 
+	isDayCutSetting := code == store.DictCodeSystemConfig && (key == store.SettingSwitchTime || key == store.SettingTimezone)
+	var prevSwitchTime, prevTimezone string
+	if isDayCutSetting {
+		prevSwitchTime, _, _ = s.scheduler.Calendar().SwitchTime(r.Context())
+		prevTimezone = s.scheduler.Calendar().Location(r.Context()).String()
+	}
+
 	item := &store.SysItem{
 		DictCode:  code,
 		ItemKey:   key,
@@ -569,6 +584,9 @@ func (s *Server) handleUpsertDictItem(w http.ResponseWriter, r *http.Request) {
 	}
 	if code == store.DictCodeSystemConfig || code == store.DictCodeTradeDay || code == store.DictCodeWorkDay {
 		s.scheduler.Calendar().Invalidate()
+	}
+	if isDayCutSetting {
+		s.scheduler.RescheduleDayCut(r.Context(), prevSwitchTime, prevTimezone)
 	}
 	if code == store.DictCodeSystemConfig && key == store.SettingNodeWeights {
 		s.scheduler.InvalidateConcurrencyConfig()
@@ -591,12 +609,21 @@ func (s *Server) handleDeleteDictItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := strings.TrimSpace(r.PathValue("key"))
+	isDayCutSetting := code == store.DictCodeSystemConfig && (key == store.SettingSwitchTime || key == store.SettingTimezone)
+	var prevSwitchTime, prevTimezone string
+	if isDayCutSetting {
+		prevSwitchTime, _, _ = s.scheduler.Calendar().SwitchTime(r.Context())
+		prevTimezone = s.scheduler.Calendar().Location(r.Context()).String()
+	}
 	if err := s.store.DeleteSysItem(r.Context(), code, key); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if code == store.DictCodeSystemConfig || code == store.DictCodeTradeDay || code == store.DictCodeWorkDay {
 		s.scheduler.Calendar().Invalidate()
+	}
+	if isDayCutSetting {
+		s.scheduler.RescheduleDayCut(r.Context(), prevSwitchTime, prevTimezone)
 	}
 	if code == store.DictCodeSystemConfig && key == store.SettingNodeWeights {
 		s.scheduler.InvalidateConcurrencyConfig()

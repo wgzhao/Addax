@@ -610,6 +610,16 @@ func (s *sqlStore) GetLatestDayCutRunForDate(ctx context.Context, bizDate string
 	return scanDayCutRun(row)
 }
 
+func (s *sqlStore) GetLatestSucceededDayCutRun(ctx context.Context, bizDate string) (*DayCutRun, error) {
+	row := s.db.QueryRowContext(ctx, s.rebind(
+		`SELECT id, biz_date, trigger_type, status, stage,
+			tables_total, tables_refreshed, tables_changed, tables_skipped, tables_failed, contract_errors,
+			error_message, details_json, started_at, finished_at
+		 FROM day_cut_runs WHERE biz_date = ? AND status IN (?, ?) ORDER BY started_at DESC LIMIT 1`,
+	), bizDate, DayCutStatusSuccess, DayCutStatusPartial)
+	return scanDayCutRun(row)
+}
+
 func (s *sqlStore) HasSucceededDayCutRun(ctx context.Context, bizDate string) (bool, error) {
 	var count int
 	err := s.db.QueryRowContext(ctx, s.rebind(
