@@ -929,6 +929,81 @@ func (s *sqlStore) ListCollectionsPage(ctx context.Context, filter CollectionFil
 	return out, total, nil
 }
 
+// ListCollectionOptions returns lightweight collection summaries for pickers.
+// It queries limit+1 rows to report hasMore without executing COUNT(*) or
+// joining executions/partition_bindings/JSON override columns.
+func (s *sqlStore) ListCollectionOptions(ctx context.Context, filter CollectionFilter, limit int) ([]CollectionOption, bool, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	scope := strings.ToLower(strings.TrimSpace(filter.Scope))
+	if scope == "" {
+		scope = ScopeAll
+	}
+
+	var conds []string
+	var args []any
+	switch scope {
+	case ScopeActive:
+		conds = append(conds, "c.retired_at = 0")
+	case ScopeRetired:
+		conds = append(conds, "c.retired_at > 0")
+	case ScopeAll:
+		// no retired filter
+	default:
+		conds = append(conds, "c.retired_at = 0")
+	}
+
+	if srcID := strings.TrimSpace(filter.SourceID); srcID != "" {
+		conds = append(conds, "c.source_id = ?")
+		args = append(args, srcID)
+	}
+	if q := strings.ToLower(strings.TrimSpace(filter.Query)); q != "" {
+		like := "%" + escapeLikePattern(q) + "%"
+		conds = append(conds, `(LOWER(c.id) LIKE ? ESCAPE '\' OR LOWER(c.name) LIKE ? ESCAPE '\' OR LOWER(CASE WHEN c.source_schema <> '' THEN c.source_schema || '.' || c.source_table ELSE c.source_table END) LIKE ? ESCAPE '\' OR LOWER(CASE WHEN c.target_schema <> '' THEN c.target_schema || '.' || c.target_table ELSE c.target_table END) LIKE ? ESCAPE '\' OR LOWER(COALESCE(src.name, '')) LIKE ? ESCAPE '\')`)
+		args = append(args, like, like, like, like, like)
+	}
+
+	whereClause := ""
+	if len(conds) > 0 {
+		whereClause = " WHERE " + strings.Join(conds, " AND ")
+	}
+	args = append(args, limit+1)
+	query := `
+		SELECT c.id, c.name, c.source_id, COALESCE(src.name, ''),
+		       c.source_schema, c.source_table, c.retired_at
+		FROM collections c
+		LEFT JOIN datasources src ON src.id = c.source_id
+	` + whereClause + ` ORDER BY c.source_schema ASC, c.source_table ASC, c.id DESC LIMIT ?`
+
+	rows, err := s.query(ctx, query, args...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+
+	out := make([]CollectionOption, 0, min(limit, 64))
+	hasMore := false
+	for rows.Next() {
+		var opt CollectionOption
+		if err := rows.Scan(
+			&opt.ID, &opt.Name, &opt.SourceID, &opt.SourceName,
+			&opt.SourceSchema, &opt.SourceTable, &opt.RetiredAt,
+		); err != nil {
+			return nil, false, err
+		}
+		if len(out) >= limit {
+			hasMore = true
+			break
+		}
+		out = append(out, opt)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	return out, hasMore, nil
+}
+
 func (s *sqlStore) GetCollection(ctx context.Context, id string) (*Collection, error) {
 	row := s.queryRow(ctx, collectionSelectJoined+` WHERE c.id = ?`, id)
 	col, err := scanCollection(row)
