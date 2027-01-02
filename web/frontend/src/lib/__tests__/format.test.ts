@@ -7,6 +7,7 @@ import {
   formatNumber,
   formatTimestamp,
   formatUptime,
+  groupBizDatesByCalendar,
   isTerminalStatus,
   labelsToList,
   parseLabelsList,
@@ -140,5 +141,28 @@ describe('redirect and business date guards', () => {
     expect(resolveBizDate(status, 'trade_day')).toBe('2026-12-30');
     expect(resolveBizDate(status, 'WORK_DAY')).toBe('2026-12-31');
     expect(resolveBizDate(null)).toBe('');
+  });
+
+  it('groups batch targets by calendar and resolves each business date independently', () => {
+    const status = {
+      globalBizDate: '2026-12-31',
+      calendars: {
+        NATURAL_DAY: { businessDate: '2027-01-01' },
+        TRADE_DAY: { businessDate: '2026-12-30' },
+      },
+    };
+    expect(
+      groupBizDatesByCalendar(
+        [{ calendar: 'natural_day' }, { calendar: '' }, { calendar: 'TRADE_DAY' }, { calendar: 'WORK_DAY' }],
+        status
+      )
+    ).toEqual([
+      { calendar: 'NATURAL_DAY', label: '自然日', bizDate: '2027-01-01', count: 2 },
+      { calendar: 'TRADE_DAY', label: '交易日', bizDate: '2026-12-30', count: 1 },
+      { calendar: 'WORK_DAY', label: '工作日', bizDate: '2026-12-31', count: 1 },
+    ]);
+    expect(groupBizDatesByCalendar([{ calendar: 'TRADE_DAY' }], null)).toEqual([
+      { calendar: 'TRADE_DAY', label: '交易日', bizDate: '', count: 1 },
+    ]);
   });
 });

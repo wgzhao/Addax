@@ -33,6 +33,7 @@ import { CollectionStatusBadge } from '@/components/common/status-badge';
 import { BatchUpdateDialog } from '@/components/table/list/batch-update-dialog';
 import { FailureDrawer } from '@/components/table/list/failure-drawer';
 import { FillbackDialog } from '@/components/table/list/fillback-dialog';
+import { ManualRunDialog } from '@/components/table/manual-run-dialog';
 import {
   buildFilterChips,
   clearFilterChip,
@@ -54,14 +55,6 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { Checkbox } from '@/components/ui/checkbox';
 import {
-  Dialog,
-  DialogBody,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
-import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -69,7 +62,6 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
 import { NativeSelect } from '@/components/ui/native-select';
 import { useAuth } from '@/hooks/use-auth';
 import { buildCsv, downloadCsv } from '@/lib/csv';
@@ -138,7 +130,7 @@ export function TableListPage() {
   // Popover / dialog states
   const [filterPanelOpen, setFilterPanelOpen] = useState(false);
   const [batchUpdateOpen, setBatchUpdateOpen] = useState(false);
-  const [fillbackOpen, setFillbackOpen] = useState(false);
+  const [fillbackTargets, setFillbackTargets] = useState<Collection[] | null>(null);
   const [schemaAllOpen, setSchemaAllOpen] = useState(false);
   const [schemaNeedBusy, setSchemaNeedBusy] = useState(false);
   const [failureDrawer, setFailureDrawer] = useState<{ open: boolean; col: Collection | null }>({
@@ -148,7 +140,6 @@ export function TableListPage() {
 
   // Single / batch run dialog
   const [runTargets, setRunTargets] = useState<Collection[] | null>(null);
-  const [runBizDate, setRunBizDate] = useState('');
   const [running, setRunning] = useState(false);
 
   // Single / batch retire confirm
@@ -374,10 +365,9 @@ export function TableListPage() {
     return `${labels.slice(0, 2).join('、')} +${labels.length - 2}`;
   }, [filters.statuses]);
 
+  const getSourceCalendar = (sourceId: string) => sources.find(d => d.id === sourceId)?.calendar;
+
   const openRunDialog = (targets: Collection[]) => {
-    const first = targets[0];
-    const src = first ? sources.find(d => d.id === first.sourceId) : undefined;
-    setRunBizDate(resolveBizDate(dayCutStatus, first?.calendar || src?.calendar));
     setRunTargets(targets);
   };
 
@@ -386,16 +376,13 @@ export function TableListPage() {
     setRunning(true);
     try {
       if (runTargets.length === 1) {
-        const ex = await collectionService.run(runTargets[0].id, runBizDate || undefined);
+        const ex = await collectionService.run(runTargets[0].id);
         setRunTargets(null);
         toast.success(`已提交执行 ${ex.id}`);
         invalidate();
         navigate(`/logs?executionId=${encodeURIComponent(ex.id)}`);
       } else {
-        const res = await collectionService.batchRun(
-          runTargets.map(c => c.id),
-          runBizDate || undefined
-        );
+        const res = await collectionService.batchRun(runTargets.map(c => c.id));
         setRunTargets(null);
         setRowSelection({});
         if (res.failed > 0 || res.skipped > 0) {
@@ -1214,7 +1201,7 @@ export function TableListPage() {
                       size="sm"
                       variant="secondary"
                       disabled={bulkBusy}
-                      onClick={() => setFillbackOpen(true)}
+                      onClick={() => setFillbackTargets(selectedRows)}
                     >
                       <CalendarSync />
                       补采数据
@@ -1315,10 +1302,16 @@ export function TableListPage() {
       />
 
       <FillbackDialog
-        open={fillbackOpen}
-        onOpenChange={setFillbackOpen}
-        collectionIds={selectedIds}
-        defaultDate={resolveBizDate(dayCutStatus)}
+        open={Boolean(fillbackTargets?.length)}
+        onOpenChange={open => {
+          if (!open) setFillbackTargets(null);
+        }}
+        collectionIds={fillbackTargets?.map(c => c.id) || []}
+        defaultDate={
+          fillbackTargets?.length === 1
+            ? resolveBizDate(dayCutStatus, fillbackTargets[0].calendar || getSourceCalendar(fillbackTargets[0].sourceId))
+            : resolveBizDate(dayCutStatus)
+        }
         onSubmitted={() => {
           void qc.invalidateQueries({ queryKey: ['fillbacks'] });
           void qc.invalidateQueries({ queryKey: ['executions'] });
@@ -1343,36 +1336,22 @@ export function TableListPage() {
         }
       />
 
-      <Dialog open={Boolean(runTargets?.length)} onOpenChange={val => !val && setRunTargets(null)}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>
-              {runTargets && runTargets.length > 1 ? `批量采集 (${runTargets.length} 张表)` : '手动运行采集表'}
-            </DialogTitle>
-          </DialogHeader>
-          <DialogBody className="space-y-3">
-            {runTargets && runTargets.length === 1 ? (
-              <div className="text-sm">
-                目标表：<span className="font-mono font-medium">{runTargets[0].name}</span>
-              </div>
-            ) : (
-              <div className="text-sm text-muted-foreground">
-                将为选中的 <span className="font-semibold text-foreground">{runTargets?.length || 0}</span> 张采集表提交手动采集任务。
-              </div>
-            )}
-            <div className="space-y-1.5">
-              <Label>业务日期（YYYY-MM-DD）</Label>
-              <Input type="date" value={runBizDate} onChange={e => setRunBizDate(e.target.value)} />
-            </div>
-          </DialogBody>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setRunTargets(null)} disabled={running}>取消</Button>
-            <Button disabled={running} onClick={() => void handleRunConfirm()}>
-              {running ? '提交中…' : '立即执行'}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <ManualRunDialog
+        open={Boolean(runTargets?.length)}
+        onOpenChange={open => {
+          if (!open) setRunTargets(null);
+        }}
+        targets={runTargets || []}
+        dayCutStatus={dayCutStatus}
+        getSourceCalendar={getSourceCalendar}
+        running={running}
+        onConfirm={() => void handleRunConfirm()}
+        onSwitchToFillback={() => {
+          const targets = runTargets;
+          setRunTargets(null);
+          if (targets?.length) setFillbackTargets(targets);
+        }}
+      />
 
       <ConfirmDialog
         open={Boolean(retireTargets?.length)}
