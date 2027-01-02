@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { ArrowLeft, FileJson, Play, RefreshCw } from 'lucide-react';
+import { ArrowLeft, CalendarSync, FileJson, Play, RefreshCw } from 'lucide-react';
 import { toast } from 'sonner';
 import { ExecutionJobDialog } from '@/components/common/execution-job-dialog';
 import { PageHeader } from '@/components/common/page-header';
@@ -11,20 +11,12 @@ import { FieldsCompareTab } from '@/components/table/detail/fields-compare-tab';
 import { JobConfigTab } from '@/components/table/detail/job-config-tab';
 import { LogsTab } from '@/components/table/detail/logs-tab';
 import { ResultTab } from '@/components/table/detail/result-tab';
+import { FillbackDialog } from '@/components/table/list/fillback-dialog';
+import { ManualRunDialog } from '@/components/table/manual-run-dialog';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
-import {
-  Dialog,
-  DialogBody,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
-import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useAuth } from '@/hooks/use-auth';
@@ -37,7 +29,7 @@ import {
   shortDigest,
 } from '@/lib/format';
 import { collectionService, dataSourceService, dayCutService } from '@/services';
-import type { Collection, DataSource, Execution } from '@/types';
+import type { Collection, DataSource, DayCutStatus, Execution } from '@/types';
 
 const TABS = ['info', 'logs', 'job', 'fields', 'result', 'failures', 'executions'] as const;
 type DetailTab = (typeof TABS)[number];
@@ -56,8 +48,9 @@ export function TableDetailPage() {
   const [targetDs, setTargetDs] = useState<DataSource | null>(null);
   const [executions, setExecutions] = useState<Execution[]>([]);
 
+  const [dayCutStatus, setDayCutStatus] = useState<DayCutStatus | null>(null);
   const [runOpen, setRunOpen] = useState(false);
-  const [runBizDate, setRunBizDate] = useState('');
+  const [fillbackOpen, setFillbackOpen] = useState(false);
   const [running, setRunning] = useState(false);
   const [snapshotExecId, setSnapshotExecId] = useState('');
 
@@ -74,12 +67,11 @@ export function TableDetailPage() {
       ]);
       setCol(detail);
       setExecutions(execs);
+      setDayCutStatus(dcStatus);
       const sourceObj = sources.find(d => d.id === detail.sourceId) || null;
       const targetObj = sources.find(d => d.id === detail.targetId) || null;
       setSourceDs(sourceObj);
       setTargetDs(targetObj);
-      const defaultDate = resolveBizDate(dcStatus, detail.calendar || sourceObj?.calendar);
-      if (defaultDate) setRunBizDate(prev => prev || defaultDate);
     } catch (err) {
       setError(err instanceof Error ? err.message : '加载采集表详情失败');
     } finally {
@@ -110,7 +102,7 @@ export function TableDetailPage() {
     if (!col) return;
     setRunning(true);
     try {
-      const ex = await collectionService.run(col.id, runBizDate || undefined);
+      const ex = await collectionService.run(col.id);
       setRunOpen(false);
       toast.success(`已提交执行 ${ex.id}`);
       navigate(`/logs?executionId=${encodeURIComponent(ex.id)}`);
@@ -143,10 +135,16 @@ export function TableDetailPage() {
               刷新
             </Button>
             {col && canOperate && !col.retiredAt && (
-              <Button size="sm" onClick={() => setRunOpen(true)}>
-                <Play />
-                手动运行
-              </Button>
+              <>
+                <Button variant="secondary" size="sm" onClick={() => setFillbackOpen(true)}>
+                  <CalendarSync />
+                  补采数据
+                </Button>
+                <Button size="sm" onClick={() => setRunOpen(true)}>
+                  <Play />
+                  手动运行
+                </Button>
+              </>
             )}
           </>
         }
@@ -293,23 +291,33 @@ export function TableDetailPage() {
         </>
       )}
 
-      <Dialog open={runOpen} onOpenChange={setRunOpen}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>手动运行</DialogTitle>
-          </DialogHeader>
-          <DialogBody className="space-y-1.5">
-            <Label>业务日期（YYYY-MM-DD）</Label>
-            <Input type="date" value={runBizDate} onChange={e => setRunBizDate(e.target.value)} />
-          </DialogBody>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setRunOpen(false)}>取消</Button>
-            <Button disabled={running} onClick={() => void handleRun()}>
-              {running ? '提交中…' : '立即执行'}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {col && (
+        <>
+          <ManualRunDialog
+            open={runOpen}
+            onOpenChange={setRunOpen}
+            targets={[col]}
+            dayCutStatus={dayCutStatus}
+            getSourceCalendar={() => sourceDs?.calendar}
+            running={running}
+            onConfirm={() => void handleRun()}
+            onSwitchToFillback={() => {
+              setRunOpen(false);
+              setFillbackOpen(true);
+            }}
+          />
+
+          <FillbackDialog
+            open={fillbackOpen}
+            onOpenChange={setFillbackOpen}
+            collectionIds={[col.id]}
+            defaultDate={resolveBizDate(dayCutStatus, col.calendar || sourceDs?.calendar)}
+            onSubmitted={() => {
+              void collectionService.executions(col.id, 50).then(setExecutions).catch(() => {});
+            }}
+          />
+        </>
+      )}
 
       <ExecutionJobDialog
         open={Boolean(snapshotExecId)}

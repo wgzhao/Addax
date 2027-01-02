@@ -450,8 +450,7 @@ func (s *Scheduler) applyExecEvent(ctx context.Context, workerID string, ev work
 			if runAt == 0 {
 				runAt = ex.CreatedAt
 			}
-			isManual := ex.TriggerType != store.TriggerSchedule
-			_ = s.store.UpdateCollectionRunState(ctx, ex.CollectionID, ex.Status, ex.ID, ex.BizDate, runAt, isManual)
+			s.updateCollectionRunState(ctx, ex.CollectionID, ex.TriggerType, ex.Status, ex.ID, ex.BizDate, runAt)
 		}
 		if ex.FillbackBatchID != "" {
 			_ = s.store.UpdateFillbackItemByExecution(ctx, ex.ID, mapExecToFillbackStatus(ex.Status), ex.ErrorMessage, ex.StartedAt, ex.FinishedAt)
@@ -598,9 +597,39 @@ func (s *Scheduler) TriggerCollection(
 		return nil, err
 	}
 
-	isManual := triggerType != store.TriggerSchedule
-	_ = s.store.UpdateCollectionRunState(ctx, col.ID, ex.Status, ex.ID, bizDate, ex.CreatedAt, isManual)
+	s.updateCollectionRunState(ctx, col.ID, triggerType, ex.Status, ex.ID, bizDate, ex.CreatedAt)
 	return ex, nil
+}
+
+func (s *Scheduler) currentCollectionBizDate(ctx context.Context, colID string) string {
+	col, err := s.store.GetCollection(ctx, colID)
+	if err != nil {
+		return ""
+	}
+	cal := strings.TrimSpace(col.Calendar)
+	if cal == "" && strings.TrimSpace(col.SourceID) != "" {
+		if src, err := s.store.GetDataSource(ctx, col.SourceID); err == nil {
+			cal = src.Calendar
+		}
+	}
+	return s.calendar.ContextForTable(ctx, NormalizeCalendar(cal), time.Now()).Effective
+}
+
+// updateCollectionRunState persists execution lifecycle transitions on the
+// collection row while skipping non-schedule runs for a different business
+// date (e.g. historical fillbacks or explicit past-date manual runs), so they
+// never overwrite the current cycle's status or last_biz_date.
+func (s *Scheduler) updateCollectionRunState(ctx context.Context, colID, triggerType, execStatus, execID, bizDate string, runAt int64) {
+	if colID == "" {
+		return
+	}
+	isManual := triggerType != store.TriggerSchedule
+	if isManual && strings.TrimSpace(bizDate) != "" {
+		if cur := s.currentCollectionBizDate(ctx, colID); cur != "" && strings.TrimSpace(bizDate) != cur {
+			return
+		}
+	}
+	_ = s.store.UpdateCollectionRunState(ctx, colID, execStatus, execID, bizDate, runAt, isManual)
 }
 
 type dispatchSpec struct {
@@ -845,8 +874,7 @@ func (s *Scheduler) CancelExecution(ctx context.Context, execID string) (*store.
 			_ = s.store.UpdateFillbackItemByExecution(ctx, ex.ID, store.FillbackStatusCancelled, ex.ErrorMessage, ex.StartedAt, ex.FinishedAt)
 		}
 		if ex.CollectionID != "" {
-			isManual := ex.TriggerType != store.TriggerSchedule
-			_ = s.store.UpdateCollectionRunState(ctx, ex.CollectionID, ex.Status, ex.ID, ex.BizDate, ex.FinishedAt, isManual)
+			s.updateCollectionRunState(ctx, ex.CollectionID, ex.TriggerType, ex.Status, ex.ID, ex.BizDate, ex.FinishedAt)
 		}
 		s.publish(ex.ID, StreamEvent{Type: "status", Execution: ex})
 		return ex, nil

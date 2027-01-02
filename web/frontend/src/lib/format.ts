@@ -178,3 +178,32 @@ export function resolveBizDate(
   const key = (calendar || '').trim().toUpperCase() || 'NATURAL_DAY';
   return status.calendars?.[key]?.businessDate || status.globalBizDate || '';
 }
+
+export interface CalendarBizDateGroup {
+  calendar: string;
+  label: string;
+  bizDate: string;
+  count: number;
+}
+
+export function groupBizDatesByCalendar(
+  targets: Array<{ calendar?: string }>,
+  status: { globalBizDate?: string; calendars?: Record<string, { businessDate?: string } | undefined> } | null | undefined
+): CalendarBizDateGroup[] {
+  const order: string[] = [];
+  const counts = new Map<string, number>();
+  for (const t of targets) {
+    const key = (t.calendar || '').trim().toUpperCase() || 'NATURAL_DAY';
+    if (!counts.has(key)) {
+      order.push(key);
+      counts.set(key, 0);
+    }
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  return order.map(calendar => ({
+    calendar,
+    label: calendarLabel(calendar),
+    bizDate: resolveBizDate(status, calendar),
+    count: counts.get(calendar) || 0,
+  }));
+}

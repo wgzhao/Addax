@@ -217,8 +217,7 @@ func (s *Scheduler) cancelPendingExecution(ctx context.Context, ex *store.Execut
 	ex.FinishedAt = time.Now().UnixMilli()
 	_ = s.store.UpdateExecution(ctx, ex)
 	if ex.CollectionID != "" {
-		isManual := ex.TriggerType != store.TriggerSchedule
-		_ = s.store.UpdateCollectionRunState(ctx, ex.CollectionID, ex.Status, ex.ID, ex.BizDate, ex.FinishedAt, isManual)
+		s.updateCollectionRunState(ctx, ex.CollectionID, ex.TriggerType, ex.Status, ex.ID, ex.BizDate, ex.FinishedAt)
 	}
 	if s.logger != nil {
 		s.logger.Printf("INFO: pending execution cancelled exec=%s collection=%s bizDate=%s reason=%s",
@@ -321,8 +320,7 @@ func (s *Scheduler) tryDispatchPending(ctx context.Context, ex *store.Execution)
 		ex.ErrorMessage = truncateReason(fmt.Sprintf("render job config failed: %v", err))
 		ex.FinishedAt = time.Now().UnixMilli()
 		_ = s.store.UpdateExecution(ctx, ex)
-		isManual := ex.TriggerType != store.TriggerSchedule
-		_ = s.store.UpdateCollectionRunState(ctx, col.ID, ex.Status, ex.ID, bizDate, ex.FinishedAt, isManual)
+		s.updateCollectionRunState(ctx, col.ID, ex.TriggerType, ex.Status, ex.ID, bizDate, ex.FinishedAt)
 		s.publish(ex.ID, StreamEvent{Type: "status", Execution: ex})
 		return false, err
 	}
@@ -354,7 +352,6 @@ func (s *Scheduler) tryDispatchPending(ctx context.Context, ex *store.Execution)
 		return false, err
 	}
 
-	isManual := ex.TriggerType != store.TriggerSchedule
-	_ = s.store.UpdateCollectionRunState(ctx, col.ID, ex.Status, ex.ID, bizDate, time.Now().UnixMilli(), isManual)
+	s.updateCollectionRunState(ctx, col.ID, ex.TriggerType, ex.Status, ex.ID, bizDate, time.Now().UnixMilli())
 	return true, nil
 }
