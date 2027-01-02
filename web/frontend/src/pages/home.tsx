@@ -285,7 +285,7 @@ export function HomePage() {
                 title="今日采集健康度口径"
                 helpTo="/help?chapter=operations/01-monitoring"
               >
-                <p>分母仅计入当前业务周期应采表（源启用、未停采、未退役且命中当期日历）。</p>
+                <p>分母仅计入当前业务周期应采表（源启用、未停采、未下线且命中当期日历）。</p>
                 <p>停采（X）、源停用与非采集日（休市）表不计入分母。</p>
                 <p>未完成时百分比向下取整，避免误判为 100%。</p>
               </InfoHint>
@@ -438,7 +438,7 @@ export function HomePage() {
                 停采(X) {colPaused}
                 {colSourceDisabled > 0 ? ` · 源停用 ${colSourceDisabled}` : ''}
                 {colOffDay > 0 ? ` · 休市 ${colOffDay}` : ''}
-                {' · '}退役 {colRetired}
+                {' · '}已下线 {colRetired}
               </div>
             </CardContent>
           </Card>
@@ -597,7 +597,7 @@ export function HomePage() {
                     helpTo="/help?chapter=operations/01-monitoring"
                   >
                     <p>进度条占比以当期应采表数（{colEligible}）为分母。</p>
-                    <p>停采（X）、源停用、非采集日与已退役表单独列出，不计入分母。</p>
+                    <p>停采（X）、源停用、非采集日与已下线表单独列出，不计入分母。</p>
                   </InfoHint>
                 </CardTitle>
                 <span className="text-[11px] text-muted-foreground tabular-nums">应采 {colEligible}</span>
@@ -652,7 +652,7 @@ export function HomePage() {
                     </div>
                   )}
                   <div className="flex items-center justify-between pt-0.5 text-[11px]">
-                    <span>退役 {colRetired} / 总计 {colTotal}</span>
+                    <span>已下线 {colRetired} / 总计 {colTotal}</span>
                     <Link to="/table" className="text-primary hover:underline">查看全部</Link>
                   </div>
                 </div>
@@ -671,7 +671,7 @@ export function HomePage() {
                   helpTo="/help?chapter=operations/01-monitoring"
                 >
                   <p>按完成率升序排列，优先暴露风险源。</p>
-                  <p>仅统计启用源、未停采（X）、未退役且命中当期日历的表；未完成时向下取整。</p>
+                  <p>仅统计启用源、未停采（X）、未下线且命中当期日历的表；未完成时向下取整。</p>
                 </InfoHint>
               </CardTitle>
               <div className="flex shrink-0 items-center gap-2">

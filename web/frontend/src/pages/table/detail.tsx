@@ -150,7 +150,7 @@ export function TableDetailPage() {
         <>
           {col.retiredAt ? (
             <Alert variant="info">
-              该采集表已退役，日常调度与编辑已关闭，当前页面保留退役前配置；历史统计、失败记录与日志仍可查询。
+              该采集表已下线，日常调度与编辑已关闭，当前页面保留下线前配置；历史统计、失败记录与日志仍可查询。
             </Alert>
           ) : !col.sourceEnabled ? (
             <Alert variant="warning">采集源已停用：该采集表仍可查看，但不会参与自动调度。</Alert>

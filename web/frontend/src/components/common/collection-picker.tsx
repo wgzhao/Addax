@@ -316,7 +316,7 @@ export function CollectionPicker({
                       <div className="flex items-center gap-1.5">
                         <span className="truncate font-medium">{col.name}</span>
                         {Boolean(col.retiredAt) && (
-                          <Badge variant="secondary" className="px-1 py-0 text-[10px]">已退役</Badge>
+                          <Badge variant="secondary" className="px-1 py-0 text-[10px]">已下线</Badge>
                         )}
                       </div>
                       <div className="truncate font-mono text-[11px] text-muted-foreground">

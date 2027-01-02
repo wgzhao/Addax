@@ -65,7 +65,7 @@ export function JobConfigTab({ collectionId, retiredAt }: JobConfigTabProps) {
               </Badge>
             )}
             <Badge variant="outline">只读</Badge>
-            {retiredAt ? <Badge variant="secondary">已退役</Badge> : null}
+            {retiredAt ? <Badge variant="secondary">已下线</Badge> : null}
           </div>
           <p className="text-xs text-muted-foreground">
             {isSnapshot

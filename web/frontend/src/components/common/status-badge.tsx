@@ -28,7 +28,7 @@ const COLLECTION_STATUS_META: Record<string, { label: string; variant: 'success'
 };
 
 export function CollectionStatusBadge({ collection }: { collection: Pick<Collection, 'retiredAt' | 'paused' | 'sourceEnabled' | 'targetId' | 'targetEnabled' | 'collectionStatus' | 'retryCount' | 'maxRetries'> }) {
-  if (collection.retiredAt) return <Badge variant="secondary">已退役</Badge>;
+  if (collection.retiredAt) return <Badge variant="secondary">已下线</Badge>;
   if (collection.paused) return <Badge variant="warning">已停采</Badge>;
   if (!collection.sourceEnabled || (collection.targetId && !collection.targetEnabled)) {
     return <Badge variant="warning">端点停用</Badge>;

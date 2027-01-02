@@ -48,7 +48,7 @@ export function defaultTableFilters(): TableListFilters {
 export const SCOPE_OPTIONS: { value: ScopeValue; label: string }[] = [
   { value: 'active', label: '有效' },
   { value: 'paused', label: '已停采' },
-  { value: 'retired', label: '已退役' },
+  { value: 'retired', label: '已下线' },
   { value: 'all', label: '全部' },
 ];
 

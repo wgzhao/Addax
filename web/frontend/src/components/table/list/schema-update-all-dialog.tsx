@@ -62,7 +62,7 @@ export function SchemaUpdateAllDialog({
         <DialogBody className="space-y-3">
           {!result ? (
             <Alert variant="warning">
-              该操作会对所有有效（非退役）采集表重新探测源表结构并刷新字段映射，可能耗时较长并产生结构变更记录。请确认需要执行此操作。
+              该操作会对所有有效（未下线）采集表重新探测源表结构并刷新字段映射，可能耗时较长并产生结构变更记录。请确认需要执行此操作。
             </Alert>
           ) : (
             <div className="space-y-2.5">

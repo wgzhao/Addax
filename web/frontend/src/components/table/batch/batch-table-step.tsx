@@ -97,7 +97,7 @@ export function BatchTableStep({
       {retiredCount > 0 && (
         <Alert variant="warning" className="flex flex-wrap items-center justify-between gap-2">
           <span>
-            当前路由下有 <strong>{retiredCount}</strong> 张表处于「已退役」状态，已自动隐藏以避免重复建表。如需重新采集，请前往采集表列表的「已退役」分组直接恢复。
+            当前路由下有 <strong>{retiredCount}</strong> 张表处于「已下线」状态，已自动隐藏以避免重复建表。如需重新采集，请前往采集表列表的「已下线」分组重新上线。
           </span>
           <Button variant="outline" size="sm" asChild>
             <Link to="/table">前往列表恢复</Link>
@@ -111,7 +111,7 @@ export function BatchTableStep({
             <CardTitle className="text-sm">选择待新增的源表</CardTitle>
             <Badge variant="success">可新增 {availableTables.length}</Badge>
             {collectedCount > 0 && <Badge variant="info">已纳管 {collectedCount}</Badge>}
-            {retiredCount > 0 && <Badge variant="warning">已退役 {retiredCount}</Badge>}
+            {retiredCount > 0 && <Badge variant="warning">已下线 {retiredCount}</Badge>}
             <Badge variant="outline">已勾选 {selectedTables.length}</Badge>
           </div>
           <div className="flex items-center gap-2">
@@ -164,7 +164,7 @@ export function BatchTableStep({
               <TableRow>
                 <TableCell colSpan={5} className="h-28 text-center text-muted-foreground">
                   {availableTables.length === 0
-                    ? '当前路由下没有可新增的源表（可能均已纳管或已退役）。'
+                    ? '当前路由下没有可新增的源表（可能均已纳管或已下线）。'
                     : '没有匹配搜索条件的表。'}
                 </TableCell>
               </TableRow>
