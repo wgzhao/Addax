@@ -93,8 +93,8 @@ func TestCollectionStatusMachineAndInvariants(t *testing.T) {
 	if err != nil || len(waitList) != 1 || waitList[0].ID != "c-nat-wait-schema" {
 		t.Fatalf("expected only c-nat-wait-schema for status=U filter, got %+v (err=%v)", waitList, err)
 	}
-	pausedList, err := st.ListCollections(ctx, CollectionFilter{Scope: ScopeActive, Status: CollectionStatusPaused})
+	pausedList, err := st.ListCollections(ctx, CollectionFilter{Scope: ScopePaused})
 	if err != nil || len(pausedList) != 1 || pausedList[0].ID != "c-nat-paused" {
-		t.Fatalf("expected only c-nat-paused for status=X filter, got %+v (err=%v)", pausedList, err)
+		t.Fatalf("expected only c-nat-paused for scope=paused filter, got %+v (err=%v)", pausedList, err)
 	}
 }

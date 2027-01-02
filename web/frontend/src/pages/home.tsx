@@ -141,7 +141,7 @@ export function HomePage() {
   const maxDayTotal = Math.max(1, ...trend.map(d => d.total));
   const byStatus = summary?.collections?.byStatus || {};
   const colTotal = summary?.collections?.total ?? (summary ? summary.collections.active + summary.collections.retired : 0);
-  const colPaused = summary?.collections?.paused ?? byStatus.X ?? 0;
+  const colPaused = summary?.collections?.paused ?? 0;
   const colSourceDisabled = summary?.collections?.sourceDisabled ?? 0;
   const colOffDay = summary?.collections?.offDay ?? 0;
   const colOffDayFailed = summary?.collections?.offDayFailed ?? 0;

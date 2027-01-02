@@ -59,7 +59,6 @@ export const COLLECTION_STATUS_OPTIONS = [
   { value: 'Y', label: '已采集 (Y)' },
   { value: 'E', label: '采集失败 (E)' },
   { value: 'U', label: '待更新结构 (U)' },
-  { value: 'X', label: '已停采 (X)' },
 ];
 
 export const STATUS_SHORT_LABELS: Record<string, string> = {
@@ -69,7 +68,6 @@ export const STATUS_SHORT_LABELS: Record<string, string> = {
   Y: '已采集',
   E: '采集失败',
   U: '待更新结构',
-  X: '已停采',
 };
 
 export const WRITE_MODE_OPTIONS = [
