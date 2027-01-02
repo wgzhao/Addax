@@ -383,6 +383,7 @@ func (s *Scheduler) applyExecEvent(ctx context.Context, workerID string, ev work
 	if err != nil {
 		return
 	}
+	prevStatus := ex.Status
 	wasTerminal := workerproto.IsTerminalStatus(ex.Status)
 
 	if ev.Status != "" {
@@ -407,6 +408,35 @@ func (s *Scheduler) applyExecEvent(ctx context.Context, workerID string, ev work
 
 	if err := s.store.UpdateExecution(ctx, ex); err != nil {
 		s.logger.Printf("update execution %s: %v", ex.ID, err)
+	}
+
+	// Mirror addax-admin's execution lifecycle logs (started/completed/failed
+	// with elapsed time) so the server log alone explains what happened to an
+	// execution. Only real transitions are logged, never replayed frames.
+	if statusChanged := ev.Status != "" && ev.Status != prevStatus; statusChanged {
+		switch {
+		case ev.Status == workerproto.StatusRunning:
+			s.logger.Printf("INFO: execution started exec=%s job=%s collection=%s worker=%s bizDate=%s",
+				ex.ID, ex.JobName, ex.CollectionID, workerID, ex.BizDate)
+		case workerproto.IsTerminalStatus(ev.Status):
+			started := ex.StartedAt
+			if started == 0 {
+				started = ex.CreatedAt
+			}
+			elapsed := time.Duration(0)
+			if ex.FinishedAt > started {
+				elapsed = time.Duration(ex.FinishedAt-started) * time.Millisecond
+			}
+			if ev.Status == workerproto.StatusFailed {
+				s.logger.Printf("ERROR: execution failed exec=%s job=%s collection=%s worker=%s bizDate=%s elapsed=%s rows=%d failedRows=%d err=%s",
+					ex.ID, ex.JobName, ex.CollectionID, workerID, ex.BizDate,
+					elapsed.Round(time.Millisecond), ex.TotalRows, ex.FailedRows, ex.ErrorMessage)
+			} else {
+				s.logger.Printf("INFO: execution finished exec=%s job=%s collection=%s worker=%s bizDate=%s status=%s elapsed=%s rows=%d failedRows=%d bytes=%d splits=%d/%d",
+					ex.ID, ex.JobName, ex.CollectionID, workerID, ex.BizDate,
+					ev.Status, elapsed.Round(time.Millisecond), ex.TotalRows, ex.FailedRows, ex.TotalBytes, ex.SplitsDone, ex.SplitsTotal)
+			}
+		}
 	}
 
 	// Duplicate terminal frames (e.g. worker reconnect replay) must not
@@ -702,6 +732,11 @@ func (s *Scheduler) dispatchExecution(ctx context.Context, spec dispatchSpec) (*
 		return nil, fmt.Errorf("dispatch execution: %w", err)
 	}
 
+	// Corresponds to addax-admin MasterJobDispatcher's "Assigned job N to
+	// worker ..." line: one INFO per successful dispatch with slot pressure.
+	s.logger.Printf("INFO: dispatched exec=%s job=%s collection=%s trigger=%s bizDate=%s worker=%s (activeSlots=%d)",
+		ex.ID, spec.JobName, spec.CollectionID, spec.TriggerType, spec.BizDate, wc.info.WorkerID, wc.info.ActiveSlots)
+
 	s.publish(ex.ID, StreamEvent{Type: "status", Execution: ex})
 	return ex, nil
 }
@@ -786,6 +821,8 @@ func (s *Scheduler) CancelExecution(ctx context.Context, execID string) (*store.
 	if workerproto.IsTerminalStatus(ex.Status) {
 		return ex, nil
 	}
+	s.logger.Printf("INFO: cancel requested exec=%s status=%s collection=%s job=%s",
+		execID, ex.Status, ex.CollectionID, ex.JobName)
 	if ex.Status == workerproto.StatusPending {
 		s.cancelPendingExecution(ctx, ex, "cancelled while waiting in dispatch queue")
 		return ex, nil

@@ -494,6 +494,11 @@ func (a *Agent) executeJob(req workerproto.DispatchExecPayload) {
 	rx.cmd = cmd
 	rx.mu.Unlock()
 
+	// Mirrors addax-admin CommandExecutor's "Started process pid=N cmd=..."
+	// line so each spawned collection process is traceable in the worker log.
+	a.logger.Printf("INFO: exec process started exec=%s job=%s pid=%d cmd=%s jobFile=%s",
+		execID, req.JobID, cmd.Process.Pid, addaxBin, jobFile)
+
 	a.sendEnvelope(workerproto.TypeExecEvent, "", workerproto.ExecEventPayload{
 		ExecutionID: execID,
 		Status:      workerproto.StatusRunning,
@@ -638,6 +643,16 @@ func (a *Agent) finishExec(rx *runningExec, status string, exitCode int, runErr 
 	}
 	if runErr != nil {
 		ev.Error = runErr.Error()
+	}
+
+	// Terminal milestone in the worker log, aligned with addax-admin's
+	// "Task x.y(N) completed, elapsed=Xs, result=true" style.
+	if runErr != nil {
+		a.logger.Printf("ERROR: exec finished exec=%s job=%s status=%s elapsed=%s exitCode=%d err=%v",
+			rx.executionID, rx.jobID, status, time.Duration(m.DurationMs)*time.Millisecond, exitCode, runErr)
+	} else {
+		a.logger.Printf("INFO: exec finished exec=%s job=%s status=%s elapsed=%s exitCode=%d rows=%d bytes=%d",
+			rx.executionID, rx.jobID, status, time.Duration(m.DurationMs)*time.Millisecond, exitCode, m.TotalRows, m.TotalBytes)
 	}
 
 	a.execMu.Lock()
