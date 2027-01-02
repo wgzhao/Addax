@@ -310,6 +310,24 @@ func (s *Scheduler) RunDayCutRefresh(ctx context.Context, triggerType string, ro
 		rdc := s.calendar.ContextForTable(runCtx, normCal, roundNow)
 
 		run.TablesTotal++
+		if triggerType != store.DayCutTriggerManual {
+			// Skip automated schema refresh on non-business days so weekend DB
+			// maintenance never flips completed Y or failed E tables to U.
+			// Expired calendars intentionally fall through and stay visible.
+			if s.calendar.Evaluate(runCtx, normCal, periodDate).Reason == ReasonNotBusinessDay {
+				details = append(details, store.DayCutTableResult{
+					CollectionID:   col.ID,
+					CollectionName: col.Name,
+					Calendar:       normCal,
+					BizDate:        rdc.Effective,
+					Status:         "skipped",
+					ContractOK:     true,
+					Error:          fmt.Sprintf("skipped on non-business day (%s)", periodDate.Format(dashDateLayout)),
+				})
+				run.TablesSkipped++
+				continue
+			}
+		}
 		if refreshFn == nil {
 			details = append(details, store.DayCutTableResult{
 				CollectionID:   col.ID,
