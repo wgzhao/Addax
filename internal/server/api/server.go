@@ -866,23 +866,53 @@ func (s *Server) handleRunJob(w http.ResponseWriter, r *http.Request) {
 // --- Executions & SSE ---
 
 func (s *Server) handleListExecutions(w http.ResponseWriter, r *http.Request) {
-	colID := strings.TrimSpace(r.URL.Query().Get("collectionId"))
-	jobID := strings.TrimSpace(r.URL.Query().Get("jobId"))
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	var (
-		items []store.Execution
-		err   error
-	)
-	if colID != "" {
-		items, err = s.store.ListExecutionsByCollection(r.Context(), colID, limit)
-	} else {
-		items, err = s.store.ListExecutions(r.Context(), jobID, limit)
-	}
+	q := r.URL.Query()
+	colID := strings.TrimSpace(q.Get("collectionId"))
+	jobID := strings.TrimSpace(q.Get("jobId"))
+	paged, page, pageSize, err := s.parsePageParams(r, "executions.list", defaultListPageSize, maxListPageSize)
 	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !paged {
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		var items []store.Execution
+		if colID != "" {
+			items, err = s.store.ListExecutionsByCollection(r.Context(), colID, limit)
+		} else {
+			items, err = s.store.ListExecutions(r.Context(), jobID, limit)
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.enrichExecutionsSourceID(r.Context(), items)
+		writeJSON(w, http.StatusOK, map[string]any{"executions": items})
+		return
+	}
+
+	rawHasLogs := strings.TrimSpace(q.Get("hasLogs"))
+	filter := store.ExecutionFilter{
+		CollectionID: colID,
+		JobID:        jobID,
+		Status:       strings.TrimSpace(q.Get("status")),
+		BizDate:      strings.TrimSpace(q.Get("bizDate")),
+		HasLogs:      strings.EqualFold(rawHasLogs, "true") || rawHasLogs == "1",
+	}
+	items, total, err := s.store.ListExecutionsPage(r.Context(), filter, page, pageSize)
+	if err != nil {
+		s.logf("ERROR: executions.list paged failed (page=%d pageSize=%d): %v", page, pageSize, err)
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"executions": items})
+	s.enrichExecutionsSourceID(r.Context(), items)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"executions": items,
+		"page":       page,
+		"pageSize":   pageSize,
+		"total":      total,
+		"totalPages": calcTotalPages(total, pageSize),
+	})
 }
 
 func (s *Server) handleGetExecution(w http.ResponseWriter, r *http.Request) {
@@ -894,6 +924,11 @@ func (s *Server) handleGetExecution(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if ex.CollectionID != "" && ex.SourceID == "" {
+		if sourceMap, err := s.store.GetCollectionSourceIDs(r.Context(), []string{ex.CollectionID}); err == nil {
+			ex.SourceID = sourceMap[ex.CollectionID]
+		}
 	}
 	writeJSON(w, http.StatusOK, ex)
 }

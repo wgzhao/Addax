@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"testing"
@@ -387,5 +388,124 @@ func TestDict5001WRTemplateReflectedInPreviewAndAddaxJob(t *testing.T) {
 		if !bytes.Contains(rec.Body.Bytes(), []byte("truncate table @table")) {
 			t.Fatalf("GET %s missing preSql from dict 5001 wR: %s", endpoint, rec.Body.String())
 		}
+	}
+}
+
+func TestCollectionExecutionsPagination(t *testing.T) {
+	env := newDetailTestEnv(t)
+	ctx := context.Background()
+
+	// Seed 205 rows including tied created_at timestamps to verify deterministic
+	// ordering (created_at DESC, id DESC) and pageSize clamping (max 200).
+	for i := 0; i < 205; i++ {
+		createdAt := int64(1000 + i/2*10)
+		snap := json.RawMessage(`{}`)
+		if i == 204 {
+			snap = json.RawMessage(`{"secret":"should-not-leak-in-list"}`)
+		}
+		ex := &store.Execution{
+			ID:           fmt.Sprintf("exec-%03d", i),
+			JobID:        "job-page",
+			JobName:      "orders",
+			CollectionID: env.colID,
+			Status:       "succeeded",
+			CreatedAt:    createdAt,
+			JobSnapshot:  snap,
+		}
+		if err := env.st.CreateExecution(ctx, ex); err != nil {
+			t.Fatalf("CreateExecution(%d): %v", i, err)
+		}
+	}
+
+	// Unrelated collection row must not leak into total or page contents.
+	if err := env.st.CreateExecution(ctx, &store.Execution{
+		ID:           "exec-other-col",
+		JobID:        "job-other",
+		JobName:      "other",
+		CollectionID: "col-other",
+		Status:       "failed",
+		CreatedAt:    999999,
+	}); err != nil {
+		t.Fatalf("CreateExecution(other): %v", err)
+	}
+
+	// Page 0, pageSize 2
+	rec := doJSON(t, env.srv, "GET", "/api/v1/collections/"+env.colID+"/executions?page=0&pageSize=2", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("page 0: %d %s", rec.Code, rec.Body.String())
+	}
+	if bytes.Contains(rec.Body.Bytes(), []byte("should-not-leak-in-list")) {
+		t.Fatalf("paged executions leaked raw jobSnapshot blob")
+	}
+	var p struct {
+		Executions []store.Execution `json:"executions"`
+		Page       int               `json:"page"`
+		PageSize   int               `json:"pageSize"`
+		Total      int64             `json:"total"`
+		TotalPages int               `json:"totalPages"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &p); err != nil {
+		t.Fatalf("unmarshal page 0: %v", err)
+	}
+	if p.Total != 205 || p.TotalPages != 103 || p.Page != 0 || p.PageSize != 2 || len(p.Executions) != 2 {
+		t.Fatalf("unexpected page 0 envelope: total=%d totalPages=%d page=%d pageSize=%d len=%d",
+			p.Total, p.TotalPages, p.Page, p.PageSize, len(p.Executions))
+	}
+	if p.Executions[0].ID != "exec-204" || !p.Executions[0].HasJobSnapshot || p.Executions[1].ID != "exec-203" {
+		t.Fatalf("unexpected page 0 ordering/snapshot: %+v", p.Executions)
+	}
+
+	// Page 1 verifies deterministic tie-breaker on equal created_at.
+	rec = doJSON(t, env.srv, "GET", "/api/v1/collections/"+env.colID+"/executions?page=1&pageSize=2", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("page 1: %d %s", rec.Code, rec.Body.String())
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &p)
+	if len(p.Executions) != 2 || p.Executions[0].ID != "exec-202" || p.Executions[1].ID != "exec-201" {
+		t.Fatalf("unexpected page 1 items: %+v", p.Executions)
+	}
+
+	// Out-of-range page returns empty slice with accurate total.
+	rec = doJSON(t, env.srv, "GET", "/api/v1/collections/"+env.colID+"/executions?page=999&pageSize=2", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("page 999: %d %s", rec.Code, rec.Body.String())
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &p)
+	if p.Total != 205 || len(p.Executions) != 0 {
+		t.Fatalf("unexpected out-of-range page: total=%d len=%d", p.Total, len(p.Executions))
+	}
+
+	// pageSize > max (200) is clamped to 200.
+	rec = doJSON(t, env.srv, "GET", "/api/v1/collections/"+env.colID+"/executions?page=0&pageSize=500", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pageSize clamp: %d %s", rec.Code, rec.Body.String())
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &p)
+	if p.PageSize != 200 || len(p.Executions) != 200 || p.Total != 205 || p.TotalPages != 2 {
+		t.Fatalf("unexpected clamped page: pageSize=%d len=%d total=%d totalPages=%d",
+			p.PageSize, len(p.Executions), p.Total, p.TotalPages)
+	}
+
+	// Invalid page / pageSize return 400.
+	for _, bad := range []string{"page=-1", "page=abc", "pageSize=0", "pageSize=-5", "pageSize=xyz"} {
+		rec = doJSON(t, env.srv, "GET", "/api/v1/collections/"+env.colID+"/executions?"+bad, nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d %s", bad, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Legacy unpaged mode omits pagination envelope fields.
+	rec = doJSON(t, env.srv, "GET", "/api/v1/collections/"+env.colID+"/executions?limit=3", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("legacy limit: %d %s", rec.Code, rec.Body.String())
+	}
+	var legacy map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &legacy)
+	if _, hasTotal := legacy["total"]; hasTotal {
+		t.Fatalf("legacy unpaged response should not include total: %v", legacy)
+	}
+	execsSlice, _ := legacy["executions"].([]any)
+	if len(execsSlice) != 3 {
+		t.Fatalf("legacy limit=3 returned %d rows", len(execsSlice))
 	}
 }

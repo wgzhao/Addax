@@ -1,6 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { Loader2, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
+import { CollectionPicker } from '@/components/common/collection-picker';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import {
@@ -15,7 +17,8 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { NativeSelect } from '@/components/ui/native-select';
-import { failureService, taskService } from '@/services';
+import { sortByName } from '@/lib/sort';
+import { dataSourceService, failureService, taskService } from '@/services';
 import type { CleanupResult } from '@/types';
 
 const FAILURE_STAGES = [
@@ -58,6 +61,17 @@ export function HistoryCleanupDialog({
   const [collectionId, setCollectionId] = useState('');
   const [preview, setPreview] = useState<CleanupResult | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  const { data: datasources = [] } = useQuery({
+    queryKey: ['datasources'],
+    queryFn: dataSourceService.listAll,
+    enabled: open && isFailures,
+    staleTime: 60_000,
+  });
+  const readerSources = useMemo(
+    () => sortByName(datasources.filter(d => d.kind !== 'writer')),
+    [datasources]
+  );
 
   useEffect(() => {
     if (open) {
@@ -132,45 +146,53 @@ export function HistoryCleanupDialog({
           </div>
 
           {isFailures && (
-            <div className="grid gap-3 sm:grid-cols-3">
-              <div className="space-y-1.5">
-                <Label htmlFor="cleanup-stage">阶段（可选）</Label>
-                <NativeSelect
-                  id="cleanup-stage"
-                  value={stage}
-                  onChange={e => {
-                    setStage(e.target.value);
-                    clearPreview();
-                  }}
-                >
-                  <option value="">全部阶段</option>
-                  {FAILURE_STAGES.map(s => (
-                    <option key={s} value={s}>{s}</option>
-                  ))}
-                </NativeSelect>
+            <div className="space-y-3">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="cleanup-stage">阶段（可选）</Label>
+                  <NativeSelect
+                    id="cleanup-stage"
+                    value={stage}
+                    onChange={e => {
+                      setStage(e.target.value);
+                      clearPreview();
+                    }}
+                  >
+                    <option value="">全部阶段</option>
+                    {FAILURE_STAGES.map(s => (
+                      <option key={s} value={s}>{s}</option>
+                    ))}
+                  </NativeSelect>
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="cleanup-source">采集源（可选）</Label>
+                  <NativeSelect
+                    id="cleanup-source"
+                    value={sourceId}
+                    onChange={e => {
+                      setSourceId(e.target.value);
+                      setCollectionId('');
+                      clearPreview();
+                    }}
+                  >
+                    <option value="">全部采集源</option>
+                    {readerSources.map(ds => (
+                      <option key={ds.id} value={ds.id}>{ds.name}</option>
+                    ))}
+                  </NativeSelect>
+                </div>
               </div>
               <div className="space-y-1.5">
-                <Label htmlFor="cleanup-source">采集源 ID（可选）</Label>
-                <Input
-                  id="cleanup-source"
-                  placeholder="如 src-1"
-                  value={sourceId}
-                  onChange={e => {
-                    setSourceId(e.target.value);
-                    clearPreview();
-                  }}
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="cleanup-collection">采集表 ID（可选）</Label>
-                <Input
-                  id="cleanup-collection"
-                  placeholder="如 col-1"
+                <Label>采集表（可选）</Label>
+                <CollectionPicker
                   value={collectionId}
-                  onChange={e => {
-                    setCollectionId(e.target.value);
+                  sourceId={sourceId || undefined}
+                  onChange={next => {
+                    setCollectionId(next);
                     clearPreview();
                   }}
+                  placeholder="全部采集表"
+                  allLabel="全部采集表"
                 />
               </div>
             </div>

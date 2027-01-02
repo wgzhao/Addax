@@ -296,11 +296,13 @@ type M3Store interface {
 	CreateAlertEvent(ctx context.Context, ev *AlertEvent) error
 	UpdateAlertEvent(ctx context.Context, ev *AlertEvent) error
 	ListAlertEvents(ctx context.Context, status, eventType string, limit int) ([]AlertEvent, error)
+	ListAlertEventsPage(ctx context.Context, status, eventType string, page, pageSize int) ([]AlertEvent, int64, error)
 
 	CreateAlertDelivery(ctx context.Context, d *AlertDelivery) error
 	UpdateAlertDelivery(ctx context.Context, d *AlertDelivery) error
 	GetAlertDelivery(ctx context.Context, id string) (*AlertDelivery, error)
 	ListAlertDeliveries(ctx context.Context, eventID, status string, limit int) ([]AlertDelivery, error)
+	ListAlertDeliveriesPage(ctx context.Context, eventID, status string, page, pageSize int) ([]AlertDelivery, int64, error)
 	ListDueAlertDeliveries(ctx context.Context, nowMs int64, limit int) ([]AlertDelivery, error)
 
 	// Users, Source Grants & Audit
@@ -326,4 +328,5 @@ type M3Store interface {
 
 	CreateAuditEvent(ctx context.Context, ev *AuditEvent) error
 	ListAuditEvents(ctx context.Context, filter AuditFilter) ([]AuditEvent, error)
+	ListAuditEventsPage(ctx context.Context, filter AuditFilter, page, pageSize int) ([]AuditEvent, int64, error)
 }

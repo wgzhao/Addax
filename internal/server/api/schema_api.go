@@ -641,13 +641,34 @@ func (s *Server) handleApplySchemaPlan(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListSchemaChanges(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	limit, _ := strconv.Atoi(q.Get("limit"))
-	items, err := s.store.ListSchemaChanges(r.Context(), q.Get("collectionId"), q.Get("changeType"), limit)
+	paged, page, pageSize, err := s.parsePageParams(r, "schema-changes.list", defaultListPageSize, maxListPageSize)
 	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !paged {
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		items, err := s.store.ListSchemaChanges(r.Context(), q.Get("collectionId"), q.Get("changeType"), limit)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"changes": items})
+		return
+	}
+	items, total, err := s.store.ListSchemaChangesPage(r.Context(), q.Get("collectionId"), q.Get("changeType"), page, pageSize)
+	if err != nil {
+		s.logf("ERROR: schema-changes.list paged failed (page=%d pageSize=%d): %v", page, pageSize, err)
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"changes": items})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"changes":    items,
+		"page":       page,
+		"pageSize":   pageSize,
+		"total":      total,
+		"totalPages": calcTotalPages(total, pageSize),
+	})
 }
 
 // --- Helpers ---

@@ -484,13 +484,34 @@ func (s *Server) handleDeleteAlertSilence(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleListAlertEvents(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	limit, _ := strconv.Atoi(q.Get("limit"))
-	items, err := s.store.ListAlertEvents(r.Context(), q.Get("status"), q.Get("eventType"), limit)
+	paged, page, pageSize, err := s.parsePageParams(r, "alert-events.list", defaultListPageSize, maxListPageSize)
 	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !paged {
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		items, err := s.store.ListAlertEvents(r.Context(), q.Get("status"), q.Get("eventType"), limit)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"events": items})
+		return
+	}
+	items, total, err := s.store.ListAlertEventsPage(r.Context(), q.Get("status"), q.Get("eventType"), page, pageSize)
+	if err != nil {
+		s.logf("ERROR: alert-events.list paged failed (page=%d pageSize=%d): %v", page, pageSize, err)
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"events": items})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"events":     items,
+		"page":       page,
+		"pageSize":   pageSize,
+		"total":      total,
+		"totalPages": calcTotalPages(total, pageSize),
+	})
 }
 
 func (s *Server) handleResolveAlertEvent(w http.ResponseWriter, r *http.Request) {
@@ -520,13 +541,34 @@ func (s *Server) handleResolveAlertEvent(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleListAlertDeliveries(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	limit, _ := strconv.Atoi(q.Get("limit"))
-	items, err := s.store.ListAlertDeliveries(r.Context(), q.Get("eventId"), q.Get("status"), limit)
+	paged, page, pageSize, err := s.parsePageParams(r, "alert-deliveries.list", defaultListPageSize, maxListPageSize)
 	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !paged {
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		items, err := s.store.ListAlertDeliveries(r.Context(), q.Get("eventId"), q.Get("status"), limit)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"deliveries": items})
+		return
+	}
+	items, total, err := s.store.ListAlertDeliveriesPage(r.Context(), q.Get("eventId"), q.Get("status"), page, pageSize)
+	if err != nil {
+		s.logf("ERROR: alert-deliveries.list paged failed (page=%d pageSize=%d): %v", page, pageSize, err)
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"deliveries": items})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deliveries": items,
+		"page":       page,
+		"pageSize":   pageSize,
+		"total":      total,
+		"totalPages": calcTotalPages(total, pageSize),
+	})
 }
 
 func (s *Server) handleRetryAlertDelivery(w http.ResponseWriter, r *http.Request) {

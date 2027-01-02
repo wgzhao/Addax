@@ -3,10 +3,13 @@ import type {
   AddaxJobViewResponse,
   AlertChannel,
   AlertDelivery,
+  AlertDeliveryPageResponse,
   AlertEvent,
+  AlertEventPageResponse,
   AlertRule,
   AlertSilence,
   AuditEvent,
+  AuditEventPageResponse,
   AuthMeResponse,
   BatchPauseResponse,
   BatchRestoreResponse,
@@ -35,11 +38,13 @@ import type {
   DDLPlan,
   Execution,
   ExecutionJobSnapshotResponse,
+  ExecutionPageResponse,
   FailureAggregate,
   FailureCleanupRequest,
   FailureFact,
   FillbackBatch,
   FillbackDetail,
+  FillbackPageResponse,
   FillbackRequest,
   HealthResponse,
   InsightAckItem,
@@ -53,6 +58,7 @@ import type {
   PartitionBinding,
   PluginDescriptor,
   SchemaChange,
+  SchemaChangePageResponse,
   SchemaPlanPreview,
   ServerUser,
   SettingsResponse,
@@ -211,6 +217,32 @@ export const collectionService = {
   executions: async (id: string, limit = 50) =>
     (await api.get<{ executions?: Execution[] }>(`/collections/${encodeURIComponent(id)}/executions`, { limit }))
       .executions || [],
+  executionsPage: async (
+    id: string,
+    params: { page?: number; pageSize?: number; status?: string; hasLogs?: boolean } = {}
+  ): Promise<ExecutionPageResponse> => {
+    const page = params.page ?? 0;
+    const pageSize = params.pageSize ?? 20;
+    const res = await api.get<Partial<ExecutionPageResponse>>(
+      `/collections/${encodeURIComponent(id)}/executions`,
+      {
+        page,
+        pageSize,
+        status: params.status || undefined,
+        hasLogs: params.hasLogs ? 'true' : undefined,
+      }
+    );
+    const executions = res.executions || [];
+    const total = res.total ?? executions.length;
+    const resolvedPageSize = res.pageSize ?? pageSize;
+    return {
+      executions,
+      page: res.page ?? page,
+      pageSize: resolvedPageSize,
+      total,
+      totalPages: res.totalPages ?? (resolvedPageSize > 0 ? Math.ceil(total / resolvedPageSize) : 0),
+    };
+  },
   executionJob: (collectionId: string, executionId: string) =>
     api.get<ExecutionJobSnapshotResponse>(
       `/collections/${encodeURIComponent(collectionId)}/executions/${encodeURIComponent(executionId)}/job`
@@ -269,11 +301,66 @@ export const collectionService = {
 export const schemaChangeService = {
   list: async (params: { collectionId?: string; changeType?: string; limit?: number } = {}) =>
     (await api.get<{ changes?: SchemaChange[] }>('/schema-changes', params)).changes || [],
+  listPage: async (
+    params: { collectionId?: string; changeType?: string; page?: number; pageSize?: number } = {}
+  ): Promise<SchemaChangePageResponse> => {
+    const page = params.page ?? 0;
+    const pageSize = params.pageSize ?? 20;
+    const res = await api.get<Partial<SchemaChangePageResponse>>('/schema-changes', {
+      collectionId: params.collectionId || undefined,
+      changeType: params.changeType || undefined,
+      page,
+      pageSize,
+    });
+    const changes = res.changes || [];
+    const total = res.total ?? changes.length;
+    const resolvedPageSize = res.pageSize ?? pageSize;
+    return {
+      changes,
+      page: res.page ?? page,
+      pageSize: resolvedPageSize,
+      total,
+      totalPages: res.totalPages ?? (resolvedPageSize > 0 ? Math.ceil(total / resolvedPageSize) : 0),
+    };
+  },
 };
 
 export const taskService = {
   listExecutions: async (params: { collectionId?: string; jobId?: string; limit?: number } = {}) =>
     (await api.get<{ executions?: Execution[] }>('/executions', params)).executions || [],
+  listExecutionsPage: async (
+    params: {
+      collectionId?: string;
+      jobId?: string;
+      status?: string;
+      bizDate?: string;
+      hasLogs?: boolean;
+      page?: number;
+      pageSize?: number;
+    } = {}
+  ): Promise<ExecutionPageResponse> => {
+    const page = params.page ?? 0;
+    const pageSize = params.pageSize ?? 20;
+    const res = await api.get<Partial<ExecutionPageResponse>>('/executions', {
+      collectionId: params.collectionId || undefined,
+      jobId: params.jobId || undefined,
+      status: params.status || undefined,
+      bizDate: params.bizDate || undefined,
+      hasLogs: params.hasLogs ? 'true' : undefined,
+      page,
+      pageSize,
+    });
+    const executions = res.executions || [];
+    const total = res.total ?? executions.length;
+    const resolvedPageSize = res.pageSize ?? pageSize;
+    return {
+      executions,
+      page: res.page ?? page,
+      pageSize: resolvedPageSize,
+      total,
+      totalPages: res.totalPages ?? (resolvedPageSize > 0 ? Math.ceil(total / resolvedPageSize) : 0),
+    };
+  },
   getExecution: (id: string) => api.get<Execution>(`/executions/${encodeURIComponent(id)}`),
   executionJob: (id: string) =>
     api.get<ExecutionJobSnapshotResponse>(`/executions/${encodeURIComponent(id)}/job`),
@@ -298,6 +385,27 @@ export const taskService = {
   submitFillback: (payload: FillbackRequest) => api.post<FillbackDetail>('/fillbacks', payload),
   listFillbacks: async (collectionId?: string, limit = 50) =>
     (await api.get<{ batches?: FillbackBatch[] }>('/fillbacks', { collectionId, limit })).batches || [],
+  listFillbacksPage: async (
+    params: { collectionId?: string; page?: number; pageSize?: number } = {}
+  ): Promise<FillbackPageResponse> => {
+    const page = params.page ?? 0;
+    const pageSize = params.pageSize ?? 20;
+    const res = await api.get<Partial<FillbackPageResponse>>('/fillbacks', {
+      collectionId: params.collectionId || undefined,
+      page,
+      pageSize,
+    });
+    const batches = res.batches || [];
+    const total = res.total ?? batches.length;
+    const resolvedPageSize = res.pageSize ?? pageSize;
+    return {
+      batches,
+      page: res.page ?? page,
+      pageSize: resolvedPageSize,
+      total,
+      totalPages: res.totalPages ?? (resolvedPageSize > 0 ? Math.ceil(total / resolvedPageSize) : 0),
+    };
+  },
   getFillback: (id: string) => api.get<FillbackDetail>(`/fillbacks/${encodeURIComponent(id)}`),
   cancelFillback: (id: string) => api.post<FillbackDetail>(`/fillbacks/${encodeURIComponent(id)}/cancel`),
 };
@@ -431,10 +539,54 @@ export const alertService = {
 
   listEvents: async (params: { status?: string; eventType?: string; limit?: number } = {}) =>
     (await api.get<{ events?: AlertEvent[] }>('/alerts/events', params)).events || [],
+  listEventsPage: async (
+    params: { status?: string; eventType?: string; page?: number; pageSize?: number } = {}
+  ): Promise<AlertEventPageResponse> => {
+    const page = params.page ?? 0;
+    const pageSize = params.pageSize ?? 20;
+    const res = await api.get<Partial<AlertEventPageResponse>>('/alerts/events', {
+      status: params.status || undefined,
+      eventType: params.eventType || undefined,
+      page,
+      pageSize,
+    });
+    const events = res.events || [];
+    const total = res.total ?? events.length;
+    const resolvedPageSize = res.pageSize ?? pageSize;
+    return {
+      events,
+      page: res.page ?? page,
+      pageSize: resolvedPageSize,
+      total,
+      totalPages: res.totalPages ?? (resolvedPageSize > 0 ? Math.ceil(total / resolvedPageSize) : 0),
+    };
+  },
   resolveEvent: (id: string) => api.post<AlertEvent>(`/alerts/events/${encodeURIComponent(id)}/resolve`),
 
   listDeliveries: async (params: { eventId?: string; status?: string; limit?: number } = {}) =>
     (await api.get<{ deliveries?: AlertDelivery[] }>('/alerts/deliveries', params)).deliveries || [],
+  listDeliveriesPage: async (
+    params: { eventId?: string; status?: string; page?: number; pageSize?: number } = {}
+  ): Promise<AlertDeliveryPageResponse> => {
+    const page = params.page ?? 0;
+    const pageSize = params.pageSize ?? 20;
+    const res = await api.get<Partial<AlertDeliveryPageResponse>>('/alerts/deliveries', {
+      eventId: params.eventId || undefined,
+      status: params.status || undefined,
+      page,
+      pageSize,
+    });
+    const deliveries = res.deliveries || [];
+    const total = res.total ?? deliveries.length;
+    const resolvedPageSize = res.pageSize ?? pageSize;
+    return {
+      deliveries,
+      page: res.page ?? page,
+      pageSize: resolvedPageSize,
+      total,
+      totalPages: res.totalPages ?? (resolvedPageSize > 0 ? Math.ceil(total / resolvedPageSize) : 0),
+    };
+  },
   retryDelivery: (id: string) => api.post<AlertDelivery>(`/alerts/deliveries/${encodeURIComponent(id)}/retry`),
 };
 
@@ -475,6 +627,39 @@ export const auditService = {
     sinceMs?: number;
     limit?: number;
   } = {}) => (await api.get<{ auditEvents?: AuditEvent[] }>('/audit-events', params)).auditEvents || [],
+  listPage: async (
+    params: {
+      actor?: string;
+      action?: string;
+      resourceType?: string;
+      outcome?: string;
+      sinceMs?: number;
+      page?: number;
+      pageSize?: number;
+    } = {}
+  ): Promise<AuditEventPageResponse> => {
+    const page = params.page ?? 0;
+    const pageSize = params.pageSize ?? 20;
+    const res = await api.get<Partial<AuditEventPageResponse>>('/audit-events', {
+      actor: params.actor || undefined,
+      action: params.action || undefined,
+      resourceType: params.resourceType || undefined,
+      outcome: params.outcome || undefined,
+      sinceMs: params.sinceMs || undefined,
+      page,
+      pageSize,
+    });
+    const auditEvents = res.auditEvents || [];
+    const total = res.total ?? auditEvents.length;
+    const resolvedPageSize = res.pageSize ?? pageSize;
+    return {
+      auditEvents,
+      page: res.page ?? page,
+      pageSize: resolvedPageSize,
+      total,
+      totalPages: res.totalPages ?? (resolvedPageSize > 0 ? Math.ceil(total / resolvedPageSize) : 0),
+    };
+  },
 };
 
 export const insightService = {

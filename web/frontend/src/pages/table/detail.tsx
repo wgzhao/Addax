@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { ArrowLeft, CalendarSync, FileJson, Play, RefreshCw } from 'lucide-react';
+import { ArrowLeft, CalendarSync, Play, RefreshCw } from 'lucide-react';
 import { toast } from 'sonner';
 import { ExecutionJobDialog } from '@/components/common/execution-job-dialog';
 import { PageHeader } from '@/components/common/page-header';
-import { StatusBadge } from '@/components/common/status-badge';
 import { BasicInfoTab } from '@/components/table/detail/basic-info-tab';
+import { ExecutionsTab } from '@/components/table/detail/executions-tab';
 import { FailuresTab } from '@/components/table/detail/failures-tab';
 import { FieldsCompareTab } from '@/components/table/detail/fields-compare-tab';
 import { JobConfigTab } from '@/components/table/detail/job-config-tab';
@@ -14,22 +14,12 @@ import { ResultTab } from '@/components/table/detail/result-tab';
 import { FillbackDialog } from '@/components/table/list/fillback-dialog';
 import { ManualRunDialog } from '@/components/table/manual-run-dialog';
 import { Alert } from '@/components/ui/alert';
-import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent } from '@/components/ui/card';
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useAuth } from '@/hooks/use-auth';
-import {
-  formatBytes,
-  formatDuration,
-  formatNumber,
-  formatTimestamp,
-  resolveBizDate,
-  shortDigest,
-} from '@/lib/format';
+import { resolveBizDate } from '@/lib/format';
 import { collectionService, dataSourceService, dayCutService } from '@/services';
-import type { Collection, DataSource, DayCutStatus, Execution } from '@/types';
+import type { Collection, DataSource, DayCutStatus } from '@/types';
 
 const TABS = ['info', 'logs', 'job', 'fields', 'result', 'failures', 'executions'] as const;
 type DetailTab = (typeof TABS)[number];
@@ -46,7 +36,8 @@ export function TableDetailPage() {
   const [col, setCol] = useState<Collection | null>(null);
   const [sourceDs, setSourceDs] = useState<DataSource | null>(null);
   const [targetDs, setTargetDs] = useState<DataSource | null>(null);
-  const [executions, setExecutions] = useState<Execution[]>([]);
+  const [execTotal, setExecTotal] = useState<number | null>(null);
+  const [execRefreshKey, setExecRefreshKey] = useState(0);
 
   const [dayCutStatus, setDayCutStatus] = useState<DayCutStatus | null>(null);
   const [runOpen, setRunOpen] = useState(false);
@@ -59,14 +50,15 @@ export function TableDetailPage() {
     setLoading(true);
     setError('');
     try {
-      const [detail, execs, dcStatus, sources] = await Promise.all([
+      const [detail, execPage, dcStatus, sources] = await Promise.all([
         collectionService.get(id),
-        collectionService.executions(id, 50).catch(() => []),
+        collectionService.executionsPage(id, { page: 0, pageSize: 1 }).catch(() => null),
         dayCutService.status().catch(() => null),
         dataSourceService.listAll().catch(() => []),
       ]);
       setCol(detail);
-      setExecutions(execs);
+      setExecTotal(execPage ? execPage.total : null);
+      setExecRefreshKey(k => k + 1);
       setDayCutStatus(dcStatus);
       const sourceObj = sources.find(d => d.id === detail.sourceId) || null;
       const targetObj = sources.find(d => d.id === detail.targetId) || null;
@@ -174,7 +166,9 @@ export function TableDetailPage() {
               <TabsTrigger value="fields">字段比较</TabsTrigger>
               <TabsTrigger value="result">采集结果</TabsTrigger>
               <TabsTrigger value="failures">失败记录</TabsTrigger>
-              <TabsTrigger value="executions">执行历史 ({executions.length})</TabsTrigger>
+              <TabsTrigger value="executions">
+                {execTotal === null ? '执行历史' : `执行历史 (${execTotal})`}
+              </TabsTrigger>
             </TabsList>
 
             <TabsContent value="info" className="mt-3">
@@ -212,80 +206,13 @@ export function TableDetailPage() {
             </TabsContent>
 
             <TabsContent value="executions" className="mt-3">
-              <Card>
-                <CardContent className="pt-4">
-                  <Table>
-                    <TableHeader>
-                      <TableRow>
-                        <TableHead>执行 ID</TableHead>
-                        <TableHead>触发</TableHead>
-                        <TableHead>业务日期</TableHead>
-                        <TableHead>状态</TableHead>
-                        <TableHead>行数 / 字节</TableHead>
-                        <TableHead>耗时</TableHead>
-                        <TableHead>创建时间</TableHead>
-                        <TableHead>作业摘要</TableHead>
-                        <TableHead>任务 JSON</TableHead>
-                        <TableHead className="text-right">日志</TableHead>
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {executions.length === 0 ? (
-                        <TableRow>
-                          <TableCell colSpan={10} className="h-24 text-center text-muted-foreground">
-                            暂无执行记录
-                          </TableCell>
-                        </TableRow>
-                      ) : (
-                        executions.map(ex => (
-                          <TableRow key={ex.id}>
-                            <TableCell className="font-mono text-xs">{ex.id}</TableCell>
-                            <TableCell>
-                              <Badge variant="outline" className="font-mono">{ex.triggerType || 'manual'}</Badge>
-                            </TableCell>
-                            <TableCell className="font-mono text-xs">{ex.bizDate || '-'}</TableCell>
-                            <TableCell>
-                              <StatusBadge status={ex.status} />
-                            </TableCell>
-                            <TableCell className="font-mono text-xs">
-                              {formatNumber(ex.totalRows)} / {formatBytes(ex.totalBytes)}
-                            </TableCell>
-                            <TableCell className="font-mono text-xs">{formatDuration(ex.startedAt, ex.finishedAt)}</TableCell>
-                            <TableCell className="text-xs text-muted-foreground">{formatTimestamp(ex.createdAt)}</TableCell>
-                            <TableCell className="font-mono text-xs text-muted-foreground" title={ex.jobDigest || ''}>
-                              {shortDigest(ex.jobDigest)}
-                            </TableCell>
-                            <TableCell>
-                              {ex.hasJobSnapshot && canOperate ? (
-                                <Button
-                                  variant="outline"
-                                  size="sm"
-                                  className="h-7 gap-1 px-2 text-xs"
-                                  onClick={() => setSnapshotExecId(ex.id)}
-                                >
-                                  <FileJson className="h-3.5 w-3.5" />查看
-                                </Button>
-                              ) : (
-                                <span
-                                  className="text-xs text-muted-foreground"
-                                  title={ex.hasJobSnapshot ? '需要该采集源的操作权限' : '已按保留策略清理或生成阶段失败'}
-                                >
-                                  -
-                                </span>
-                              )}
-                            </TableCell>
-                            <TableCell className="text-right">
-                              <Button variant="link" size="sm" asChild>
-                                <Link to={`/logs?executionId=${encodeURIComponent(ex.id)}`}>查看</Link>
-                              </Button>
-                            </TableCell>
-                          </TableRow>
-                        ))
-                      )}
-                    </TableBody>
-                  </Table>
-                </CardContent>
-              </Card>
+              <ExecutionsTab
+                collectionId={col.id}
+                canOperate={canOperate}
+                refreshKey={execRefreshKey}
+                onViewSnapshot={setSnapshotExecId}
+                onTotalChange={setExecTotal}
+              />
             </TabsContent>
           </Tabs>
         </>
@@ -313,7 +240,7 @@ export function TableDetailPage() {
             collectionIds={[col.id]}
             defaultDate={resolveBizDate(dayCutStatus, col.calendar || sourceDs?.calendar)}
             onSubmitted={() => {
-              void collectionService.executions(col.id, 50).then(setExecutions).catch(() => {});
+              setExecRefreshKey(k => k + 1);
             }}
           />
         </>

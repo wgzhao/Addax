@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Edit3, KeyRound, Plus, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
+import { Edit3, KeyRound, Plus, RefreshCw, Search, ShieldCheck, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { ConfirmDialog } from '@/components/common/confirm-dialog';
 import { PageHeader } from '@/components/common/page-header';
@@ -30,6 +30,7 @@ import {
 } from '@/components/ui/table';
 import { useAuth } from '@/hooks/use-auth';
 import { formatTimestamp } from '@/lib/format';
+import { sortByName } from '@/lib/sort';
 import { dataSourceService, userService } from '@/services';
 import type { ServerUser } from '@/types';
 
@@ -65,7 +66,7 @@ export function AccountsPage() {
   });
 
   const readerSources = useMemo(
-    () => datasources.filter(d => d.kind !== 'writer'),
+    () => sortByName(datasources.filter(d => d.kind !== 'writer')),
     [datasources]
   );
 
@@ -75,8 +76,17 @@ export function AccountsPage() {
   const [resetMustChange, setResetMustChange] = useState(true);
   const [grantTarget, setGrantTarget] = useState<ServerUser | null>(null);
   const [grantSourceIds, setGrantSourceIds] = useState<string[]>([]);
+  const [grantQuery, setGrantQuery] = useState('');
   const [deleting, setDeleting] = useState<ServerUser | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const filteredGrantSources = useMemo(() => {
+    const q = grantQuery.trim().toLowerCase();
+    if (!q) return readerSources;
+    return readerSources.filter(
+      s => s.name.toLowerCase().includes(q) || s.plugin.toLowerCase().includes(q) || s.id.toLowerCase().includes(q)
+    );
+  }, [readerSources, grantQuery]);
 
   if (!isAdmin) {
     return (
@@ -151,6 +161,7 @@ export function AccountsPage() {
   };
 
   const openGrants = async (u: ServerUser) => {
+    setGrantQuery('');
     setGrantTarget(u);
     try {
       const grants = await userService.listGrants(u.id);
@@ -397,13 +408,48 @@ export function AccountsPage() {
       <Dialog open={Boolean(grantTarget)} onOpenChange={open => { if (!open) setGrantTarget(null); }}>
         <DialogContent className="max-w-lg">
           <DialogHeader><DialogTitle>采集源授权：{grantTarget?.username}</DialogTitle></DialogHeader>
-          <DialogBody className="space-y-2">
+          <DialogBody className="space-y-2.5">
             <p className="text-xs text-muted-foreground">勾选该用户拥有 OPERATE 权限（编辑、执行、补数、日志）的采集源。</p>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative flex-1 min-w-[180px]">
+                <Search className="pointer-events-none absolute left-2.5 top-2 size-3.5 text-muted-foreground" />
+                <Input
+                  className="h-8 pl-8 text-xs"
+                  placeholder="搜索采集源名称 / 插件…"
+                  value={grantQuery}
+                  onChange={e => setGrantQuery(e.target.value)}
+                />
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 text-xs"
+                onClick={() => {
+                  const merged = new Set(grantSourceIds);
+                  filteredGrantSources.forEach(s => merged.add(s.id));
+                  setGrantSourceIds(Array.from(merged));
+                }}
+              >
+                全选当前
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-8 text-xs"
+                onClick={() => setGrantSourceIds([])}
+              >
+                清空 ({grantSourceIds.length})
+              </Button>
+            </div>
             <div className="max-h-72 space-y-2 overflow-auto rounded-md border border-border p-3">
-              {readerSources.length === 0 ? (
-                <div className="text-xs text-muted-foreground">暂无采集源</div>
+              {filteredGrantSources.length === 0 ? (
+                <div className="text-xs text-muted-foreground">
+                  {readerSources.length === 0 ? '暂无采集源' : '没有匹配的采集源'}
+                </div>
               ) : (
-                readerSources.map(s => {
+                filteredGrantSources.map(s => {
                   const checked = grantSourceIds.includes(s.id);
                   return (
                     <label key={s.id} className="flex cursor-pointer items-center gap-2 text-xs">

@@ -981,13 +981,45 @@ func (s *Server) handleRunCollection(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListCollectionExecutions(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	items, err := s.store.ListExecutionsByCollection(r.Context(), id, limit)
+	q := r.URL.Query()
+	paged, page, pageSize, err := s.parsePageParams(r, "collection.executions", defaultListPageSize, maxListPageSize)
 	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !paged {
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		items, err := s.store.ListExecutionsByCollection(r.Context(), id, limit)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.enrichExecutionsSourceID(r.Context(), items)
+		writeJSON(w, http.StatusOK, map[string]any{"executions": items})
+		return
+	}
+
+	rawHasLogs := strings.TrimSpace(q.Get("hasLogs"))
+	hasLogs := strings.EqualFold(rawHasLogs, "true") || rawHasLogs == "1"
+	filter := store.ExecutionFilter{
+		CollectionID: id,
+		Status:       strings.TrimSpace(q.Get("status")),
+		HasLogs:      hasLogs,
+	}
+	items, total, err := s.store.ListExecutionsPage(r.Context(), filter, page, pageSize)
+	if err != nil {
+		s.logf("ERROR: collection.executions paged failed (collectionId=%s page=%d pageSize=%d): %v", id, page, pageSize, err)
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"executions": items})
+	s.enrichExecutionsSourceID(r.Context(), items)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"executions": items,
+		"page":       page,
+		"pageSize":   pageSize,
+		"total":      total,
+		"totalPages": calcTotalPages(total, pageSize),
+	})
 }
 
 func (s *Server) handleListCollectedDates(w http.ResponseWriter, r *http.Request) {

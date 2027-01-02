@@ -1,8 +1,8 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { FileText, RefreshCw, Search, Trash2 } from 'lucide-react';
-import type { ColumnDef } from '@tanstack/react-table';
+import type { ColumnDef, PaginationState } from '@tanstack/react-table';
 import { DataTable } from '@/components/common/data-table';
 import { HistoryCleanupDialog } from '@/components/common/history-cleanup-dialog';
 import { PageHeader } from '@/components/common/page-header';
@@ -47,6 +47,8 @@ const CATEGORIES = [
   'UNKNOWN',
 ];
 
+const PAGE_SIZE_OPTIONS = [20, 50, 100];
+
 export function FailuresPage() {
   const { isAdmin } = useAuth();
   const [tab, setTab] = useState('list');
@@ -55,6 +57,7 @@ export function FailuresPage() {
   const [keyword, setKeyword] = useState('');
   const [appliedQ, setAppliedQ] = useState('');
   const [fingerprint, setFingerprint] = useState('');
+  const [pagination, setPagination] = useState<PaginationState>({ pageIndex: 0, pageSize: 20 });
   const [selected, setSelected] = useState<FailureFact | null>(null);
   const [cleanupOpen, setCleanupOpen] = useState(false);
 
@@ -64,15 +67,29 @@ export function FailuresPage() {
       category: category || undefined,
       fingerprint: fingerprint || undefined,
       q: appliedQ || undefined,
-      limit: 200,
+      page: pagination.pageIndex,
+      pageSize: pagination.pageSize,
     }),
-    [stage, category, fingerprint, appliedQ]
+    [stage, category, fingerprint, appliedQ, pagination.pageIndex, pagination.pageSize]
   );
 
-  const { data: failures = [], isFetching: fl, refetch: rf } = useQuery({
+  const { data: failurePage, isFetching: fl, refetch: rf } = useQuery({
     queryKey: ['failures', queryParams],
-    queryFn: () => failureService.list(queryParams),
+    queryFn: () => failureService.listPage(queryParams),
+    placeholderData: keepPreviousData,
   });
+
+  const failures = failurePage?.failures ?? [];
+  const totalFailures = failurePage?.total ?? 0;
+  const failureTotalPages = failurePage?.pageSize
+    ? Math.ceil(totalFailures / failurePage.pageSize)
+    : 0;
+
+  useEffect(() => {
+    if (!fl && failurePage && failureTotalPages > 0 && pagination.pageIndex >= failureTotalPages) {
+      setPagination(p => ({ ...p, pageIndex: failureTotalPages - 1 }));
+    }
+  }, [fl, failurePage, failureTotalPages, pagination.pageIndex]);
 
   const { data: aggregates = [], isFetching: fa, refetch: ra } = useQuery({
     queryKey: ['failures-aggregate', { stage, category, q: appliedQ }],
@@ -84,6 +101,8 @@ export function FailuresPage() {
         limit: 100,
       }),
   });
+
+  const resetPage = () => setPagination(p => (p.pageIndex === 0 ? p : { ...p, pageIndex: 0 }));
 
   const listColumns = useMemo<ColumnDef<FailureFact>[]>(
     () => [
@@ -221,6 +240,7 @@ export function FailuresPage() {
               size="sm"
               onClick={() => {
                 setFingerprint(row.original.fingerprint);
+                resetPage();
                 setTab('list');
               }}
             >
@@ -261,7 +281,7 @@ export function FailuresPage() {
       <Card>
         <CardContent className="flex flex-wrap items-center gap-3 py-3">
           <div className="w-40">
-            <NativeSelect value={stage} onChange={e => setStage(e.target.value)}>
+            <NativeSelect value={stage} onChange={e => { setStage(e.target.value); resetPage(); }}>
               <option value="">全部阶段</option>
               {STAGES.map(s => (
                 <option key={s} value={s}>{s}</option>
@@ -269,7 +289,7 @@ export function FailuresPage() {
             </NativeSelect>
           </div>
           <div className="w-36">
-            <NativeSelect value={category} onChange={e => setCategory(e.target.value)}>
+            <NativeSelect value={category} onChange={e => { setCategory(e.target.value); resetPage(); }}>
               <option value="">全部类别</option>
               {CATEGORIES.map(c => (
                 <option key={c} value={c}>{c}</option>
@@ -281,6 +301,7 @@ export function FailuresPage() {
             onSubmit={e => {
               e.preventDefault();
               setAppliedQ(keyword.trim());
+              resetPage();
             }}
           >
             <Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -290,7 +311,10 @@ export function FailuresPage() {
               value={keyword}
               onChange={e => {
                 setKeyword(e.target.value);
-                if (!e.target.value) setAppliedQ('');
+                if (!e.target.value) {
+                  setAppliedQ('');
+                  resetPage();
+                }
               }}
             />
           </form>
@@ -300,7 +324,7 @@ export function FailuresPage() {
               <button
                 type="button"
                 className="cursor-pointer hover:underline"
-                onClick={() => setFingerprint('')}
+                onClick={() => { setFingerprint(''); resetPage(); }}
               >
                 清除
               </button>
@@ -311,14 +335,26 @@ export function FailuresPage() {
 
       <Tabs value={tab} onValueChange={setTab}>
         <TabsList>
-          <TabsTrigger value="list">失败明细 ({failures.length})</TabsTrigger>
+          <TabsTrigger value="list">失败明细 ({totalFailures})</TabsTrigger>
           <TabsTrigger value="aggregate">指纹聚合 ({aggregates.length})</TabsTrigger>
         </TabsList>
 
         <TabsContent value="list">
           <Card>
             <CardContent className="p-0">
-              <DataTable data={failures} columns={listColumns} emptyText="暂无失败记录。" />
+              <DataTable
+                data={failures}
+                columns={listColumns}
+                loading={fl && !failurePage}
+                emptyText="暂无失败记录。"
+                manualPagination
+                pagination={pagination}
+                onPaginationChange={setPagination}
+                pageCount={failureTotalPages}
+                totalRows={totalFailures}
+                pageSizeOptions={PAGE_SIZE_OPTIONS}
+                getRowId={f => f.id}
+              />
             </CardContent>
           </Card>
         </TabsContent>

@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
-import type { ColumnDef } from '@tanstack/react-table';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
+import type { ColumnDef, PaginationState } from '@tanstack/react-table';
 import { RefreshCw } from 'lucide-react';
+import { CollectionPicker } from '@/components/common/collection-picker';
 import { DataTable } from '@/components/common/data-table';
 import { PageHeader } from '@/components/common/page-header';
 import { Badge } from '@/components/ui/badge';
@@ -10,7 +11,7 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { NativeSelect } from '@/components/ui/native-select';
 import { formatTimestamp } from '@/lib/format';
-import { collectionService, schemaChangeService } from '@/services';
+import { schemaChangeService } from '@/services';
 import type { SchemaChange } from '@/types';
 
 const CHANGE_LABEL: Record<string, string> = {
@@ -20,23 +21,34 @@ const CHANGE_LABEL: Record<string, string> = {
   COMMENT_CHANGED: '注释变更',
 };
 
+const PAGE_SIZE_OPTIONS = [20, 50, 100];
+
 export function SchemaChangesPage() {
   const [collectionId, setCollectionId] = useState('');
   const [changeType, setChangeType] = useState('');
+  const [pagination, setPagination] = useState<PaginationState>({ pageIndex: 0, pageSize: 20 });
 
-  const { data: collections = [] } = useQuery({
-    queryKey: ['collections', 'all'],
-    queryFn: () => collectionService.list({ scope: 'all' }),
-  });
-  const { data: changes = [], isFetching, refetch } = useQuery({
-    queryKey: ['schema-changes', collectionId, changeType],
+  const { data: pageData, isFetching, refetch } = useQuery({
+    queryKey: ['schema-changes', collectionId, changeType, pagination.pageIndex, pagination.pageSize],
     queryFn: () =>
-      schemaChangeService.list({
+      schemaChangeService.listPage({
         collectionId: collectionId || undefined,
         changeType: changeType || undefined,
-        limit: 200,
+        page: pagination.pageIndex,
+        pageSize: pagination.pageSize,
       }),
+    placeholderData: keepPreviousData,
   });
+
+  const changes = pageData?.changes ?? [];
+  const total = pageData?.total ?? 0;
+  const totalPages = pageData?.totalPages ?? 0;
+
+  useEffect(() => {
+    if (!isFetching && pageData && totalPages > 0 && pagination.pageIndex >= totalPages) {
+      setPagination(p => ({ ...p, pageIndex: totalPages - 1 }));
+    }
+  }, [isFetching, pageData, totalPages, pagination.pageIndex]);
 
   const columns: ColumnDef<SchemaChange>[] = [
     {
@@ -52,10 +64,11 @@ export function SchemaChangesPage() {
         </div>
       ),
     },
-    { accessorKey: 'columnName', header: '字段名', cell: ({ row }) => <span className="font-mono font-medium">{row.original.columnName}</span> },
+    { accessorKey: 'columnName', header: '字段名', enableSorting: false, cell: ({ row }) => <span className="font-mono font-medium">{row.original.columnName}</span> },
     {
       accessorKey: 'changeType',
       header: '变更类型',
+      enableSorting: false,
       cell: ({ row }) => {
         const t = row.original.changeType;
         const v = t === 'ADDED' ? 'success' : t === 'REMOVED' ? 'destructive' : t === 'TYPE_CHANGED' ? 'warning' : 'info';
@@ -80,6 +93,7 @@ export function SchemaChangesPage() {
     {
       accessorKey: 'detectedAt',
       header: '检测时间',
+      enableSorting: false,
       cell: ({ row }) => <span className="text-xs tabular-nums text-muted-foreground">{formatTimestamp(row.original.detectedAt)}</span>,
     },
   ];
@@ -98,14 +112,24 @@ export function SchemaChangesPage() {
 
       <Card>
         <CardContent className="flex flex-wrap items-center gap-3 py-3">
-          <div className="w-64">
-            <NativeSelect value={collectionId} onChange={e => setCollectionId(e.target.value)}>
-              <option value="">全部采集表</option>
-              {collections.map(c => <option key={c.id} value={c.id}>{c.name} ({c.id})</option>)}
-            </NativeSelect>
-          </div>
+          <CollectionPicker
+            className="w-72"
+            value={collectionId}
+            onChange={next => {
+              setCollectionId(next);
+              setPagination(p => (p.pageIndex === 0 ? p : { ...p, pageIndex: 0 }));
+            }}
+            placeholder="全部采集表"
+            allLabel="全部采集表"
+          />
           <div className="w-48">
-            <NativeSelect value={changeType} onChange={e => setChangeType(e.target.value)}>
+            <NativeSelect
+              value={changeType}
+              onChange={e => {
+                setChangeType(e.target.value);
+                setPagination(p => (p.pageIndex === 0 ? p : { ...p, pageIndex: 0 }));
+              }}
+            >
               <option value="">全部变更类型</option>
               <option value="ADDED">新增字段 (ADDED)</option>
               <option value="REMOVED">删除字段 (REMOVED)</option>
@@ -113,12 +137,24 @@ export function SchemaChangesPage() {
               <option value="COMMENT_CHANGED">注释变更 (COMMENT_CHANGED)</option>
             </NativeSelect>
           </div>
-          <span className="ml-auto text-xs text-muted-foreground">共 {changes.length} 条</span>
+          <span className="ml-auto text-xs text-muted-foreground">共 {total} 条</span>
         </CardContent>
       </Card>
 
       <Card>
-        <DataTable columns={columns} data={changes} loading={isFetching} emptyText="暂无字段变更记录" getRowId={c => c.id} />
+        <DataTable
+          columns={columns}
+          data={changes}
+          loading={isFetching && !pageData}
+          emptyText="暂无字段变更记录"
+          manualPagination
+          pagination={pagination}
+          onPaginationChange={setPagination}
+          pageCount={totalPages}
+          totalRows={total}
+          pageSizeOptions={PAGE_SIZE_OPTIONS}
+          getRowId={c => c.id}
+        />
       </Card>
     </div>
   );

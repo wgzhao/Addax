@@ -430,7 +430,10 @@ func (s *sqlStore) migrate() error {
 		`CREATE INDEX IF NOT EXISTS idx_executions_collection_bizdate ON executions(collection_id, biz_date, status);`,
 		`CREATE INDEX IF NOT EXISTS idx_executions_bizdate_stats ON executions(biz_date, collection_id, finished_at DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_executions_pending_next ON executions(status, next_attempt_at, created_at);`,
+		`CREATE INDEX IF NOT EXISTS idx_executions_status_created ON executions(status, created_at DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_execution_logs_timestamp ON execution_logs(timestamp);`,
+		`CREATE INDEX IF NOT EXISTS idx_schema_changes_detected ON schema_changes(detected_at DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_fillback_batches_created ON fillback_batches(created_at DESC);`,
 	}
 	for _, stmt := range postIndexes {
 		if _, err := s.db.Exec(stmt); err != nil {
@@ -933,6 +936,33 @@ func (s *sqlStore) GetCollection(ctx context.Context, id string) (*Collection, e
 		return nil, ErrNotFound
 	}
 	return col, err
+}
+
+// GetCollectionSourceIDs returns a collectionID -> sourceID map for the given
+// collection IDs in a single query.
+func (s *sqlStore) GetCollectionSourceIDs(ctx context.Context, ids []string) (map[string]string, error) {
+	uniq := uniqueNonEmpty("", ids)
+	out := make(map[string]string, len(uniq))
+	if len(uniq) == 0 {
+		return out, nil
+	}
+	args := make([]any, len(uniq))
+	for i, id := range uniq {
+		args[i] = id
+	}
+	rows, err := s.query(ctx, `SELECT id, source_id FROM collections WHERE id IN (`+makePlaceholders(len(uniq))+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, sourceID string
+		if err := rows.Scan(&id, &sourceID); err != nil {
+			return nil, err
+		}
+		out[id] = sourceID
+	}
+	return out, rows.Err()
 }
 
 func (s *sqlStore) GetCollectionByRoute(ctx context.Context, sourceID, sourceSchema, sourceTable, targetID, targetSchema string) (*Collection, error) {
@@ -1496,7 +1526,7 @@ func (s *sqlStore) ListExecutionsByCollection(ctx context.Context, collectionID 
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.query(ctx, `SELECT `+executionListSelectCols+` FROM executions WHERE collection_id = ? ORDER BY created_at DESC LIMIT ?`, collectionID, limit)
+	rows, err := s.query(ctx, `SELECT `+executionListSelectCols+` FROM executions WHERE collection_id = ? ORDER BY created_at DESC, id DESC LIMIT ?`, collectionID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1511,6 +1541,90 @@ func (s *sqlStore) ListExecutionsByCollection(ctx context.Context, collectionID 
 		out = append(out, *ex)
 	}
 	return out, rows.Err()
+}
+
+// ListExecutionsByCollectionPage returns one 0-based page of execution summaries
+// for collectionID ordered deterministically by (created_at DESC, id DESC),
+// together with the total execution count for that collection.
+func (s *sqlStore) ListExecutionsByCollectionPage(ctx context.Context, collectionID string, page, pageSize int) ([]Execution, int64, error) {
+	return s.ListExecutionsPage(ctx, ExecutionFilter{CollectionID: collectionID}, page, pageSize)
+}
+
+func buildExecutionWhere(filter ExecutionFilter) (string, []any) {
+	var conds []string
+	var args []any
+	if v := strings.TrimSpace(filter.CollectionID); v != "" {
+		conds = append(conds, "collection_id = ?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(filter.JobID); v != "" {
+		conds = append(conds, "job_id = ?")
+		args = append(args, v)
+	}
+	if v := strings.ToLower(strings.TrimSpace(filter.Status)); v != "" {
+		conds = append(conds, "LOWER(status) = ?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(filter.BizDate); v != "" {
+		conds = append(conds, "biz_date = ?")
+		args = append(args, v)
+	}
+	if filter.HasLogs {
+		conds = append(conds, "last_log_seq > 0")
+	}
+	if len(conds) == 0 {
+		return "", nil
+	}
+	return " WHERE " + strings.Join(conds, " AND "), args
+}
+
+// ListExecutionsPage returns one 0-based page of execution summaries matching
+// filter ordered deterministically by (created_at DESC, id DESC), together
+// with the total matching row count.
+func (s *sqlStore) ListExecutionsPage(ctx context.Context, filter ExecutionFilter, page, pageSize int) ([]Execution, int64, error) {
+	if page < 0 {
+		page = 0
+	}
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	if pageSize > 200 {
+		pageSize = 200
+	}
+
+	where, args := buildExecutionWhere(filter)
+	var total int64
+	if err := s.queryRow(ctx, `SELECT COUNT(*) FROM executions`+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	if total == 0 {
+		return []Execution{}, 0, nil
+	}
+
+	offset := int64(page) * int64(pageSize)
+	if offset >= total {
+		return []Execution{}, total, nil
+	}
+
+	pageArgs := append(append([]any(nil), args...), pageSize, offset)
+	rows, err := s.query(ctx, `SELECT `+executionListSelectCols+` FROM executions`+where+` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`, pageArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	out := make([]Execution, 0, pageSize)
+	for rows.Next() {
+		ex, err := scanExecutionSummary(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, *ex)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
 }
 
 func (s *sqlStore) ListExecutionStatsSince(ctx context.Context, sinceMs int64) ([]ExecutionStatRow, error) {
@@ -1919,29 +2033,71 @@ func (s *sqlStore) ListFillbackBatches(ctx context.Context, collectionID string,
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
+	items, _, err := s.listFillbackBatches(ctx, collectionID, limit, 0, false)
+	return items, err
+}
+
+// ListFillbackBatchesPage returns one 0-based page of fillback batches ordered
+// deterministically by (created_at DESC, id DESC) together with total count.
+func (s *sqlStore) ListFillbackBatchesPage(ctx context.Context, collectionID string, page, pageSize int) ([]FillbackBatch, int64, error) {
+	if page < 0 {
+		page = 0
+	}
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	if pageSize > 200 {
+		pageSize = 200
+	}
+	return s.listFillbackBatches(ctx, collectionID, pageSize, int64(page)*int64(pageSize), true)
+}
+
+func (s *sqlStore) listFillbackBatches(ctx context.Context, collectionID string, limit int, offset int64, withCount bool) ([]FillbackBatch, int64, error) {
+	colID := strings.TrimSpace(collectionID)
+	var total int64
+	if withCount {
+		var err error
+		if colID != "" {
+			err = s.queryRow(ctx, `
+				SELECT COUNT(DISTINCT b.id)
+				FROM fillback_batches b
+				JOIN fillback_items i ON i.batch_id = b.id
+				WHERE i.collection_id = ?
+			`, colID).Scan(&total)
+		} else {
+			err = s.queryRow(ctx, `SELECT COUNT(*) FROM fillback_batches`).Scan(&total)
+		}
+		if err != nil {
+			return nil, 0, err
+		}
+		if total == 0 || offset >= total {
+			return []FillbackBatch{}, total, nil
+		}
+	}
+
 	var (
 		rows *sql.Rows
 		err  error
 	)
-	if strings.TrimSpace(collectionID) != "" {
+	if colID != "" {
 		rows, err = s.query(ctx, `
 			SELECT DISTINCT b.id, b.submitter, b.dates_json, b.collection_ids_json, b.total_items, b.skipped_count, b.created_at
 			FROM fillback_batches b
 			JOIN fillback_items i ON i.batch_id = b.id
 			WHERE i.collection_id = ?
-			ORDER BY b.created_at DESC
-			LIMIT ?
-		`, collectionID, limit)
+			ORDER BY b.created_at DESC, b.id DESC
+			LIMIT ? OFFSET ?
+		`, colID, limit, offset)
 	} else {
 		rows, err = s.query(ctx, `
 			SELECT id, submitter, dates_json, collection_ids_json, total_items, skipped_count, created_at
 			FROM fillback_batches
-			ORDER BY created_at DESC
-			LIMIT ?
-		`, limit)
+			ORDER BY created_at DESC, id DESC
+			LIMIT ? OFFSET ?
+		`, limit, offset)
 	}
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 
@@ -1949,11 +2105,11 @@ func (s *sqlStore) ListFillbackBatches(ctx context.Context, collectionID string,
 	for rows.Next() {
 		b, err := scanFillbackBatch(rows)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		out = append(out, *b)
 	}
-	return out, rows.Err()
+	return out, total, rows.Err()
 }
 
 func (s *sqlStore) GetFillbackBatch(ctx context.Context, batchID string) (*FillbackBatch, error) {

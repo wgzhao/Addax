@@ -47,13 +47,34 @@ func (s *Server) handleSubmitFillback(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListFillbacks(w http.ResponseWriter, r *http.Request) {
 	colID := strings.TrimSpace(r.URL.Query().Get("collectionId"))
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	batches, err := s.store.ListFillbackBatches(r.Context(), colID, limit)
+	paged, page, pageSize, err := s.parsePageParams(r, "fillbacks.list", defaultListPageSize, maxListPageSize)
 	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !paged {
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		batches, err := s.store.ListFillbackBatches(r.Context(), colID, limit)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"batches": batches})
+		return
+	}
+	batches, total, err := s.store.ListFillbackBatchesPage(r.Context(), colID, page, pageSize)
+	if err != nil {
+		s.logf("ERROR: fillbacks.list paged failed (page=%d pageSize=%d): %v", page, pageSize, err)
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"batches": batches})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"batches":    batches,
+		"page":       page,
+		"pageSize":   pageSize,
+		"total":      total,
+		"totalPages": calcTotalPages(total, pageSize),
+	})
 }
 
 func (s *Server) handleGetFillback(w http.ResponseWriter, r *http.Request) {

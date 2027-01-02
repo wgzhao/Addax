@@ -205,6 +205,7 @@ type Execution struct {
 	JobID           string `json:"jobId"`
 	JobName         string `json:"jobName"`
 	CollectionID    string `json:"collectionId,omitempty"`
+	SourceID        string `json:"sourceId,omitempty"`
 	TriggerType     string `json:"triggerType,omitempty"`
 	BizDate         string `json:"bizDate,omitempty"`
 	FillbackBatchID string `json:"fillbackBatchId,omitempty"`
@@ -231,6 +232,15 @@ type Execution struct {
 	CreatedAt          int64           `json:"createdAt"`
 	StartedAt          int64           `json:"startedAt,omitempty"`
 	FinishedAt         int64           `json:"finishedAt,omitempty"`
+}
+
+// ExecutionFilter narrows paged Execution queries.
+type ExecutionFilter struct {
+	CollectionID string
+	JobID        string
+	Status       string
+	BizDate      string
+	HasLogs      bool
 }
 
 // ExecutionStatRow is the lightweight projection read by dashboard summary and
@@ -394,6 +404,7 @@ type Store interface {
 	ListCollections(ctx context.Context, filter CollectionFilter) ([]Collection, error)
 	ListCollectionsPage(ctx context.Context, filter CollectionFilter, page, pageSize int) ([]Collection, int64, error)
 	GetCollection(ctx context.Context, id string) (*Collection, error)
+	GetCollectionSourceIDs(ctx context.Context, ids []string) (map[string]string, error)
 	GetCollectionByRoute(ctx context.Context, sourceID, sourceSchema, sourceTable, targetID, targetSchema string) (*Collection, error)
 	ListCollectionsByRoutePrefix(ctx context.Context, sourceID, sourceSchema, targetID, targetSchema string) ([]Collection, error)
 	FindActiveCollectionByTargetSlot(ctx context.Context, targetID, targetSchema, targetTable string, caseInsensitive bool) (*Collection, error)
@@ -419,6 +430,7 @@ type Store interface {
 	ReplacePartitionBindings(ctx context.Context, collectionID string, bindings []PartitionBinding) error
 	InsertSchemaChanges(ctx context.Context, changes []SchemaChange) error
 	ListSchemaChanges(ctx context.Context, collectionID, changeType string, limit int) ([]SchemaChange, error)
+	ListSchemaChangesPage(ctx context.Context, collectionID, changeType string, page, pageSize int) ([]SchemaChange, int64, error)
 
 	// Jobs
 	ListJobs(ctx context.Context) ([]Job, error)
@@ -430,6 +442,8 @@ type Store interface {
 	// Executions
 	ListExecutions(ctx context.Context, jobID string, limit int) ([]Execution, error)
 	ListExecutionsByCollection(ctx context.Context, collectionID string, limit int) ([]Execution, error)
+	ListExecutionsByCollectionPage(ctx context.Context, collectionID string, page, pageSize int) ([]Execution, int64, error)
+	ListExecutionsPage(ctx context.Context, filter ExecutionFilter, page, pageSize int) ([]Execution, int64, error)
 	ListExecutionStatsSince(ctx context.Context, sinceMs int64) ([]ExecutionStatRow, error)
 	ListSucceededExecutionStatsByBizDate(ctx context.Context, fromBizDate, toBizDate string) ([]ExecutionStatRow, error)
 	GetCumulativeExecutionStats(ctx context.Context) (CumulativeExecutionStats, error)
@@ -451,6 +465,7 @@ type Store interface {
 	// Fillback
 	CreateFillbackBatch(ctx context.Context, batch *FillbackBatch, items []FillbackItem) error
 	ListFillbackBatches(ctx context.Context, collectionID string, limit int) ([]FillbackBatch, error)
+	ListFillbackBatchesPage(ctx context.Context, collectionID string, page, pageSize int) ([]FillbackBatch, int64, error)
 	GetFillbackBatch(ctx context.Context, batchID string) (*FillbackBatch, error)
 	ListFillbackItems(ctx context.Context, batchID string) ([]FillbackItem, error)
 	ListPendingFillbackItems(ctx context.Context, limit int) ([]FillbackItem, error)
