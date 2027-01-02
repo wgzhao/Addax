@@ -523,6 +523,7 @@ export interface Execution {
   jobId: string;
   jobName: string;
   collectionId?: string;
+  sourceId?: string;
   triggerType?: string;
   bizDate?: string;
   fillbackBatchId?: string;
@@ -545,6 +546,37 @@ export interface Execution {
   createdAt: number;
   startedAt?: number;
   finishedAt?: number;
+}
+
+export interface PageEnvelope {
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+}
+
+export interface ExecutionPageResponse extends PageEnvelope {
+  executions: Execution[];
+}
+
+export interface FillbackPageResponse extends PageEnvelope {
+  batches: FillbackBatch[];
+}
+
+export interface SchemaChangePageResponse extends PageEnvelope {
+  changes: SchemaChange[];
+}
+
+export interface AuditEventPageResponse extends PageEnvelope {
+  auditEvents: AuditEvent[];
+}
+
+export interface AlertEventPageResponse extends PageEnvelope {
+  events: AlertEvent[];
+}
+
+export interface AlertDeliveryPageResponse extends PageEnvelope {
+  deliveries: AlertDelivery[];
 }
 
 export interface ExecutionJobSnapshotResponse {

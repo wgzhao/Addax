@@ -887,18 +887,39 @@ func (s *Server) handleListAuditEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	sinceMs, _ := strconv.ParseInt(q.Get("sinceMs"), 10, 64)
-	limit, _ := strconv.Atoi(q.Get("limit"))
-	items, err := s.store.ListAuditEvents(r.Context(), store.AuditFilter{
+	filter := store.AuditFilter{
 		Actor:        q.Get("actor"),
 		Action:       q.Get("action"),
 		ResourceType: q.Get("resourceType"),
 		Outcome:      q.Get("outcome"),
 		SinceMs:      sinceMs,
-		Limit:        limit,
-	})
+	}
+	paged, page, pageSize, err := s.parsePageParams(r, "audit-events.list", defaultListPageSize, maxListPageSize)
 	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !paged {
+		filter.Limit, _ = strconv.Atoi(q.Get("limit"))
+		items, err := s.store.ListAuditEvents(r.Context(), filter)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"auditEvents": items})
+		return
+	}
+	items, total, err := s.store.ListAuditEventsPage(r.Context(), filter, page, pageSize)
+	if err != nil {
+		s.logf("ERROR: audit-events.list paged failed (page=%d pageSize=%d): %v", page, pageSize, err)
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"auditEvents": items})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"auditEvents": items,
+		"page":        page,
+		"pageSize":    pageSize,
+		"total":       total,
+		"totalPages":  calcTotalPages(total, pageSize),
+	})
 }

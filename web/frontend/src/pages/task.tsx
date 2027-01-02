@@ -1,9 +1,11 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
-import type { ColumnDef } from '@tanstack/react-table';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
+import type { ColumnDef, PaginationState } from '@tanstack/react-table';
 import { CalendarSync, FileJson, FileText, RefreshCw, RotateCcw, Square } from 'lucide-react';
 import { toast } from 'sonner';
+import { CollectionMultiPicker } from '@/components/common/collection-multi-picker';
+import { CollectionPicker } from '@/components/common/collection-picker';
 import { DataTable } from '@/components/common/data-table';
 import { ExecutionJobDialog } from '@/components/common/execution-job-dialog';
 import { PageHeader } from '@/components/common/page-header';
@@ -11,7 +13,6 @@ import { StatusBadge } from '@/components/common/status-badge';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
-import { Checkbox } from '@/components/ui/checkbox';
 import { Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -20,8 +21,10 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useAuth } from '@/hooks/use-auth';
 import { formatBytes, formatDuration, formatNumber, formatTimestamp, isTerminalStatus } from '@/lib/format';
-import { collectionService, dayCutService, taskService } from '@/services';
-import type { Collection, Execution, FillbackBatch, FillbackDetail } from '@/types';
+import { dataSourceService, dayCutService, taskService } from '@/services';
+import type { Execution, FillbackBatch, FillbackDetail } from '@/types';
+
+const PAGE_SIZE_OPTIONS = [20, 50, 100];
 
 export function TaskPage() {
   const { isAdmin, hasOperateSources, canOperateSource } = useAuth();
@@ -30,6 +33,9 @@ export function TaskPage() {
 
   const [execColId, setExecColId] = useState('');
   const [execStatus, setExecStatus] = useState('');
+  const [execBizDate, setExecBizDate] = useState('');
+  const [execPagination, setExecPagination] = useState<PaginationState>({ pageIndex: 0, pageSize: 20 });
+  const [batchPagination, setBatchPagination] = useState<PaginationState>({ pageIndex: 0, pageSize: 20 });
 
   const [fbOpen, setFbOpen] = useState(false);
   const [fbColIds, setFbColIds] = useState<string[]>([]);
@@ -47,47 +53,65 @@ export function TaskPage() {
     staleTime: 30_000,
   });
 
-  const { data: collections = [] } = useQuery({
-    queryKey: ['collections', 'all'],
-    queryFn: () => collectionService.list({ scope: 'all' }),
-  });
-  const { data: executions = [], isFetching: fe, refetch: re } = useQuery({
-    queryKey: ['executions', execColId],
-    queryFn: () => taskService.listExecutions({ collectionId: execColId || undefined, limit: 100 }),
-  });
-  const { data: batches = [], isFetching: fb, refetch: rf } = useQuery({
-    queryKey: ['fillbacks'],
-    queryFn: () => taskService.listFillbacks(undefined, 50),
+  const { data: datasources = [] } = useQuery({
+    queryKey: ['datasources'],
+    queryFn: dataSourceService.listAll,
+    staleTime: 60_000,
   });
 
-  const colMap = useMemo(() => {
-    const m = new Map<string, Collection>();
-    collections.forEach(c => m.set(c.id, c));
-    return m;
-  }, [collections]);
+  const { data: execPage, isFetching: fe, refetch: re } = useQuery({
+    queryKey: [
+      'executions',
+      execColId,
+      execStatus,
+      execBizDate,
+      execPagination.pageIndex,
+      execPagination.pageSize,
+    ],
+    queryFn: () =>
+      taskService.listExecutionsPage({
+        collectionId: execColId || undefined,
+        status: execStatus || undefined,
+        bizDate: execBizDate || undefined,
+        page: execPagination.pageIndex,
+        pageSize: execPagination.pageSize,
+      }),
+    placeholderData: keepPreviousData,
+  });
 
-  const operableCols = useMemo(
-    () => collections.filter(c => !c.retiredAt && canOperateSource(c.sourceId)),
-    [collections, canOperateSource]
-  );
+  const { data: batchPage, isFetching: fb, refetch: rf } = useQuery({
+    queryKey: ['fillbacks', batchPagination.pageIndex, batchPagination.pageSize],
+    queryFn: () =>
+      taskService.listFillbacksPage({
+        page: batchPagination.pageIndex,
+        pageSize: batchPagination.pageSize,
+      }),
+    placeholderData: keepPreviousData,
+  });
 
-  const filteredExecs = useMemo(
-    () => (execStatus ? executions.filter(e => e.status === execStatus) : executions),
-    [executions, execStatus]
-  );
+  const executions = execPage?.executions ?? [];
+  const execTotal = execPage?.total ?? 0;
+  const execTotalPages = execPage?.totalPages ?? 0;
+
+  const batches = batchPage?.batches ?? [];
+  const batchTotal = batchPage?.total ?? 0;
+  const batchTotalPages = batchPage?.totalPages ?? 0;
+
+  useEffect(() => {
+    if (!fe && execPage && execTotalPages > 0 && execPagination.pageIndex >= execTotalPages) {
+      setExecPagination(p => ({ ...p, pageIndex: execTotalPages - 1 }));
+    }
+  }, [fe, execPage, execTotalPages, execPagination.pageIndex]);
+
+  useEffect(() => {
+    if (!fb && batchPage && batchTotalPages > 0 && batchPagination.pageIndex >= batchTotalPages) {
+      setBatchPagination(p => ({ ...p, pageIndex: batchTotalPages - 1 }));
+    }
+  }, [fb, batchPage, batchTotalPages, batchPagination.pageIndex]);
 
   const canOpExec = (ex: Execution) => {
     if (isAdmin) return true;
-    const c = ex.collectionId ? colMap.get(ex.collectionId) : undefined;
-    return Boolean(c && canOperateSource(c.sourceId));
-  };
-
-  const canCancelBatch = (d: FillbackDetail) => {
-    if (isAdmin) return true;
-    return (d.batch.collectionIds || []).every(cid => {
-      const c = colMap.get(cid);
-      return Boolean(c && canOperateSource(c.sourceId));
-    });
+    return Boolean(ex.sourceId && canOperateSource(ex.sourceId));
   };
 
   const cancelExec = async (ex: Execution) => {
@@ -161,6 +185,7 @@ export function TaskPage() {
     {
       accessorKey: 'id',
       header: '执行 ID / 任务',
+      enableSorting: false,
       cell: ({ row }) => (
         <div>
           <Link to={`/logs?executionId=${encodeURIComponent(row.original.id)}`} className="font-mono font-medium text-primary hover:underline">
@@ -184,6 +209,7 @@ export function TaskPage() {
     {
       accessorKey: 'status',
       header: '状态 / Worker',
+      enableSorting: false,
       cell: ({ row }) => {
         const ex = row.original;
         return (
@@ -225,7 +251,7 @@ export function TaskPage() {
       ),
     },
     { id: 'dur', header: '耗时', enableSorting: false, cell: ({ row }) => <span className="font-mono text-xs">{formatDuration(row.original.startedAt, row.original.finishedAt)}</span> },
-    { accessorKey: 'createdAt', header: '创建时间', cell: ({ row }) => <span className="text-xs tabular-nums text-muted-foreground">{formatTimestamp(row.original.createdAt)}</span> },
+    { accessorKey: 'createdAt', header: '创建时间', enableSorting: false, cell: ({ row }) => <span className="text-xs tabular-nums text-muted-foreground">{formatTimestamp(row.original.createdAt)}</span> },
     {
       id: 'actions',
       header: () => <span className="block text-right">操作</span>,
@@ -268,6 +294,7 @@ export function TaskPage() {
     {
       accessorKey: 'id',
       header: '批次 ID',
+      enableSorting: false,
       cell: ({ row }) => (
         <div>
           <div className="font-mono font-medium">{row.original.id}</div>
@@ -295,7 +322,7 @@ export function TaskPage() {
       enableSorting: false,
       cell: ({ row }) => <span className="font-mono text-xs">总计 {row.original.totalItems} / 跳过 {row.original.skippedCount}</span>,
     },
-    { accessorKey: 'createdAt', header: '创建时间', cell: ({ row }) => <span className="text-xs tabular-nums text-muted-foreground">{formatTimestamp(row.original.createdAt)}</span> },
+    { accessorKey: 'createdAt', header: '创建时间', enableSorting: false, cell: ({ row }) => <span className="text-xs tabular-nums text-muted-foreground">{formatTimestamp(row.original.createdAt)}</span> },
     {
       id: 'actions',
       header: () => <span className="block text-right">操作</span>,
@@ -340,21 +367,31 @@ export function TaskPage() {
 
       <Tabs defaultValue="executions">
         <TabsList>
-          <TabsTrigger value="executions">执行历史 ({executions.length})</TabsTrigger>
-          <TabsTrigger value="fillbacks">补数批次 ({batches.length})</TabsTrigger>
+          <TabsTrigger value="executions">执行历史 ({execTotal})</TabsTrigger>
+          <TabsTrigger value="fillbacks">补数批次 ({batchTotal})</TabsTrigger>
         </TabsList>
 
         <TabsContent value="executions" className="space-y-3">
           <Card>
             <CardContent className="flex flex-wrap items-center gap-3 py-3">
-              <div className="w-64">
-                <NativeSelect value={execColId} onChange={e => setExecColId(e.target.value)}>
-                  <option value="">全部采集表</option>
-                  {collections.map(c => <option key={c.id} value={c.id}>{c.name} ({c.id})</option>)}
-                </NativeSelect>
-              </div>
-              <div className="w-40">
-                <NativeSelect value={execStatus} onChange={e => setExecStatus(e.target.value)}>
+              <CollectionPicker
+                className="w-72"
+                value={execColId}
+                onChange={next => {
+                  setExecColId(next);
+                  setExecPagination(p => (p.pageIndex === 0 ? p : { ...p, pageIndex: 0 }));
+                }}
+                placeholder="全部采集表"
+                allLabel="全部采集表"
+              />
+              <div className="w-36">
+                <NativeSelect
+                  value={execStatus}
+                  onChange={e => {
+                    setExecStatus(e.target.value);
+                    setExecPagination(p => (p.pageIndex === 0 ? p : { ...p, pageIndex: 0 }));
+                  }}
+                >
                   <option value="">全部状态</option>
                   <option value="pending">等待中</option>
                   <option value="dispatched">已派发</option>
@@ -364,43 +401,81 @@ export function TaskPage() {
                   <option value="cancelled">已取消</option>
                 </NativeSelect>
               </div>
+              <Input
+                type="date"
+                className="w-40"
+                aria-label="业务日期"
+                value={execBizDate}
+                onChange={e => {
+                  setExecBizDate(e.target.value);
+                  setExecPagination(p => (p.pageIndex === 0 ? p : { ...p, pageIndex: 0 }));
+                }}
+              />
+              {(execColId || execStatus || execBizDate) && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setExecColId('');
+                    setExecStatus('');
+                    setExecBizDate('');
+                    setExecPagination(p => (p.pageIndex === 0 ? p : { ...p, pageIndex: 0 }));
+                  }}
+                >
+                  重置筛选
+                </Button>
+              )}
             </CardContent>
           </Card>
           <Card>
-            <DataTable columns={execColumns} data={filteredExecs} loading={fe} emptyText="暂无执行记录" getRowId={e => e.id} />
+            <DataTable
+              columns={execColumns}
+              data={executions}
+              loading={fe && !execPage}
+              emptyText="暂无执行记录"
+              manualPagination
+              pagination={execPagination}
+              onPaginationChange={setExecPagination}
+              pageCount={execTotalPages}
+              totalRows={execTotal}
+              pageSizeOptions={PAGE_SIZE_OPTIONS}
+              getRowId={e => e.id}
+            />
           </Card>
         </TabsContent>
 
         <TabsContent value="fillbacks">
           <Card>
-            <DataTable columns={batchColumns} data={batches} loading={fb} emptyText="暂无补数批次" getRowId={b => b.id} />
+            <DataTable
+              columns={batchColumns}
+              data={batches}
+              loading={fb && !batchPage}
+              emptyText="暂无补数批次"
+              manualPagination
+              pagination={batchPagination}
+              onPaginationChange={setBatchPagination}
+              pageCount={batchTotalPages}
+              totalRows={batchTotal}
+              pageSizeOptions={PAGE_SIZE_OPTIONS}
+              getRowId={b => b.id}
+            />
           </Card>
         </TabsContent>
       </Tabs>
 
       {/* Submit Fillback Dialog */}
       <Dialog open={fbOpen} onOpenChange={setFbOpen}>
-        <DialogContent className="max-w-lg">
+        <DialogContent className="max-w-xl">
           <DialogHeader><DialogTitle>提交补数批次</DialogTitle></DialogHeader>
           <DialogBody className="space-y-4">
             <div className="space-y-1.5">
-              <Label>选择采集表（{fbColIds.length}）*</Label>
-              <div className="max-h-48 space-y-1.5 overflow-y-auto rounded-md border border-border p-2.5">
-                {operableCols.length === 0 ? (
-                  <p className="text-xs text-muted-foreground">暂无可操作的采集表</p>
-                ) : operableCols.map(c => (
-                  <label key={c.id} className="flex cursor-pointer items-center gap-2 text-sm">
-                    <Checkbox
-                      checked={fbColIds.includes(c.id)}
-                      onCheckedChange={() =>
-                        setFbColIds(prev => prev.includes(c.id) ? prev.filter(x => x !== c.id) : [...prev, c.id])
-                      }
-                    />
-                    <span>{c.name}</span>
-                    <span className="font-mono text-xs text-muted-foreground">{c.sourceName || c.sourceId}</span>
-                  </label>
-                ))}
-              </div>
+              <Label>选择采集表（已选 {fbColIds.length}）*</Label>
+              <CollectionMultiPicker
+                value={fbColIds}
+                onChange={setFbColIds}
+                sources={datasources}
+                canOperateSource={canOperateSource}
+              />
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5"><Label>开始日期 *</Label><Input type="date" value={fbStart} onChange={e => setFbStart(e.target.value)} /></div>
@@ -471,7 +546,7 @@ export function TaskPage() {
           )}
           <DialogFooter className="justify-between">
             <div>
-              {detail && canCancelBatch(detail) && !isBatchDone(detail.state) && (
+              {detail && hasOperateSources && !isBatchDone(detail.state) && (
                 <Button variant="destructive" size="sm" disabled={cancellingBatch} onClick={() => void cancelBatch()}>
                   取消批次
                 </Button>

@@ -7,6 +7,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { NativeSelect } from '@/components/ui/native-select';
+import { sortByName } from '@/lib/sort';
 import { inheritHdfsDefaults, resolveTargetKind } from '@/lib/target-options';
 import type { DataSource } from '@/types';
 
@@ -49,8 +50,10 @@ export function BatchSourceStep({
   onTargetSchemaChange,
   onRefreshTargetSchemas,
 }: BatchSourceStepProps) {
-  const selectedSource = readerSources.find(d => d.id === sourceId) || null;
-  const selectedTarget = writerTargets.find(d => d.id === targetId) || null;
+  const sortedReaders = sortByName(readerSources);
+  const sortedWriters = sortByName(writerTargets);
+  const selectedSource = sortedReaders.find(d => d.id === sourceId) || null;
+  const selectedTarget = sortedWriters.find(d => d.id === targetId) || null;
   const targetKind = resolveTargetKind(selectedTarget);
   const hdfsDefaults = selectedTarget && targetKind === 'HDFS' ? inheritHdfsDefaults(selectedTarget) : null;
 
@@ -84,7 +87,7 @@ export function BatchSourceStep({
               <Label>采集源 *</Label>
               <NativeSelect value={sourceId} onChange={e => onSourceChange(e.target.value)}>
                 <option value="">请选择采集源</option>
-                {readerSources.map(ds => (
+                {sortedReaders.map(ds => (
                   <option key={ds.id} value={ds.id}>
                     {ds.name} ({ds.plugin})
                   </option>
@@ -174,7 +177,7 @@ export function BatchSourceStep({
               <Label>目标端 *</Label>
               <NativeSelect value={targetId} onChange={e => onTargetChange(e.target.value)}>
                 <option value="">请选择目标端</option>
-                {writerTargets.map(ds => (
+                {sortedWriters.map(ds => (
                   <option key={ds.id} value={ds.id}>
                     {ds.name}{ds.isDefault ? ' [默认]' : ''} ({ds.plugin} · {resolveTargetKind(ds)})
                   </option>

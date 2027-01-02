@@ -176,6 +176,26 @@ func (s *sqlStore) ListSchemaChanges(ctx context.Context, collectionID, changeTy
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
+	items, _, err := s.listSchemaChanges(ctx, collectionID, changeType, limit, 0, false)
+	return items, err
+}
+
+// ListSchemaChangesPage returns one 0-based page of schema change records
+// ordered deterministically by (detected_at DESC, id DESC) together with total count.
+func (s *sqlStore) ListSchemaChangesPage(ctx context.Context, collectionID, changeType string, page, pageSize int) ([]SchemaChange, int64, error) {
+	if page < 0 {
+		page = 0
+	}
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	if pageSize > 200 {
+		pageSize = 200
+	}
+	return s.listSchemaChanges(ctx, collectionID, changeType, pageSize, int64(page)*int64(pageSize), true)
+}
+
+func (s *sqlStore) listSchemaChanges(ctx context.Context, collectionID, changeType string, limit int, offset int64, withCount bool) ([]SchemaChange, int64, error) {
 	var conds []string
 	var args []any
 	if v := strings.TrimSpace(collectionID); v != "" {
@@ -186,20 +206,30 @@ func (s *sqlStore) ListSchemaChanges(ctx context.Context, collectionID, changeTy
 		conds = append(conds, "change_type = ?")
 		args = append(args, v)
 	}
+	where := ""
+	if len(conds) > 0 {
+		where = " WHERE " + strings.Join(conds, " AND ")
+	}
+
+	var total int64
+	if withCount {
+		if err := s.queryRow(ctx, `SELECT COUNT(*) FROM schema_changes`+where, args...).Scan(&total); err != nil {
+			return nil, 0, err
+		}
+		if total == 0 || offset >= total {
+			return []SchemaChange{}, total, nil
+		}
+	}
+
 	query := `
 		SELECT id, collection_id, source_schema, source_table, column_name,
 		       change_type, old_source_type, new_source_type, old_comment, new_comment, detected_at
-		FROM schema_changes
-	`
-	if len(conds) > 0 {
-		query += " WHERE " + strings.Join(conds, " AND ")
-	}
-	query += " ORDER BY detected_at DESC, id DESC LIMIT ?"
-	args = append(args, limit)
+		FROM schema_changes` + where + ` ORDER BY detected_at DESC, id DESC LIMIT ? OFFSET ?`
+	queryArgs := append(append([]any(nil), args...), limit, offset)
 
-	rows, err := s.query(ctx, query, args...)
+	rows, err := s.query(ctx, query, queryArgs...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 
@@ -210,11 +240,11 @@ func (s *sqlStore) ListSchemaChanges(ctx context.Context, collectionID, changeTy
 			&ch.ID, &ch.CollectionID, &ch.SourceSchema, &ch.SourceTable, &ch.ColumnName,
 			&ch.ChangeType, &ch.OldSourceType, &ch.NewSourceType, &ch.OldComment, &ch.NewComment, &ch.DetectedAt,
 		); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		out = append(out, ch)
 	}
-	return out, rows.Err()
+	return out, total, rows.Err()
 }
 
 func (s *sqlStore) UpdateCollectionSchemaFingerprint(ctx context.Context, id, fingerprint string, updatedAt int64) error {

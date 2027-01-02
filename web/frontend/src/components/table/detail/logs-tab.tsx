@@ -10,31 +10,46 @@ import { formatTimestamp, isTerminalStatus } from '@/lib/format';
 import { collectionService, taskService } from '@/services';
 import type { Execution } from '@/types';
 
+const PAGE_SIZE = 30;
+
 interface LogsTabProps {
   collectionId: string;
 }
 
 export function LogsTab({ collectionId }: LogsTabProps) {
   const [executions, setExecutions] = useState<Execution[]>([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(0);
   const [listLoading, setListLoading] = useState(false);
   const [selectedId, setSelectedId] = useState<string>('');
   const [content, setContent] = useState('');
   const [contentLoading, setContentLoading] = useState(false);
   const [error, setError] = useState('');
 
-  const loadList = async (preferId?: string) => {
+  const loadList = async (targetPage = 0, append = false, preferId?: string) => {
     if (!collectionId) return;
     setListLoading(true);
     setError('');
     try {
-      const all = await collectionService.executions(collectionId, 100);
-      const withLogs = all.filter(ex => ex.lastLogSeq > 0);
-      setExecutions(withLogs);
-      setSelectedId(prev => {
-        const wanted = preferId || prev;
-        if (wanted && withLogs.some(ex => ex.id === wanted)) return wanted;
-        return withLogs[0]?.id || '';
+      const res = await collectionService.executionsPage(collectionId, {
+        page: targetPage,
+        pageSize: PAGE_SIZE,
+        hasLogs: true,
       });
+      setTotal(res.total);
+      setPage(targetPage);
+      setExecutions(prev => {
+        if (!append) return res.executions;
+        const seen = new Set(prev.map(ex => ex.id));
+        return [...prev, ...res.executions.filter(ex => !seen.has(ex.id))];
+      });
+      if (!append) {
+        setSelectedId(prev => {
+          const wanted = preferId || prev;
+          if (wanted && res.executions.some(ex => ex.id === wanted)) return wanted;
+          return res.executions[0]?.id || '';
+        });
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : '加载日志列表失败');
     } finally {
@@ -45,7 +60,10 @@ export function LogsTab({ collectionId }: LogsTabProps) {
   useEffect(() => {
     setSelectedId('');
     setContent('');
-    void loadList();
+    setExecutions([]);
+    setTotal(0);
+    setPage(0);
+    void loadList(0, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [collectionId]);
 
@@ -85,6 +103,7 @@ export function LogsTab({ collectionId }: LogsTabProps) {
   }, [selectedId]);
 
   const selectedExec = useMemo(() => executions.find(ex => ex.id === selectedId) || null, [executions, selectedId]);
+  const hasMore = executions.length < total;
 
   const copyLog = async () => {
     if (!content) return;
@@ -119,9 +138,11 @@ export function LogsTab({ collectionId }: LogsTabProps) {
             <div className="flex items-start justify-between gap-2">
               <div>
                 <div className="text-sm font-semibold">日志列表</div>
-                <div className="text-xs text-muted-foreground">按运行时间快速定位执行日志。</div>
+                <div className="text-xs text-muted-foreground">
+                  {total > 0 ? `共 ${total} 条有日志记录` : '按运行时间快速定位执行日志。'}
+                </div>
               </div>
-              <Button variant="ghost" size="icon" title="刷新" onClick={() => void loadList()} disabled={listLoading}>
+              <Button variant="ghost" size="icon" title="刷新" onClick={() => void loadList(0, false)} disabled={listLoading}>
                 <RefreshCw className={listLoading ? 'animate-spin' : ''} />
               </Button>
             </div>
@@ -130,28 +151,41 @@ export function LogsTab({ collectionId }: LogsTabProps) {
             ) : executions.length === 0 ? (
               <div className="py-8 text-center text-xs text-muted-foreground">暂无日志记录</div>
             ) : (
-              <div className="max-h-[520px] space-y-1 overflow-auto">
-                {executions.map((ex, idx) => (
-                  <button
-                    key={ex.id}
-                    type="button"
-                    onClick={() => setSelectedId(ex.id)}
-                    className={`flex w-full items-start justify-between gap-2 rounded-md px-2.5 py-2 text-left text-xs transition-colors ${
-                      selectedId === ex.id ? 'bg-primary/10 text-primary' : 'hover:bg-muted'
-                    }`}
-                  >
-                    <span className="min-w-0 space-y-1">
-                      <span className="block truncate font-medium">{formatTimestamp(ex.startedAt || ex.createdAt)}</span>
-                      <span className="block truncate font-mono text-[11px] text-muted-foreground">
-                        {ex.bizDate || ex.id}
+              <div className="space-y-2">
+                <div className="max-h-[480px] space-y-1 overflow-auto">
+                  {executions.map((ex, idx) => (
+                    <button
+                      key={ex.id}
+                      type="button"
+                      onClick={() => setSelectedId(ex.id)}
+                      className={`flex w-full items-start justify-between gap-2 rounded-md px-2.5 py-2 text-left text-xs transition-colors ${
+                        selectedId === ex.id ? 'bg-primary/10 text-primary' : 'hover:bg-muted'
+                      }`}
+                    >
+                      <span className="min-w-0 space-y-1">
+                        <span className="block truncate font-medium">{formatTimestamp(ex.startedAt || ex.createdAt)}</span>
+                        <span className="block truncate font-mono text-[11px] text-muted-foreground">
+                          {ex.bizDate || ex.id}
+                        </span>
                       </span>
-                    </span>
-                    <span className="flex shrink-0 flex-col items-end gap-1">
-                      {idx === 0 && <span className="rounded bg-primary/10 px-1.5 py-0.5 text-[10px] text-primary">最新</span>}
-                      <StatusBadge status={ex.status} />
-                    </span>
-                  </button>
-                ))}
+                      <span className="flex shrink-0 flex-col items-end gap-1">
+                        {idx === 0 && <span className="rounded bg-primary/10 px-1.5 py-0.5 text-[10px] text-primary">最新</span>}
+                        <StatusBadge status={ex.status} />
+                      </span>
+                    </button>
+                  ))}
+                </div>
+                {hasMore && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="w-full text-xs"
+                    disabled={listLoading}
+                    onClick={() => void loadList(page + 1, true)}
+                  >
+                    {listLoading ? '加载中…' : `加载更多（${executions.length}/${total}）`}
+                  </Button>
+                )}
               </div>
             )}
           </CardContent>

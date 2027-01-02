@@ -1,4 +1,5 @@
-import { X } from 'lucide-react';
+import { useState } from 'react';
+import { Search, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import {
@@ -84,28 +85,62 @@ function MultiCheckList({
   onToggle: (value: string) => void;
   emptyText?: string;
 }) {
+  const [query, setQuery] = useState('');
   if (!options.length) {
     return <span className="text-xs text-muted-foreground">{emptyText || '暂无可选项'}</span>;
   }
+  const showSearch = options.length > 8;
+  const q = query.trim().toLowerCase();
+  const visible = showSearch && q
+    ? options.filter(opt => opt.label.toLowerCase().includes(q) || opt.value.toLowerCase().includes(q))
+    : options;
+
   return (
-    <div className="flex max-h-28 flex-wrap gap-2 overflow-y-auto rounded-md border border-border bg-background/50 p-2">
-      {options.map(opt => {
-        const checked = selected.includes(opt.value);
-        return (
-          <label
-            key={opt.value}
-            className={cn(
-              'inline-flex cursor-pointer items-center gap-1.5 rounded-sm border px-2 py-1 text-xs transition-colors',
-              checked
-                ? 'border-primary/50 bg-primary/10 text-foreground'
-                : 'border-border bg-card text-muted-foreground hover:text-foreground'
-            )}
-          >
-            <Checkbox checked={checked} onCheckedChange={() => onToggle(opt.value)} />
-            <span>{opt.label}</span>
-          </label>
-        );
-      })}
+    <div className="space-y-1.5">
+      {showSearch && (
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-2.5 top-2 size-3.5 text-muted-foreground" />
+          <Input
+            className="h-8 pl-8 pr-7 text-xs"
+            placeholder={`筛选（共 ${options.length} 项）…`}
+            value={query}
+            onChange={e => setQuery(e.target.value)}
+          />
+          {query && (
+            <button
+              type="button"
+              aria-label="清除筛选"
+              onClick={() => setQuery('')}
+              className="absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer text-muted-foreground hover:text-foreground"
+            >
+              <X className="size-3.5" />
+            </button>
+          )}
+        </div>
+      )}
+      <div className="flex max-h-48 flex-wrap gap-2 overflow-y-auto rounded-md border border-border bg-background/50 p-2">
+        {visible.length === 0 ? (
+          <span className="px-1 py-2 text-xs text-muted-foreground">没有匹配项</span>
+        ) : (
+          visible.map(opt => {
+            const checked = selected.includes(opt.value);
+            return (
+              <label
+                key={opt.value}
+                className={cn(
+                  'inline-flex cursor-pointer items-center gap-1.5 rounded-sm border px-2 py-1 text-xs transition-colors',
+                  checked
+                    ? 'border-primary/50 bg-primary/10 text-foreground'
+                    : 'border-border bg-card text-muted-foreground hover:text-foreground'
+                )}
+              >
+                <Checkbox checked={checked} onCheckedChange={() => onToggle(opt.value)} />
+                <span>{opt.label}</span>
+              </label>
+            );
+          })
+        )}
+      </div>
     </div>
   );
 }

@@ -729,6 +729,26 @@ func (s *sqlStore) ListAlertEvents(ctx context.Context, status, eventType string
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
+	items, _, err := s.listAlertEvents(ctx, status, eventType, limit, 0, false)
+	return items, err
+}
+
+// ListAlertEventsPage returns one 0-based page of alert events ordered
+// deterministically by (last_seen_at DESC, id DESC) together with total count.
+func (s *sqlStore) ListAlertEventsPage(ctx context.Context, status, eventType string, page, pageSize int) ([]AlertEvent, int64, error) {
+	if page < 0 {
+		page = 0
+	}
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	if pageSize > 200 {
+		pageSize = 200
+	}
+	return s.listAlertEvents(ctx, status, eventType, pageSize, int64(page)*int64(pageSize), true)
+}
+
+func (s *sqlStore) listAlertEvents(ctx context.Context, status, eventType string, limit int, offset int64, withCount bool) ([]AlertEvent, int64, error) {
 	var conds []string
 	var args []any
 	if v := strings.ToUpper(strings.TrimSpace(status)); v != "" {
@@ -739,29 +759,38 @@ func (s *sqlStore) ListAlertEvents(ctx context.Context, status, eventType string
 		conds = append(conds, "event_type = ?")
 		args = append(args, v)
 	}
+	where := ""
+	if len(conds) > 0 {
+		where = " WHERE " + strings.Join(conds, " AND ")
+	}
+	var total int64
+	if withCount {
+		if err := s.queryRow(ctx, `SELECT COUNT(*) FROM alert_events`+where, args...).Scan(&total); err != nil {
+			return nil, 0, err
+		}
+		if total == 0 || offset >= total {
+			return []AlertEvent{}, total, nil
+		}
+	}
 	q := `
 		SELECT id, event_key, event_type, severity, status, source_id, collection_id, execution_id,
 		       title, message, payload_json, occurrence_count, first_seen_at, last_seen_at, resolved_at
-		FROM alert_events`
-	if len(conds) > 0 {
-		q += " WHERE " + strings.Join(conds, " AND ")
-	}
-	q += " ORDER BY last_seen_at DESC LIMIT ?"
-	args = append(args, limit)
-	rows, err := s.query(ctx, q, args...)
+		FROM alert_events` + where + ` ORDER BY last_seen_at DESC, id DESC LIMIT ? OFFSET ?`
+	queryArgs := append(append([]any(nil), args...), limit, offset)
+	rows, err := s.query(ctx, q, queryArgs...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 	out := []AlertEvent{}
 	for rows.Next() {
 		ev, err := scanAlertEvent(rows)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		out = append(out, *ev)
 	}
-	return out, rows.Err()
+	return out, total, rows.Err()
 }
 
 func scanAlertEvent(r rowScanner) (*AlertEvent, error) {
@@ -830,6 +859,26 @@ func (s *sqlStore) ListAlertDeliveries(ctx context.Context, eventID, status stri
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
+	items, _, err := s.listAlertDeliveries(ctx, eventID, status, limit, 0, false)
+	return items, err
+}
+
+// ListAlertDeliveriesPage returns one 0-based page of alert deliveries ordered
+// deterministically by (created_at DESC, id DESC) together with total count.
+func (s *sqlStore) ListAlertDeliveriesPage(ctx context.Context, eventID, status string, page, pageSize int) ([]AlertDelivery, int64, error) {
+	if page < 0 {
+		page = 0
+	}
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	if pageSize > 200 {
+		pageSize = 200
+	}
+	return s.listAlertDeliveries(ctx, eventID, status, pageSize, int64(page)*int64(pageSize), true)
+}
+
+func (s *sqlStore) listAlertDeliveries(ctx context.Context, eventID, status string, limit int, offset int64, withCount bool) ([]AlertDelivery, int64, error) {
 	var conds []string
 	var args []any
 	if v := strings.TrimSpace(eventID); v != "" {
@@ -840,30 +889,39 @@ func (s *sqlStore) ListAlertDeliveries(ctx context.Context, eventID, status stri
 		conds = append(conds, "status = ?")
 		args = append(args, v)
 	}
+	where := ""
+	if len(conds) > 0 {
+		where = " WHERE " + strings.Join(conds, " AND ")
+	}
+	var total int64
+	if withCount {
+		if err := s.queryRow(ctx, `SELECT COUNT(*) FROM alert_deliveries`+where, args...).Scan(&total); err != nil {
+			return nil, 0, err
+		}
+		if total == 0 || offset >= total {
+			return []AlertDelivery{}, total, nil
+		}
+	}
 	q := `
 		SELECT id, event_id, channel_id, channel_name, channel_type, status,
 		       attempts, max_attempts, next_retry_at, response_code, response_body,
 		       error_message, created_at, updated_at, sent_at
-		FROM alert_deliveries`
-	if len(conds) > 0 {
-		q += " WHERE " + strings.Join(conds, " AND ")
-	}
-	q += " ORDER BY created_at DESC LIMIT ?"
-	args = append(args, limit)
-	rows, err := s.query(ctx, q, args...)
+		FROM alert_deliveries` + where + ` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
+	queryArgs := append(append([]any(nil), args...), limit, offset)
+	rows, err := s.query(ctx, q, queryArgs...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 	out := []AlertDelivery{}
 	for rows.Next() {
 		d, err := scanAlertDelivery(rows)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		out = append(out, *d)
 	}
-	return out, rows.Err()
+	return out, total, rows.Err()
 }
 
 func (s *sqlStore) ListDueAlertDeliveries(ctx context.Context, nowMs int64, limit int) ([]AlertDelivery, error) {
@@ -1232,6 +1290,26 @@ func (s *sqlStore) ListAuditEvents(ctx context.Context, filter AuditFilter) ([]A
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
+	items, _, err := s.listAuditEvents(ctx, filter, limit, 0, false)
+	return items, err
+}
+
+// ListAuditEventsPage returns one 0-based page of audit events ordered
+// deterministically by (created_at DESC, id DESC) together with total count.
+func (s *sqlStore) ListAuditEventsPage(ctx context.Context, filter AuditFilter, page, pageSize int) ([]AuditEvent, int64, error) {
+	if page < 0 {
+		page = 0
+	}
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	if pageSize > 200 {
+		pageSize = 200
+	}
+	return s.listAuditEvents(ctx, filter, pageSize, int64(page)*int64(pageSize), true)
+}
+
+func (s *sqlStore) listAuditEvents(ctx context.Context, filter AuditFilter, limit int, offset int64, withCount bool) ([]AuditEvent, int64, error) {
 	var conds []string
 	var args []any
 	if v := strings.TrimSpace(filter.Actor); v != "" {
@@ -1254,17 +1332,26 @@ func (s *sqlStore) ListAuditEvents(ctx context.Context, filter AuditFilter) ([]A
 		conds = append(conds, "created_at >= ?")
 		args = append(args, filter.SinceMs)
 	}
+	where := ""
+	if len(conds) > 0 {
+		where = " WHERE " + strings.Join(conds, " AND ")
+	}
+	var total int64
+	if withCount {
+		if err := s.queryRow(ctx, `SELECT COUNT(*) FROM audit_events`+where, args...).Scan(&total); err != nil {
+			return nil, 0, err
+		}
+		if total == 0 || offset >= total {
+			return []AuditEvent{}, total, nil
+		}
+	}
 	q := `
 		SELECT id, actor, actor_role, action, resource_type, resource_id, source_id, outcome, ip, detail_json, created_at
-		FROM audit_events`
-	if len(conds) > 0 {
-		q += " WHERE " + strings.Join(conds, " AND ")
-	}
-	q += " ORDER BY created_at DESC LIMIT ?"
-	args = append(args, limit)
-	rows, err := s.query(ctx, q, args...)
+		FROM audit_events` + where + ` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
+	queryArgs := append(append([]any(nil), args...), limit, offset)
+	rows, err := s.query(ctx, q, queryArgs...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 	out := []AuditEvent{}
@@ -1275,10 +1362,10 @@ func (s *sqlStore) ListAuditEvents(ctx context.Context, filter AuditFilter) ([]A
 			&ev.ID, &ev.Actor, &ev.ActorRole, &ev.Action, &ev.ResourceType,
 			&ev.ResourceID, &ev.SourceID, &ev.Outcome, &ev.IP, &detailText, &ev.CreatedAt,
 		); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		ev.Detail = json.RawMessage(detailText)
 		out = append(out, ev)
 	}
-	return out, rows.Err()
+	return out, total, rows.Err()
 }

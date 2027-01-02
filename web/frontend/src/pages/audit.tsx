@@ -1,7 +1,7 @@
-import { useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useEffect, useMemo, useState } from 'react';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { RefreshCw } from 'lucide-react';
-import type { ColumnDef } from '@tanstack/react-table';
+import type { ColumnDef, PaginationState } from '@tanstack/react-table';
 import { DataTable } from '@/components/common/data-table';
 import { PageHeader } from '@/components/common/page-header';
 import { Alert } from '@/components/ui/alert';
@@ -29,13 +29,18 @@ const OUTCOME_VARIANT: Record<string, 'success' | 'warning' | 'destructive' | 's
   FAILED: 'destructive',
 };
 
+const PAGE_SIZE_OPTIONS = [20, 50, 100];
+
 export function AuditPage() {
   const { isAdmin } = useAuth();
   const [actor, setActor] = useState('');
   const [action, setAction] = useState('');
   const [resourceType, setResourceType] = useState('');
   const [outcome, setOutcome] = useState('');
+  const [pagination, setPagination] = useState<PaginationState>({ pageIndex: 0, pageSize: 20 });
   const [selected, setSelected] = useState<AuditEvent | null>(null);
+
+  const resetPage = () => setPagination(p => (p.pageIndex === 0 ? p : { ...p, pageIndex: 0 }));
 
   const params = useMemo(
     () => ({
@@ -43,16 +48,28 @@ export function AuditPage() {
       action: action.trim() || undefined,
       resourceType: resourceType.trim() || undefined,
       outcome: outcome || undefined,
-      limit: 200,
+      page: pagination.pageIndex,
+      pageSize: pagination.pageSize,
     }),
-    [actor, action, resourceType, outcome]
+    [actor, action, resourceType, outcome, pagination.pageIndex, pagination.pageSize]
   );
 
-  const { data: events = [], isFetching, refetch } = useQuery({
+  const { data: pageData, isFetching, refetch } = useQuery({
     queryKey: ['audit-events', params],
-    queryFn: () => auditService.list(params),
+    queryFn: () => auditService.listPage(params),
     enabled: isAdmin,
+    placeholderData: keepPreviousData,
   });
+
+  const events = pageData?.auditEvents ?? [];
+  const total = pageData?.total ?? 0;
+  const totalPages = pageData?.totalPages ?? 0;
+
+  useEffect(() => {
+    if (!isFetching && pageData && totalPages > 0 && pagination.pageIndex >= totalPages) {
+      setPagination(p => ({ ...p, pageIndex: totalPages - 1 }));
+    }
+  }, [isFetching, pageData, totalPages, pagination.pageIndex]);
 
   const columns = useMemo<ColumnDef<AuditEvent>[]>(
     () => [
@@ -147,24 +164,36 @@ export function AuditPage() {
 
       <Card>
         <CardContent className="flex flex-wrap items-center gap-3 py-3">
-          <Input className="w-36" placeholder="操作者" value={actor} onChange={e => setActor(e.target.value)} />
-          <Input className="w-44" placeholder="动作（如 auth.login）" value={action} onChange={e => setAction(e.target.value)} />
-          <Input className="w-36" placeholder="资源类型" value={resourceType} onChange={e => setResourceType(e.target.value)} />
+          <Input className="w-36" placeholder="操作者" value={actor} onChange={e => { setActor(e.target.value); resetPage(); }} />
+          <Input className="w-44" placeholder="动作（如 auth.login）" value={action} onChange={e => { setAction(e.target.value); resetPage(); }} />
+          <Input className="w-36" placeholder="资源类型" value={resourceType} onChange={e => { setResourceType(e.target.value); resetPage(); }} />
           <div className="w-32">
-            <NativeSelect value={outcome} onChange={e => setOutcome(e.target.value)}>
+            <NativeSelect value={outcome} onChange={e => { setOutcome(e.target.value); resetPage(); }}>
               <option value="">全部结果</option>
               <option value="SUCCESS">SUCCESS</option>
               <option value="DENIED">DENIED</option>
               <option value="FAILED">FAILED</option>
             </NativeSelect>
           </div>
-          <span className="ml-auto text-xs text-muted-foreground">共 {events.length} 条</span>
+          <span className="ml-auto text-xs text-muted-foreground">共 {total} 条</span>
         </CardContent>
       </Card>
 
       <Card>
         <CardContent className="p-0">
-          <DataTable data={events} columns={columns} emptyText="暂无审计记录。" />
+          <DataTable
+            data={events}
+            columns={columns}
+            loading={isFetching && !pageData}
+            emptyText="暂无审计记录。"
+            manualPagination
+            pagination={pagination}
+            onPaginationChange={setPagination}
+            pageCount={totalPages}
+            totalRows={total}
+            pageSizeOptions={PAGE_SIZE_OPTIONS}
+            getRowId={e => e.id}
+          />
         </CardContent>
       </Card>
 
