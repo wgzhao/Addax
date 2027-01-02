@@ -116,10 +116,10 @@ func isAllowedDuringPasswordChange(r *http.Request) bool {
 		return true
 	}
 	path := normalizeAuthPath(r.URL.Path)
-	if r.Method == http.MethodGet && (path == "/api/v1/health" || path == "/api/v1/auth/me") {
+	if r.Method == http.MethodGet && (path == "/api/v1/health" || path == "/api/v1/auth/me" || path == "/api/v1/integration/collection-status") {
 		return true
 	}
-	if r.Method == http.MethodPost && (path == "/api/v1/auth/login" || path == "/api/v1/auth/logout" || path == "/api/v1/auth/change-password") {
+	if r.Method == http.MethodPost && (path == "/api/v1/auth/login" || path == "/api/v1/auth/logout" || path == "/api/v1/auth/change-password" || path == "/api/v1/integration/collection-status") {
 		return true
 	}
 	return false
@@ -135,8 +135,9 @@ func (s *Server) serveWithAuth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	normPath := normalizeAuthPath(r.URL.Path)
-	// Health check and login must never be blocked by a stale or revoked bearer token.
-	if normPath == "/api/v1/health" || normPath == "/api/v1/auth/login" {
+	// Health check, login, and unauthenticated integration status probe must never
+	// be blocked by a stale or revoked bearer token.
+	if normPath == "/api/v1/health" || normPath == "/api/v1/auth/login" || normPath == "/api/v1/integration/collection-status" {
 		s.mux.ServeHTTP(w, r)
 		return
 	}

@@ -188,6 +188,8 @@ func (s *Server) registerRoutes() {
 
 	// Health, dashboard summary, plugins, and worker pool.
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/v1/integration/collection-status", s.handleIntegrationCollectionStatusGet)
+	s.mux.HandleFunc("POST /api/v1/integration/collection-status", s.handleIntegrationCollectionStatusPost)
 	s.mux.HandleFunc("GET /api/v1/system/encryption-status", s.handleGetEncryptionStatus)
 	s.mux.HandleFunc("GET /api/v1/dashboard/summary", s.handleDashboardSummary)
 	s.mux.HandleFunc("GET /api/v1/dashboard/analytics", s.handleDashboardAnalytics)

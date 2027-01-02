@@ -454,6 +454,7 @@ type Store interface {
 	// Executions
 	ListExecutions(ctx context.Context, jobID string, limit int) ([]Execution, error)
 	ListExecutionsByCollection(ctx context.Context, collectionID string, limit int) ([]Execution, error)
+	ListExecutionsByCollectionsAndBizDate(ctx context.Context, collectionIDs []string, bizDate string) ([]Execution, error)
 	ListExecutionsByCollectionPage(ctx context.Context, collectionID string, page, pageSize int) ([]Execution, int64, error)
 	ListExecutionsPage(ctx context.Context, filter ExecutionFilter, page, pageSize int) ([]Execution, int64, error)
 	ListExecutionStatsSince(ctx context.Context, sinceMs int64) ([]ExecutionStatRow, error)
