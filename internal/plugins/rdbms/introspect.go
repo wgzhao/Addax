@@ -291,10 +291,7 @@ func (i *Introspector) DescribeTable(ctx context.Context, rawParam json.RawMessa
 			if rt == "" {
 				rt = strings.TrimSpace(dataType.String)
 			}
-			mapSrc := strings.TrimSpace(dataType.String)
-			if mapSrc == "" {
-				mapSrc = rt
-			}
+			mapSrc := introspectMapSourceType(rt, dataType.String)
 			col := spi.ColumnMetadata{
 				Name:          strings.TrimSpace(colName.String),
 				RawType:       rt,
@@ -912,6 +909,19 @@ func normalizeTableType(raw string) string {
 	default:
 		return u
 	}
+}
+
+func introspectMapSourceType(rawType, dataType string) string {
+	mapSrc := strings.TrimSpace(dataType)
+	if mapSrc == "" {
+		return strings.TrimSpace(rawType)
+	}
+	// MySQL information_schema.COLUMNS.DATA_TYPE drops the UNSIGNED modifier
+	// that only appears in COLUMN_TYPE (e.g. "bigint unsigned").
+	if strings.Contains(strings.ToUpper(rawType), "UNSIGNED") && !strings.Contains(strings.ToUpper(mapSrc), "UNSIGNED") {
+		return strings.TrimSpace(rawType)
+	}
+	return mapSrc
 }
 
 func isNullableString(raw string) bool {

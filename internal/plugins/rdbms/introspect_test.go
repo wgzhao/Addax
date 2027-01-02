@@ -240,3 +240,23 @@ func TestParseHiveDescribeMetadata(t *testing.T) {
 		t.Fatalf("unexpected compact hive metadata: cols=%+v parts=%+v", compact.Columns, compact.Partitions)
 	}
 }
+
+func TestIntrospectMapSourceType(t *testing.T) {
+	cases := []struct {
+		rawType  string
+		dataType string
+		want     string
+	}{
+		{"bigint unsigned", "bigint", "bigint unsigned"},
+		{"bigint(20) unsigned", "bigint", "bigint(20) unsigned"},
+		{"BIGINT UNSIGNED", "bigint unsigned", "bigint unsigned"},
+		{"int8", "bigint", "bigint"},
+		{"timestamptz", "timestamp with time zone", "timestamp with time zone"},
+		{"varchar(64)", "", "varchar(64)"},
+	}
+	for _, tc := range cases {
+		if got := introspectMapSourceType(tc.rawType, tc.dataType); got != tc.want {
+			t.Errorf("introspectMapSourceType(%q, %q) = %q, want %q", tc.rawType, tc.dataType, got, tc.want)
+		}
+	}
+}

@@ -307,7 +307,7 @@ func (s *sqlStore) seedDefaultDicts() error {
 func defaultHiveTypeMappings(now int64) []SysItem {
 	rows := []struct{ src, dst, remark string }{
 		{"bigint", "bigint", "数值型"},
-		{"bigint unsigned", "bigint", "无符号整数"},
+		{"bigint unsigned", "decimal(20,0)", "无符号整数（Hive/ORC BIGINT为有符号64位）"},
 		{"bit", "boolean", "sqlserver的布尔型，jdbc连接时返回的true/false"},
 		{"blob", "string", "字符类型"},
 		{"char", "string", "字符类型"},
