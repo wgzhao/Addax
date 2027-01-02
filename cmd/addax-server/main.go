@@ -13,7 +13,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -49,8 +48,9 @@ func main() {
 func runRotateSecrets(args []string) int {
 	fs := flag.NewFlagSet("rotate-secrets", flag.ContinueOnError)
 	var (
-		dataDir           = fs.String("data-dir", "./data", "directory for SQLite database and server state")
-		dsn               = fs.String("dsn", "", "database DSN: SQLite file path or postgres://... URL (overrides --data-dir)")
+		envFile           = fs.String("env-file", "", "path to static KEY=VALUE server env file (auto-discovers conf/server.env if omitted)")
+		dataDir           = fs.String("data-dir", "./data", "directory for SQLite database and server state (fallback: ADDAX_DATA_DIR)")
+		dsn               = fs.String("dsn", "", "database DSN: SQLite file path or postgres://... URL (overrides --data-dir; fallback: ADDAX_DSN)")
 		secretKey         = fs.String("secret-key", "", "new active AES-256-GCM key (fallback: ADDAX_SECRET_KEY)")
 		previousSecretKey = fs.String("previous-secret-key", "", "previous AES-256-GCM key used to decrypt existing enc:v2 values (fallback: ADDAX_SECRET_KEY_PREVIOUS)")
 	)
@@ -59,20 +59,27 @@ func runRotateSecrets(args []string) int {
 	}
 
 	logger := log.New(os.Stderr, "[rotate-secrets] ", log.LstdFlags)
-	activeKey := firstNonEmpty(*secretKey, os.Getenv("ADDAX_SECRET_KEY"))
-	prevKey := firstNonEmpty(*previousSecretKey, os.Getenv("ADDAX_SECRET_KEY_PREVIOUS"))
+	env, err := loadEnvSource(*envFile, logger)
+	if err != nil {
+		logger.Printf("ERROR: %v", err)
+		return 1
+	}
+
+	activeKey := env.resolveString(fs, "ADDAX_SECRET_KEY", "secret-key", *secretKey)
+	prevKey := env.resolveString(fs, "ADDAX_SECRET_KEY_PREVIOUS", "previous-secret-key", *previousSecretKey)
 	if activeKey == "" {
 		logger.Printf("ERROR: --secret-key or ADDAX_SECRET_KEY is required")
 		return 1
 	}
 
-	dbPath := strings.TrimSpace(*dsn)
+	effectiveDataDir := env.resolveString(fs, "ADDAX_DATA_DIR", "data-dir", *dataDir)
+	dbPath := env.resolveString(fs, "ADDAX_DSN", "dsn", *dsn)
 	if dbPath == "" {
-		dbPath = filepath.Join(*dataDir, "addax-server.db")
+		dbPath = filepath.Join(effectiveDataDir, "addax-server.db")
 	}
 	st, err := store.Open(dbPath)
 	if err != nil {
-		logger.Printf("ERROR: open store: %v", err)
+		logger.Printf("ERROR: open store (%s): %v", redactDSN(dbPath), err)
 		return 1
 	}
 	defer st.Close()
@@ -94,8 +101,9 @@ func runRotateSecrets(args []string) int {
 func runMigrateFromAdmin(args []string) int {
 	fs := flag.NewFlagSet("migrate-from-admin", flag.ContinueOnError)
 	var (
+		envFile           = fs.String("env-file", "", "path to static KEY=VALUE server env file (auto-discovers conf/server.env if omitted)")
 		sourcePG          = fs.String("source-pg", "", "source addax-admin PostgreSQL DSN (fallback: DB_HOST/DB_PORT/DB_NAME/DB_USERNAME/DB_PASSWORD or PG* env)")
-		targetDSN         = fs.String("target-dsn", "./data/addax-server.db", "target addax-server DSN (SQLite path or postgres://... URL)")
+		targetDSN         = fs.String("target-dsn", "./data/addax-server.db", "target addax-server DSN: SQLite path or postgres://... URL (fallback: ADDAX_DSN or ADDAX_DATA_DIR/addax-server.db)")
 		secretKey         = fs.String("secret-key", "", "addax-admin ADDAX_SECRET_KEY for enc:v2 decryption (fallback: env ADDAX_SECRET_KEY)")
 		previousSecretKey = fs.String("previous-secret-key", "", "addax-admin ADDAX_SECRET_KEY_PREVIOUS for key rotation (fallback: env ADDAX_SECRET_KEY_PREVIOUS)")
 		alertSecretKey    = fs.String("alert-secret-key", "", "legacy ALERT_SECRET_KEY for v1 alert channels (fallback: env ALERT_SECRET_KEY)")
@@ -109,16 +117,33 @@ func runMigrateFromAdmin(args []string) int {
 	}
 
 	logger := log.New(os.Stderr, "[migrate-from-admin] ", log.LstdFlags)
+	env, err := loadEnvSource(*envFile, logger)
+	if err != nil {
+		logger.Printf("ERROR: %v", err)
+		return 1
+	}
+
+	effectiveSourcePG := strings.TrimSpace(*sourcePG)
+	if effectiveSourcePG == "" {
+		effectiveSourcePG = env.buildAdminSourcePGDSN()
+	}
+	effectiveTargetDSN := env.resolveString(fs, "ADDAX_DSN", "target-dsn", *targetDSN)
+	if !flagSetWasPassed(fs, "target-dsn") && env.get("ADDAX_DSN") == "" {
+		if dataDir := env.get("ADDAX_DATA_DIR"); dataDir != "" {
+			effectiveTargetDSN = filepath.Join(dataDir, "addax-server.db")
+		}
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	report, err := store.MigrateFromAdmin(ctx, store.AdminMigrateOptions{
-		SourcePG:          *sourcePG,
-		TargetDSN:         *targetDSN,
-		SecretKey:         *secretKey,
-		PreviousSecretKey: *previousSecretKey,
-		AlertSecretKey:    *alertSecretKey,
-		JWTSecret:         *jwtSecret,
+		SourcePG:          effectiveSourcePG,
+		TargetDSN:         effectiveTargetDSN,
+		SecretKey:         env.resolveString(fs, "ADDAX_SECRET_KEY", "secret-key", *secretKey),
+		PreviousSecretKey: env.resolveString(fs, "ADDAX_SECRET_KEY_PREVIOUS", "previous-secret-key", *previousSecretKey),
+		AlertSecretKey:    env.resolveString(fs, "ALERT_SECRET_KEY", "alert-secret-key", *alertSecretKey),
+		JWTSecret:         env.resolveString(fs, "JWT_SECRET", "jwt-secret", *jwtSecret),
 		BatchSize:         *batchSize,
 		DryRun:            *dryRun,
 		SkipBackups:       *skipBackups,
@@ -138,7 +163,7 @@ func runMigrateFromAdmin(args []string) int {
 		return 0
 	}
 
-	fmt.Printf("Migration complete in %d ms -> %s\n", report.DurationMs, *targetDSN)
+	fmt.Printf("Migration complete in %d ms -> %s\n", report.DurationMs, redactDSN(effectiveTargetDSN))
 	fmt.Printf("  Native tables: reader_datasources=%d writer_datasources=%d collections=%d column_mappings=%d partition_bindings=%d schema_changes=%d executions=%d execution_logs=%d sys_dicts=%d sys_items=%d\n",
 		report.ReaderDataSources, report.WriterDataSources, report.Collections, report.ColumnMappings,
 		report.PartitionBindings, report.SchemaChanges, report.Executions, report.ExecutionLogs,
@@ -153,30 +178,32 @@ func runMigrateFromAdmin(args []string) int {
 }
 
 func runServer() int {
+	fs := flag.CommandLine
 	var (
-		showVersion          = flag.Bool("version", false, "print version information and exit")
-		showVersionSh        = flag.Bool("v", false, "shorthand for --version")
-		listenAddr           = flag.String("listen", ":8080", "HTTP listen address (e.g. :8080 or 127.0.0.1:8080)")
-		dataDir              = flag.String("data-dir", "./data", "directory for SQLite database and server state")
-		dsn                  = flag.String("dsn", "", "database DSN: SQLite file path or postgres://... URL (overrides --data-dir)")
-		workerToken          = flag.String("worker-token", "", "shared bearer token required for worker registration (fallback: ADDAX_WORKER_TOKEN)")
-		localWorker          = flag.Bool("local-worker", true, "start built-in local worker inside addax-server")
-		localWorkerID        = flag.String("local-worker-id", "local", "worker ID for built-in local worker")
-		localWorkerSlots     = flag.Int("local-worker-slots", 20, "max concurrent executions for built-in local worker")
-		localWorkerLabels    = flag.String("local-worker-labels", "local=true,zone=default", "comma-separated labels for built-in local worker")
-		addaxBin             = flag.String("addax-bin", "", "path to addax binary used by built-in local worker (auto-discovered if omitted)")
-		webDir               = flag.String("web-dir", "", "optional external directory serving frontend static files (overrides embedded UI)")
-		authEnabled          = flag.Bool("auth", false, "enable JWT authentication and RBAC enforcement (fallback: ADDAX_AUTH_ENABLED=true)")
-		jwtSecret            = flag.String("jwt-secret", "", "HS256 JWT signing secret (fallback: ADDAX_JWT_SECRET)")
-		secretKey            = flag.String("secret-key", "", "AES-256-GCM key for alert channel secrets (fallback: ADDAX_SECRET_KEY)")
-		prevSecretKey        = flag.String("previous-secret-key", "", "previous AES-256-GCM key for rotation (fallback: ADDAX_SECRET_KEY_PREVIOUS)")
-		adminUser            = flag.String("admin-user", "admin", "initial admin username when --auth is enabled and users table is empty (fallback: ADDAX_ADMIN_USER)")
-		adminPassword        = flag.String("admin-password", "", "initial admin password when --auth is enabled and users table is empty (fallback: ADDAX_ADMIN_PASSWORD, default admin123)")
-		snapshotRetention    = flag.Int("snapshot-retention-count", scheduler.DefaultSnapshotRetentionCount, "number of most recent execution job snapshots kept per collection/job (fallback: ADDAX_SNAPSHOT_RETENTION_COUNT; <1 disables purge)")
-		logRetentionDays     = flag.Int("log-retention-days", scheduler.DefaultLogRetentionDays, "number of days to retain raw execution logs (fallback: ADDAX_LOG_RETENTION_DAYS; <1 disables purge)")
-		failureRetention     = flag.Int("failure-retention-days", scheduler.DefaultFailureRetentionDays, "number of days to retain failure facts (fallback: ADDAX_FAILURE_RETENTION_DAYS; <1 disables purge; min 30)")
-		tradeCalendarURL     = flag.String("trade-calendar-url", "", "external trading calendar endpoint URL (fallback: ADDAX_TRADE_CALENDAR_URL)")
-		tradeCalendarTimeout = flag.Int("trade-calendar-timeout-ms", int(api.DefaultTradeCalendarTimeout/time.Millisecond), "timeout in ms for external trading calendar sync (fallback: ADDAX_TRADE_CALENDAR_TIMEOUT_MS)")
+		showVersion          = fs.Bool("version", false, "print version information and exit")
+		showVersionSh        = fs.Bool("v", false, "shorthand for --version")
+		envFile              = fs.String("env-file", "", "path to static KEY=VALUE server env file (auto-discovers conf/server.env if omitted)")
+		listenAddr           = fs.String("listen", ":8080", "HTTP listen address (e.g. :8080 or 127.0.0.1:8080; fallback: ADDAX_LISTEN)")
+		dataDir              = fs.String("data-dir", "./data", "directory for SQLite database and server state (fallback: ADDAX_DATA_DIR)")
+		dsn                  = fs.String("dsn", "", "database DSN: SQLite file path or postgres://... URL (overrides --data-dir; fallback: ADDAX_DSN)")
+		workerToken          = fs.String("worker-token", "", "shared bearer token required for worker registration (fallback: ADDAX_WORKER_TOKEN)")
+		localWorker          = fs.Bool("local-worker", true, "start built-in local worker inside addax-server (fallback: ADDAX_LOCAL_WORKER)")
+		localWorkerID        = fs.String("local-worker-id", "local", "worker ID for built-in local worker (fallback: ADDAX_LOCAL_WORKER_ID)")
+		localWorkerSlots     = fs.Int("local-worker-slots", 20, "max concurrent executions for built-in local worker (fallback: ADDAX_LOCAL_WORKER_SLOTS)")
+		localWorkerLabels    = fs.String("local-worker-labels", "local=true,zone=default", "comma-separated labels for built-in local worker (fallback: ADDAX_LOCAL_WORKER_LABELS)")
+		addaxBin             = fs.String("addax-bin", "", "path to addax binary used by built-in local worker (auto-discovered if omitted; fallback: ADDAX_BIN)")
+		webDir               = fs.String("web-dir", "", "optional external directory serving frontend static files (overrides embedded UI; fallback: ADDAX_WEB_DIR)")
+		authEnabled          = fs.Bool("auth", false, "enable JWT authentication and RBAC enforcement (fallback: ADDAX_AUTH_ENABLED=true)")
+		jwtSecret            = fs.String("jwt-secret", "", "HS256 JWT signing secret (fallback: ADDAX_JWT_SECRET)")
+		secretKey            = fs.String("secret-key", "", "AES-256-GCM key for datasource and alert channel secrets (fallback: ADDAX_SECRET_KEY)")
+		prevSecretKey        = fs.String("previous-secret-key", "", "previous AES-256-GCM key for rotation (fallback: ADDAX_SECRET_KEY_PREVIOUS)")
+		adminUser            = fs.String("admin-user", "admin", "initial admin username when --auth is enabled and users table is empty (fallback: ADDAX_ADMIN_USER)")
+		adminPassword        = fs.String("admin-password", "", "initial admin password when --auth is enabled and users table is empty (fallback: ADDAX_ADMIN_PASSWORD, default admin123)")
+		snapshotRetention    = fs.Int("snapshot-retention-count", scheduler.DefaultSnapshotRetentionCount, "number of most recent execution job snapshots kept per collection/job (fallback: ADDAX_SNAPSHOT_RETENTION_COUNT; <1 disables purge)")
+		logRetentionDays     = fs.Int("log-retention-days", scheduler.DefaultLogRetentionDays, "number of days to retain raw execution logs (fallback: ADDAX_LOG_RETENTION_DAYS; <1 disables purge)")
+		failureRetention     = fs.Int("failure-retention-days", scheduler.DefaultFailureRetentionDays, "number of days to retain failure facts (fallback: ADDAX_FAILURE_RETENTION_DAYS; <1 disables purge; min 30)")
+		tradeCalendarURL     = fs.String("trade-calendar-url", "", "external trading calendar endpoint URL (fallback: ADDAX_TRADE_CALENDAR_URL)")
+		tradeCalendarTimeout = fs.Int("trade-calendar-timeout-ms", int(api.DefaultTradeCalendarTimeout/time.Millisecond), "timeout in ms for external trading calendar sync (fallback: ADDAX_TRADE_CALENDAR_TIMEOUT_MS)")
 	)
 	flag.Parse()
 
@@ -188,33 +215,31 @@ func runServer() int {
 
 	logger := log.New(os.Stderr, "[addax-server] ", log.LstdFlags)
 
-	dbPath := strings.TrimSpace(*dsn)
+	env, err := loadEnvSource(*envFile, logger)
+	if err != nil {
+		logger.Printf("ERROR: %v", err)
+		return 1
+	}
+
+	effectiveListen := env.resolveString(fs, "ADDAX_LISTEN", "listen", *listenAddr)
+	effectiveDataDir := env.resolveString(fs, "ADDAX_DATA_DIR", "data-dir", *dataDir)
+	dbPath := env.resolveString(fs, "ADDAX_DSN", "dsn", *dsn)
 	if dbPath == "" {
-		dbPath = filepath.Join(*dataDir, "addax-server.db")
+		dbPath = filepath.Join(effectiveDataDir, "addax-server.db")
 	}
 	st, err := store.Open(dbPath)
 	if err != nil {
-		logger.Printf("ERROR: open store: %v", err)
+		logger.Printf("ERROR: open store (%s): %v", redactDSN(dbPath), err)
 		return 1
 	}
 	defer st.Close()
 
-	effectiveToken := strings.TrimSpace(*workerToken)
-	if effectiveToken == "" {
-		effectiveToken = strings.TrimSpace(os.Getenv("ADDAX_WORKER_TOKEN"))
-	}
+	effectiveToken := env.resolveString(fs, "ADDAX_WORKER_TOKEN", "worker-token", *workerToken)
 
 	sched := scheduler.New(st, effectiveToken, logger)
 	defer sched.Close()
 
-	effectiveRetention := *snapshotRetention
-	if rawRet := strings.TrimSpace(os.Getenv("ADDAX_SNAPSHOT_RETENTION_COUNT")); rawRet != "" && !flagWasSet("snapshot-retention-count") {
-		if parsed, err := strconv.Atoi(rawRet); err == nil {
-			effectiveRetention = parsed
-		} else {
-			logger.Printf("WARN: invalid ADDAX_SNAPSHOT_RETENTION_COUNT=%q, using default %d", rawRet, effectiveRetention)
-		}
-	}
+	effectiveRetention := env.resolveInt(fs, "ADDAX_SNAPSHOT_RETENTION_COUNT", "snapshot-retention-count", *snapshotRetention, logger)
 	sched.SetSnapshotRetentionCount(effectiveRetention)
 	if effectiveRetention < 1 {
 		logger.Printf("WARN: execution snapshot retention is %d; automatic snapshot purge is disabled", effectiveRetention)
@@ -222,7 +247,7 @@ func runServer() int {
 		logger.Printf("INFO: execution snapshot retention set to %d per collection/job", effectiveRetention)
 	}
 
-	effectiveLogRetention := resolveIntSetting("ADDAX_LOG_RETENTION_DAYS", "log-retention-days", *logRetentionDays, logger)
+	effectiveLogRetention := env.resolveInt(fs, "ADDAX_LOG_RETENTION_DAYS", "log-retention-days", *logRetentionDays, logger)
 	sched.SetLogRetentionDays(effectiveLogRetention)
 	if effectiveLogRetention < 1 {
 		logger.Printf("WARN: execution log retention is %d; automatic log purge is disabled", effectiveLogRetention)
@@ -230,7 +255,7 @@ func runServer() int {
 		logger.Printf("INFO: execution log retention set to %d days", effectiveLogRetention)
 	}
 
-	effectiveFailureRetention := resolveIntSetting("ADDAX_FAILURE_RETENTION_DAYS", "failure-retention-days", *failureRetention, logger)
+	effectiveFailureRetention := env.resolveInt(fs, "ADDAX_FAILURE_RETENTION_DAYS", "failure-retention-days", *failureRetention, logger)
 	sched.SetFailureRetentionDays(effectiveFailureRetention)
 	if effectiveFailureRetention < 1 {
 		logger.Printf("WARN: failure fact retention is %d; automatic failure purge is disabled", effectiveFailureRetention)
@@ -241,10 +266,10 @@ func runServer() int {
 		logger.Printf("INFO: failure fact retention set to %d days", effectiveFailureRetention)
 	}
 
-	effectiveAuth := *authEnabled || strings.EqualFold(strings.TrimSpace(os.Getenv("ADDAX_AUTH_ENABLED")), "true")
-	effectiveJWT := firstNonEmpty(*jwtSecret, os.Getenv("ADDAX_JWT_SECRET"))
-	effectiveSecret := firstNonEmpty(*secretKey, os.Getenv("ADDAX_SECRET_KEY"))
-	effectivePrevSecret := firstNonEmpty(*prevSecretKey, os.Getenv("ADDAX_SECRET_KEY_PREVIOUS"))
+	effectiveAuth := env.resolveBool(fs, "ADDAX_AUTH_ENABLED", "auth", *authEnabled, logger)
+	effectiveJWT := env.resolveString(fs, "ADDAX_JWT_SECRET", "jwt-secret", *jwtSecret)
+	effectiveSecret := env.resolveString(fs, "ADDAX_SECRET_KEY", "secret-key", *secretKey)
+	effectivePrevSecret := env.resolveString(fs, "ADDAX_SECRET_KEY_PREVIOUS", "previous-secret-key", *prevSecretKey)
 
 	secretBox := store.NewSecretBox(effectiveSecret, effectivePrevSecret)
 	st.SetSecretBox(secretBox)
@@ -255,8 +280,8 @@ func runServer() int {
 	}
 
 	if effectiveAuth {
-		bootUser := firstNonEmpty(*adminUser, os.Getenv("ADDAX_ADMIN_USER"), "admin")
-		bootPass := firstNonEmpty(*adminPassword, os.Getenv("ADDAX_ADMIN_PASSWORD"))
+		bootUser := firstNonEmpty(env.resolveString(fs, "ADDAX_ADMIN_USER", "admin-user", *adminUser), "admin")
+		bootPass := env.resolveString(fs, "ADDAX_ADMIN_PASSWORD", "admin-password", *adminPassword)
 		usedDefaultPass := false
 		if bootPass == "" {
 			bootPass = "admin123"
@@ -278,8 +303,8 @@ func runServer() int {
 		}
 	}
 
-	effectiveTradeCalURL := firstNonEmpty(*tradeCalendarURL, os.Getenv("ADDAX_TRADE_CALENDAR_URL"))
-	effectiveTradeCalTimeoutMs := resolveIntSetting("ADDAX_TRADE_CALENDAR_TIMEOUT_MS", "trade-calendar-timeout-ms", *tradeCalendarTimeout, logger)
+	effectiveTradeCalURL := env.resolveString(fs, "ADDAX_TRADE_CALENDAR_URL", "trade-calendar-url", *tradeCalendarURL)
+	effectiveTradeCalTimeoutMs := env.resolveInt(fs, "ADDAX_TRADE_CALENDAR_TIMEOUT_MS", "trade-calendar-timeout-ms", *tradeCalendarTimeout, logger)
 	if effectiveTradeCalTimeoutMs <= 0 {
 		effectiveTradeCalTimeoutMs = int(api.DefaultTradeCalendarTimeout / time.Millisecond)
 	}
@@ -287,9 +312,16 @@ func runServer() int {
 		logger.Printf("INFO: external trade calendar URL configured: %s (timeout=%dms)", effectiveTradeCalURL, effectiveTradeCalTimeoutMs)
 	}
 
+	effectiveWebDir := env.resolveString(fs, "ADDAX_WEB_DIR", "web-dir", *webDir)
+	effectiveLocalWorker := env.resolveBool(fs, "ADDAX_LOCAL_WORKER", "local-worker", *localWorker, logger)
+	effectiveLocalWorkerID := env.resolveString(fs, "ADDAX_LOCAL_WORKER_ID", "local-worker-id", *localWorkerID)
+	effectiveLocalWorkerSlots := env.resolveInt(fs, "ADDAX_LOCAL_WORKER_SLOTS", "local-worker-slots", *localWorkerSlots, logger)
+	effectiveLocalWorkerLabels := env.resolveString(fs, "ADDAX_LOCAL_WORKER_LABELS", "local-worker-labels", *localWorkerLabels)
+	effectiveAddaxBin := env.resolveString(fs, "ADDAX_BIN", "addax-bin", *addaxBin)
+
 	handler := api.NewServer(st, sched, api.Options{
 		Version:              version,
-		WebDir:               strings.TrimSpace(*webDir),
+		WebDir:               effectiveWebDir,
 		EmbeddedFS:           web.StaticFS,
 		AuthEnabled:          effectiveAuth,
 		JWTSecret:            effectiveJWT,
@@ -300,9 +332,9 @@ func runServer() int {
 		Logger:               logger,
 	})
 
-	ln, err := net.Listen("tcp", *listenAddr)
+	ln, err := net.Listen("tcp", effectiveListen)
 	if err != nil {
-		logger.Printf("ERROR: listen %s: %v", *listenAddr, err)
+		logger.Printf("ERROR: listen %s: %v", effectiveListen, err)
 		return 1
 	}
 
@@ -317,23 +349,23 @@ func runServer() int {
 	sched.StartCron(ctx)
 	handler.StartBackground(ctx)
 
-	if *localWorker {
-		resolvedBin := resolveAddaxBinary(strings.TrimSpace(*addaxBin))
+	if effectiveLocalWorker {
+		resolvedBin := resolveAddaxBinary(effectiveAddaxBin)
 		if resolvedBin == "" {
 			logger.Printf("WARN: addax binary not found next to addax-server or in PATH; local worker can run metadata inspection but job execution requires --addax-bin or a remote `addax worker`")
 		} else {
-			logger.Printf("local worker enabled: id=%s slots=%d addaxBin=%s", *localWorkerID, *localWorkerSlots, resolvedBin)
+			logger.Printf("local worker enabled: id=%s slots=%d addaxBin=%s", effectiveLocalWorkerID, effectiveLocalWorkerSlots, resolvedBin)
 		}
 
 		localURL := buildLocalWSURL(ln.Addr())
 		agent, err := worker.NewAgent(worker.Config{
 			ServerURL: localURL,
 			Token:     effectiveToken,
-			WorkerID:  strings.TrimSpace(*localWorkerID),
-			Labels:    workerproto.ParseLabels(*localWorkerLabels),
-			MaxSlots:  *localWorkerSlots,
+			WorkerID:  effectiveLocalWorkerID,
+			Labels:    workerproto.ParseLabels(effectiveLocalWorkerLabels),
+			MaxSlots:  effectiveLocalWorkerSlots,
 			AddaxBin:  resolvedBin,
-			WorkDir:   filepath.Join(*dataDir, "local-worker"),
+			WorkDir:   filepath.Join(effectiveDataDir, "local-worker"),
 			Version:   version,
 			Logger:    log.New(os.Stderr, "[local-worker] ", log.LstdFlags),
 		})
@@ -348,7 +380,7 @@ func runServer() int {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Printf("listening on %s (db=%s)", ln.Addr().String(), dbPath)
+		logger.Printf("listening on %s (db=%s)", ln.Addr().String(), redactDSN(dbPath))
 		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
@@ -410,25 +442,4 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
-}
-
-func flagWasSet(name string) bool {
-	found := false
-	flag.Visit(func(f *flag.Flag) {
-		if f.Name == name {
-			found = true
-		}
-	})
-	return found
-}
-
-func resolveIntSetting(envKey, flagName string, defaultVal int, logger *log.Logger) int {
-	if raw := strings.TrimSpace(os.Getenv(envKey)); raw != "" && !flagWasSet(flagName) {
-		if parsed, err := strconv.Atoi(raw); err == nil {
-			return parsed
-		} else {
-			logger.Printf("WARN: invalid %s=%q, using default %d", envKey, raw, defaultVal)
-		}
-	}
-	return defaultVal
 }
