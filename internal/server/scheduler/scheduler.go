@@ -625,13 +625,20 @@ func (s *Scheduler) updateCollectionRunState(ctx context.Context, colID, trigger
 	if colID == "" {
 		return
 	}
+	baseCtx := context.Background()
+	if ctx != nil {
+		baseCtx = context.WithoutCancel(ctx)
+	}
 	isManual := triggerType != store.TriggerSchedule
 	if isManual && strings.TrimSpace(bizDate) != "" {
-		if cur := s.currentCollectionBizDate(ctx, colID); cur != "" && strings.TrimSpace(bizDate) != cur {
+		if cur := s.currentCollectionBizDate(baseCtx, colID); cur != "" && strings.TrimSpace(bizDate) != cur {
 			return
 		}
 	}
-	_ = s.store.UpdateCollectionRunState(ctx, colID, execStatus, execID, bizDate, runAt, isManual)
+	if err := s.store.UpdateCollectionRunState(baseCtx, colID, execStatus, execID, bizDate, runAt, isManual); err != nil && s.logger != nil {
+		s.logger.Printf("WARN: update collection run state failed collection=%s exec=%s status=%s: %v",
+			colID, execID, execStatus, err)
+	}
 }
 
 type dispatchSpec struct {
@@ -756,10 +763,21 @@ func (s *Scheduler) dispatchExecution(ctx context.Context, spec dispatchSpec) (*
 			wc.info.ActiveSlots--
 		}
 		s.mu.Unlock()
+		bgCtx := context.Background()
+		if ctx != nil {
+			bgCtx = context.WithoutCancel(ctx)
+		}
 		ex.Status = workerproto.StatusFailed
 		ex.ErrorMessage = fmt.Sprintf("dispatch to worker %s failed: %v", wc.info.WorkerID, err)
 		ex.FinishedAt = time.Now().UnixMilli()
-		_ = s.store.UpdateExecution(ctx, ex)
+		if updErr := s.store.UpdateExecution(bgCtx, ex); updErr != nil && s.logger != nil {
+			s.logger.Printf("WARN: update failed dispatch execution %s: %v", ex.ID, updErr)
+		}
+		if spec.CollectionID != "" {
+			s.updateCollectionRunState(bgCtx, spec.CollectionID, spec.TriggerType, ex.Status, ex.ID, spec.BizDate, ex.FinishedAt)
+		}
+		s.notifyOutcome(ex)
+		s.publish(ex.ID, StreamEvent{Type: "status", Execution: ex})
 		return nil, fmt.Errorf("dispatch execution: %w", err)
 	}
 

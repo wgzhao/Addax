@@ -424,6 +424,7 @@ type Store interface {
 	ListExecutionStatsSince(ctx context.Context, sinceMs int64) ([]ExecutionStatRow, error)
 	ListSucceededExecutionStatsByBizDate(ctx context.Context, fromBizDate, toBizDate string) ([]ExecutionStatRow, error)
 	ListPendingExecutions(ctx context.Context, nowMs int64, limit int) ([]Execution, error)
+	HasPendingExecution(ctx context.Context, collectionID, bizDate, triggerType string) (bool, error)
 	HasPendingScheduledExecution(ctx context.Context, collectionID, bizDate string) (bool, error)
 	GetExecution(ctx context.Context, id string) (*Execution, error)
 	CreateExecution(ctx context.Context, exec *Execution) error

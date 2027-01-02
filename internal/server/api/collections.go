@@ -1112,20 +1112,44 @@ func (s *Server) handleBatchRunCollections(w http.ResponseWriter, r *http.Reques
 		skipped++
 		items = append(items, batchItemOutcome{CollectionID: id, Status: "skipped", Error: "collection not found"})
 	}
+	enqueuedAny := false
 	for _, col := range cols {
 		if col.RetiredAt > 0 {
 			skipped++
 			items = append(items, batchItemOutcome{CollectionID: col.ID, Name: col.Name, Status: "skipped", Error: "collection is retired"})
 			continue
 		}
-		ex, err := s.scheduler.TriggerCollection(r.Context(), col.ID, store.TriggerManual, bizDate, "", req.Vars)
+		if len(req.Vars) > 0 {
+			// Executions table does not persist arbitrary per-run vars; detach
+			// context so client timeouts cannot cancel in-flight Hive max-value
+			// queries or template lookups.
+			ex, err := s.scheduler.TriggerCollection(context.WithoutCancel(r.Context()), col.ID, store.TriggerManual, bizDate, "", req.Vars)
+			if err != nil {
+				failed++
+				items = append(items, batchItemOutcome{CollectionID: col.ID, Name: col.Name, Status: "failed", Error: err.Error()})
+				continue
+			}
+			submitted++
+			items = append(items, batchItemOutcome{CollectionID: col.ID, Name: col.Name, Status: "submitted", ExecutionID: ex.ID})
+			continue
+		}
+		ex, created, err := s.scheduler.EnqueueManualExecution(r.Context(), col, bizDate)
 		if err != nil {
 			failed++
 			items = append(items, batchItemOutcome{CollectionID: col.ID, Name: col.Name, Status: "failed", Error: err.Error()})
 			continue
 		}
+		if !created {
+			skipped++
+			items = append(items, batchItemOutcome{CollectionID: col.ID, Name: col.Name, Status: "skipped", Error: "execution already pending"})
+			continue
+		}
+		enqueuedAny = true
 		submitted++
 		items = append(items, batchItemOutcome{CollectionID: col.ID, Name: col.Name, Status: "submitted", ExecutionID: ex.ID})
+	}
+	if enqueuedAny {
+		s.scheduler.KickPendingExecutions()
 	}
 	s.recordAudit(r, "collection.batch_run", "collection", "", "", store.AuditOutcomeSuccess, map[string]any{
 		"total": len(ids), "submitted": submitted, "skipped": skipped, "failed": failed, "bizDate": bizDate,

@@ -405,6 +405,7 @@ export function TableListPage() {
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '提交执行失败');
+      invalidate();
     } finally {
       setRunning(false);
     }
