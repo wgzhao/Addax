@@ -8,7 +8,6 @@ import {
   Loader2,
   RefreshCw,
   RotateCcw,
-  Search,
   Square,
   Trash2,
   X,
@@ -70,7 +69,6 @@ export function LogsPage() {
   const [filterBizDate, setFilterBizDate] = useState('');
   const [onlyWithLogs, setOnlyWithLogs] = useState(false);
 
-  const [execIdInput, setExecIdInput] = useState(execId);
   const [executions, setExecutions] = useState<Execution[]>([]);
   const [execTotal, setExecTotal] = useState(0);
   const [execPage, setExecPage] = useState(0);
@@ -93,10 +91,6 @@ export function LogsPage() {
   const pendingAutoSelectRef = useRef(false);
   const autoScrollRef = useRef(autoScroll);
   autoScrollRef.current = autoScroll;
-
-  useEffect(() => {
-    setExecIdInput(execId);
-  }, [execId]);
 
   const selectExecution = (id: string) => {
     if (id) {
@@ -524,27 +518,6 @@ export function LogsPage() {
               重置筛选
             </Button>
           )}
-          <form
-            className="relative ml-auto flex w-full max-w-xs items-center gap-1.5"
-            onSubmit={e => {
-              e.preventDefault();
-              const trimmed = execIdInput.trim();
-              if (trimmed) {
-                selectExecution(trimmed);
-              }
-            }}
-          >
-            <Search className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground" />
-            <Input
-              className="h-9 pl-8 font-mono text-xs"
-              placeholder="输入执行 ID 直达"
-              value={execIdInput}
-              onChange={e => setExecIdInput(e.target.value)}
-            />
-            <Button type="submit" variant="secondary" size="sm" className="h-9 shrink-0">
-              打开
-            </Button>
-          </form>
         </CardContent>
       </Card>
 
@@ -676,7 +649,7 @@ export function LogsPage() {
           >
             {!execId ? (
               <div className="py-20 text-center text-[#8b949e]">
-                请从左侧选择一条执行记录，或输入执行 ID 查看日志
+                请从左侧选择一条执行记录查看日志
               </div>
             ) : logs.length === 0 && !streamError ? (
               <div className="py-20 text-center text-[#8b949e]">
