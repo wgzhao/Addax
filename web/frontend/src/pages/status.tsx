@@ -149,7 +149,6 @@ export function StatusPage() {
     <div className="space-y-5">
       <PageHeader
         title="系统状态"
-        subtitle="实时查看控制面健康状态与在线 Worker 长连接池容量。"
         actions={
           <Button variant="outline" size="sm" onClick={refreshAll} disabled={fh || fw || fp}>
             <RefreshCw className={fh || fw ? 'animate-spin' : ''} />

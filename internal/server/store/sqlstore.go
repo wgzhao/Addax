@@ -1540,6 +1540,32 @@ func (s *sqlStore) ListExecutionStatsSince(ctx context.Context, sinceMs int64) (
 	return out, rows.Err()
 }
 
+// GetCumulativeExecutionStats aggregates all-time succeeded collection runs
+// deduplicated by (collection_id, biz_date), keeping the latest finished run.
+func (s *sqlStore) GetCumulativeExecutionStats(ctx context.Context) (CumulativeExecutionStats, error) {
+	var stats CumulativeExecutionStats
+	err := s.queryRow(ctx, `
+		SELECT
+			CAST(COALESCE(SUM(total_bytes), 0) AS BIGINT),
+			CAST(COALESCE(SUM(total_rows), 0) AS BIGINT),
+			CAST(COUNT(DISTINCT biz_date) AS BIGINT),
+			CAST(COUNT(*) AS BIGINT)
+		FROM (
+			SELECT total_bytes, total_rows, biz_date,
+			       ROW_NUMBER() OVER (
+			           PARTITION BY collection_id, biz_date
+			           ORDER BY finished_at DESC, created_at DESC, id DESC
+			       ) AS rn
+			FROM executions
+			WHERE status = 'succeeded'
+			  AND collection_id <> ''
+			  AND biz_date <> ''
+		) t
+		WHERE rn = 1
+	`).Scan(&stats.TotalBytes, &stats.TotalRows, &stats.TotalDays, &stats.TotalRuns)
+	return stats, err
+}
+
 func (s *sqlStore) GetExecution(ctx context.Context, id string) (*Execution, error) {
 	row := s.queryRow(ctx, `SELECT `+executionSelectCols+` FROM executions WHERE id = ?`, id)
 	ex, err := scanExecution(row)

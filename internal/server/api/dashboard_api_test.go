@@ -168,6 +168,12 @@ func TestDashboardAnalyticsDedupAndNo500Cap(t *testing.T) {
 			Failed    int   `json:"failed"`
 			Trend     []any `json:"trend"`
 		} `json:"executions7d"`
+		Cumulative struct {
+			TotalBytes int64 `json:"totalBytes"`
+			TotalRows  int64 `json:"totalRows"`
+			TotalDays  int   `json:"totalDays"`
+			TotalRuns  int   `json:"totalRuns"`
+		} `json:"cumulative"`
 		SourceRatios []dashboardSourceRatio `json:"sourceRatios"`
 	}
 	if err := json.Unmarshal(sumRec.Body.Bytes(), &sumBody); err != nil {
@@ -178,6 +184,9 @@ func TestDashboardAnalyticsDedupAndNo500Cap(t *testing.T) {
 	}
 	if sumBody.Executions7d.Total != 521 || sumBody.Executions7d.Succeeded != 521 || sumBody.Executions7d.Failed != 0 {
 		t.Fatalf("expected 521 deduped succeeded runs (past 500 cap), got %+v", sumBody.Executions7d)
+	}
+	if sumBody.Cumulative.TotalBytes != 4096 || sumBody.Cumulative.TotalRows != 500 || sumBody.Cumulative.TotalDays != 1 || sumBody.Cumulative.TotalRuns != 1 {
+		t.Fatalf("expected cumulative stats from deduped collection run only, got %+v", sumBody.Cumulative)
 	}
 	if len(sumBody.SourceRatios) != 2 || sumBody.SourceRatios[0].SourceID != "s1" || sumBody.SourceRatios[0].CompletionRate != 66.6 {
 		t.Fatalf("expected s1 first with floored 66.6%%, got %+v", sumBody.SourceRatios)

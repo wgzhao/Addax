@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { ConfirmDialog } from '@/components/common/confirm-dialog';
+import { InfoHint } from '@/components/common/info-hint';
 import { PageHeader } from '@/components/common/page-header';
 import { StatusBadge } from '@/components/common/status-badge';
 import { Alert } from '@/components/ui/alert';
@@ -105,7 +106,6 @@ export function SettingsPage() {
     <div className="space-y-4">
       <PageHeader
         title="系统配置"
-        subtitle="管理切日时间、业务时区、交易日/工作日历、采集模板与切日刷新状态。"
       />
 
       {!isAdmin && (
@@ -259,7 +259,12 @@ function GeneralSettingsTab({ isAdmin }: { isAdmin: boolean }) {
         </CardHeader>
         <CardContent className="grid gap-4 py-4 md:grid-cols-2">
           <div className="space-y-1.5">
-            <Label htmlFor="switch-time">切日时间（HH:mm）</Label>
+            <div className="flex items-center gap-1.5">
+              <Label htmlFor="switch-time">切日时间（HH:mm）</Label>
+              <InfoHint>
+                <p>切日之前触发的任务仍归属上一业务日。</p>
+              </InfoHint>
+            </div>
             <Input
               id="switch-time"
               type="time"
@@ -267,11 +272,15 @@ function GeneralSettingsTab({ isAdmin }: { isAdmin: boolean }) {
               value={form.SWITCH_TIME || '16:30'}
               onChange={e => setForm(prev => ({ ...prev, SWITCH_TIME: e.target.value }))}
             />
-            <p className="text-xs text-muted-foreground">切日之前触发的任务仍归属上一业务日。</p>
           </div>
 
           <div className="space-y-1.5">
-            <Label htmlFor="timezone">业务时区</Label>
+            <div className="flex items-center gap-1.5">
+              <Label htmlFor="timezone">业务时区</Label>
+              <InfoHint>
+                <p>调度匹配、切日时刻与默认业务日期均按该时区计算。</p>
+              </InfoHint>
+            </div>
             <div className="flex gap-2">
               <NativeSelect
                 id="timezone"
@@ -301,7 +310,6 @@ function GeneralSettingsTab({ isAdmin }: { isAdmin: boolean }) {
                 />
               )}
             </div>
-            <p className="text-xs text-muted-foreground">调度匹配、切日时刻与默认业务日期均按该时区计算。</p>
           </div>
 
           <div className="space-y-1.5">
@@ -320,12 +328,14 @@ function GeneralSettingsTab({ isAdmin }: { isAdmin: boolean }) {
 
       <Card>
         <CardHeader className="border-b border-border py-3">
-          <CardTitle className="text-sm">节点并发权重</CardTitle>
-          <p className="mt-0.5 text-xs text-muted-foreground">
-            单机最大物理并发由 Worker 启动参数 <code>--max-slots</code>（内置 Worker 为 <code>--local-worker-slots</code>，默认 20）决定。
-            此处按主机名（或 Worker ID）设置权重（0.0 ~ 1.0），实际有效槽位 = max(1, floor(最大槽位 × 权重))；
-            调度时按负载率优先分配。留空则默认 1.0，保存后实时生效，无需重启。
-          </p>
+          <CardTitle className="flex items-center gap-1.5 text-sm">
+            节点并发权重
+            <InfoHint title="并发权重说明">
+              <p>单机最大物理并发由 Worker 启动参数决定（默认 20）。</p>
+              <p>按主机名或节点标识设置权重（0.0 ~ 1.0），有效槽位 = max(1, floor(最大槽位 × 权重))；留空默认 1.0。</p>
+              <p>调度按负载率优先分配，保存后实时生效。</p>
+            </InfoHint>
+          </CardTitle>
         </CardHeader>
         <CardContent className="space-y-3 py-4">
           {nodeWeightRows.length === 0 ? (

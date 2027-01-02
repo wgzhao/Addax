@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { BookOpen, Pencil, Plus, RefreshCw, Save, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
+import { InfoHint } from '@/components/common/info-hint';
 import { CollectionStatusBadge } from '@/components/common/status-badge';
 import { VariableHelpDialog } from '@/components/common/variable-help-dialog';
 import { TargetOptionsEditor } from '@/components/table/target-options-editor';
@@ -324,12 +325,15 @@ export function BasicInfoTab({ collection: col, sourceDs, targetDs, canOperate, 
               <div className="space-y-1.5 sm:col-span-3">
                 <Label>并发度（parallelism）</Label>
                 <Input type="number" min={1} value={parallelismText} disabled={!canEdit} onChange={e => setParallelismText(e.target.value)} placeholder="默认使用 core.json（内置 5）" />
-                <p className="text-xs text-muted-foreground">留空使用 core.json 的 parallelism 配置（内置默认 5）。</p>
               </div>
               <div className="space-y-1.5 sm:col-span-3">
-                <Label>最大允许运行时长（秒）</Label>
+                <div className="flex items-center gap-1.5">
+                  <Label>最大允许运行时长（秒）</Label>
+                  <InfoHint>
+                    <p>留空使用默认 2000 秒；运行超过该时长将被强制终止。</p>
+                  </InfoHint>
+                </div>
                 <Input type="number" min={1} value={timeoutSecText} disabled={!canEdit} onChange={e => setTimeoutSecText(e.target.value)} placeholder="默认 2000 秒" />
-                <p className="text-xs text-muted-foreground">留空使用默认 2000 秒；运行超过该时长将被强制终止。</p>
               </div>
               <div className="space-y-1.5 sm:col-span-3">
                 <Label>分片键 (splitPk)</Label>

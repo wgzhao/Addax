@@ -940,7 +940,6 @@ export function TableListPage() {
     <div className="space-y-4">
       <PageHeader
         title="采集表管理"
-        subtitle="统一维护采集表路由生命周期、高级筛选、批量操作与结构更新。"
         actions={
           <>
             <DropdownMenu>

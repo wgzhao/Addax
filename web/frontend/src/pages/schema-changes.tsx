@@ -88,7 +88,6 @@ export function SchemaChangesPage() {
     <div className="space-y-4">
       <PageHeader
         title="字段变更记录"
-        subtitle="追踪源表字段新增、删除、类型变化及注释变更。"
         actions={
           <Button variant="outline" size="sm" onClick={() => void refetch()} disabled={isFetching}>
             <RefreshCw className={isFetching ? 'animate-spin' : ''} />

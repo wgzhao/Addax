@@ -935,6 +935,12 @@ export interface DashboardSummary {
     totalBytes: number;
     trend: DashboardDayPoint[];
   };
+  cumulative?: {
+    totalBytes: number;
+    totalRows: number;
+    totalDays: number;
+    totalRuns: number;
+  };
   sourceRatios?: DashboardSourceRatio[];
   topFailures: FailureAggregate[];
   recentExecutions: Execution[];

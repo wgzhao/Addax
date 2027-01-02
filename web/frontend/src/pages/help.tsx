@@ -94,7 +94,7 @@ export function HelpPage() {
     <div>
       <PageHeader
         title="帮助中心"
-        subtitle="适配当前 Go Addax Engine 与 Addax Server 控制台的使用与运维手册。"
+        subtitle="使用指南与运维排障手册。"
         actions={
           <>
             <Button variant="ghost" size="sm" asChild>

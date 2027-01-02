@@ -249,6 +249,15 @@ type ExecutionStatRow struct {
 	FinishedAt   int64
 }
 
+// CumulativeExecutionStats holds all-time deduplicated succeeded collection
+// metrics derived from executions grouped by (collection_id, biz_date).
+type CumulativeExecutionStats struct {
+	TotalBytes int64 `json:"totalBytes"`
+	TotalRows  int64 `json:"totalRows"`
+	TotalDays  int   `json:"totalDays"`
+	TotalRuns  int   `json:"totalRuns"`
+}
+
 // LogEntry represents one ordered log chunk persisted for an Execution.
 type LogEntry struct {
 	ExecutionID string `json:"executionId"`
@@ -423,6 +432,7 @@ type Store interface {
 	ListExecutionsByCollection(ctx context.Context, collectionID string, limit int) ([]Execution, error)
 	ListExecutionStatsSince(ctx context.Context, sinceMs int64) ([]ExecutionStatRow, error)
 	ListSucceededExecutionStatsByBizDate(ctx context.Context, fromBizDate, toBizDate string) ([]ExecutionStatRow, error)
+	GetCumulativeExecutionStats(ctx context.Context) (CumulativeExecutionStats, error)
 	ListPendingExecutions(ctx context.Context, nowMs int64, limit int) ([]Execution, error)
 	HasPendingExecution(ctx context.Context, collectionID, bizDate, triggerType string) (bool, error)
 	HasPendingScheduledExecution(ctx context.Context, collectionID, bizDate string) (bool, error)

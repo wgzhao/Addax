@@ -315,7 +315,6 @@ export function TaskPage() {
     <div className="space-y-4">
       <PageHeader
         title="任务与补数"
-        subtitle="查看执行历史、提交多表/多日期补数批次，支持实时日志查看、取消与重跑。"
         actions={
           <>
             <Button variant="outline" size="sm" onClick={() => { void re(); void rf(); }} disabled={fe || fb}>

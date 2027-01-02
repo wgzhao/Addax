@@ -478,6 +478,14 @@ func (s *Server) handleDashboardSummary(w http.ResponseWriter, r *http.Request) 
 		successRate = round1(float64(execSucceeded) * 100 / float64(finished))
 	}
 
+	// 5.5. Cumulative all-time succeeded collection stats (deduped by collection_id, biz_date).
+	cumulative, err := s.store.GetCumulativeExecutionStats(ctx)
+	if err != nil {
+		s.logf("ERROR: dashboard summary failed to query cumulative stats: %v", err)
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
 	// 6. Top 5 failure fingerprints over the selected window.
 	topFailures, _ := s.store.AggregateFailureFacts(ctx, store.FailureFilter{
 		SinceMs: windowStartMs,
@@ -552,6 +560,7 @@ func (s *Server) handleDashboardSummary(w http.ResponseWriter, r *http.Request) 
 			"totalBytes":  totalBytes,
 			"trend":       trend,
 		},
+		"cumulative":       cumulative,
 		"sourceRatios":     sourceRatios,
 		"topFailures":      topFailures,
 		"recentExecutions": recent,

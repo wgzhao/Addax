@@ -92,7 +92,6 @@ export function AlertConfigPage() {
     <div className="space-y-4">
       <PageHeader
         title="告警配置"
-        subtitle="管理通知通道、路由规则、静默窗口、告警事件与投递记录。"
       />
 
       {!isAdmin && (

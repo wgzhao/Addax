@@ -1,8 +1,9 @@
 import { Loader2, RefreshCw, Sparkles } from 'lucide-react';
+import { InfoHint } from '@/components/common/info-hint';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { NativeSelect } from '@/components/ui/native-select';
@@ -64,12 +65,12 @@ export function BatchSourceStep({
         <Card>
           <CardHeader className="border-b border-border py-3.5">
             <div className="flex items-center justify-between gap-2">
-              <div>
-                <CardTitle className="text-sm">1. 采集源（Source）</CardTitle>
-                <CardDescription className="text-xs">
-                  仅展示已启用且当前账号拥有 OPERATE 权限的采集源
-                </CardDescription>
-              </div>
+              <CardTitle className="flex items-center gap-1.5 text-sm">
+                1. 采集源（Source）
+                <InfoHint>
+                  <p>仅展示已启用且当前账号拥有 OPERATE 权限的采集源。</p>
+                </InfoHint>
+              </CardTitle>
               {selectedSource && <Badge variant="info">{selectedSource.plugin}</Badge>}
             </div>
           </CardHeader>
@@ -150,12 +151,12 @@ export function BatchSourceStep({
         <Card>
           <CardHeader className="border-b border-border py-3.5">
             <div className="flex items-center justify-between gap-2">
-              <div>
-                <CardTitle className="text-sm">2. 目标端（Target）</CardTitle>
-                <CardDescription className="text-xs">
-                  确定目标写入端与目标库，用于后续槽位去重、契约检查与建表 DDL
-                </CardDescription>
-              </div>
+              <CardTitle className="flex items-center gap-1.5 text-sm">
+                2. 目标端（Target）
+                <InfoHint>
+                  <p>确定目标写入端与目标库，用于后续去重、契约检查与建表。</p>
+                </InfoHint>
+              </CardTitle>
               {selectedTarget && (
                 <div className="flex items-center gap-1.5">
                   {selectedTarget.isDefault && <Badge variant="success">默认</Badge>}

@@ -10,12 +10,14 @@ import {
   Clock,
   Database,
   Gauge,
+  Layers,
   RefreshCw,
   Search,
   Server,
   Table2,
   TrendingUp,
 } from 'lucide-react';
+import { InfoHint } from '@/components/common/info-hint';
 import { PageHeader } from '@/components/common/page-header';
 import { StatusBadge } from '@/components/common/status-badge';
 import { Alert } from '@/components/ui/alert';
@@ -33,7 +35,7 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { formatBytes, formatNumber, formatTimestamp, formatUptime } from '@/lib/format';
+import { formatBytes, formatNumber, formatTimestamp } from '@/lib/format';
 import { systemService } from '@/services';
 import type { DashboardSourceRatio } from '@/types';
 
@@ -161,6 +163,7 @@ export function HomePage() {
     summary?.collections?.completionRate != null
       ? summary.collections.completionRate
       : floorPct(doneCount, colEligible);
+  const colCumulative = summary?.cumulative;
   const healthStatus = (() => {
     if (!summary) return { label: '-', variant: 'secondary' as const, message: '加载中…' };
     if (colEligible === 0) {
@@ -236,7 +239,6 @@ export function HomePage() {
     <div className="space-y-4">
       <PageHeader
         title="控制台概览"
-        subtitle="实时掌握采集完成率、执行节奏、异常热点与耗时 SLA。"
         actions={
           <div className="flex items-center gap-2">
             <div className="inline-flex rounded-md border border-border bg-muted p-0.5">
@@ -277,7 +279,17 @@ export function HomePage() {
       <Card>
         <CardContent className="grid grid-cols-1 items-center gap-5 py-4 lg:grid-cols-[minmax(0,1.25fr)_minmax(280px,0.75fr)]">
           <div className="space-y-2">
-            <div className="text-xs font-medium text-muted-foreground">今日采集健康度</div>
+            <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+              <span>今日采集健康度</span>
+              <InfoHint
+                title="今日采集健康度口径"
+                helpTo="/help?chapter=operations/01-monitoring"
+              >
+                <p>分母仅计入当前业务周期应采表（源启用、未停采、未退役且命中当期日历）。</p>
+                <p>停采（X）、源停用与非采集日（休市）表不计入分母。</p>
+                <p>未完成时百分比向下取整，避免误判为 100%。</p>
+              </InfoHint>
+            </div>
             <div className="flex flex-wrap items-center gap-2.5">
               <div className="font-mono text-3xl font-bold leading-none tabular-nums">
                 {summary ? completionRate.toFixed(1) : '-'}
@@ -304,14 +316,7 @@ export function HomePage() {
                 待采 <b className="font-semibold text-foreground">{pendingCount}</b>
               </span>
               <span className="text-muted-foreground/80">
-                当期应采 {colEligible} / {colTotal} 张
-                {(colPaused > 0 || colSourceDisabled > 0 || colOffDay > 0) && (
-                  <>
-                    （排除：停采 {colPaused}
-                    {colSourceDisabled > 0 ? ` · 源停用 ${colSourceDisabled}` : ''}
-                    {colOffDay > 0 ? ` · 非采集日 ${colOffDay}` : ''}）
-                  </>
-                )}
+                应采 {colEligible} / {colTotal}
               </span>
             </div>
             {(colOffDayFailed > 0 || colOffDayRunning > 0 || colCalendarExpired > 0) && (
@@ -351,9 +356,64 @@ export function HomePage() {
                 <div className="min-w-[3px] bg-muted-foreground/30" style={{ flexGrow: restCount, flexBasis: 0 }} />
               )}
             </div>
-            <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-              <span className="tabular-nums">完成率 {summary ? `${completionRate.toFixed(1)}%` : '-'}</span>
-              <span>周期 {summary?.dayCut?.periodDate || '-'} · 排除停采/停用源/休市</span>
+            <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-muted-foreground tabular-nums">
+              <span>完成率 {summary ? `${completionRate.toFixed(1)}%` : '-'}</span>
+              <span>周期 {summary?.dayCut?.periodDate || '-'}</span>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* Scale & value summary (aligned with addax-admin ValueScale) */}
+      <Card>
+        <CardHeader className="flex-row items-center justify-between border-b border-border py-2.5">
+          <CardTitle className="flex items-center gap-1.5 text-sm">
+            <Layers className="size-4 text-primary" />
+            规模与价值
+            <InfoHint
+              title="规模与价值口径"
+              helpTo="/help?chapter=operations/01-monitoring"
+            >
+              <p>累计采集量、行数与天数基于成功执行的采集表记录，按（采集表，业务日）去重取最新一次汇总；补数同样计入对应业务日。</p>
+              <p>采集源为已配置的采集端数量；采集表为当期应采 / 全部表。</p>
+            </InfoHint>
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="grid grid-cols-2 gap-4 py-4 lg:grid-cols-4">
+          <div className="space-y-1">
+            <div className="text-xs text-muted-foreground">累计采集量</div>
+            <div className="font-mono text-2xl font-semibold tabular-nums">
+              {colCumulative ? formatBytes(colCumulative.totalBytes) : '-'}
+            </div>
+          </div>
+          <div className="space-y-1">
+            <div className="text-xs text-muted-foreground">累计采集行数</div>
+            <div className="font-mono text-2xl font-semibold tabular-nums">
+              {colCumulative ? formatNumber(colCumulative.totalRows) : '-'}
+              {colCumulative && (
+                <span className="ml-1 text-sm font-normal text-muted-foreground">行</span>
+              )}
+            </div>
+          </div>
+          <div className="space-y-1">
+            <div className="text-xs text-muted-foreground">累计采集天数</div>
+            <div className="font-mono text-2xl font-semibold tabular-nums">
+              {colCumulative ? formatNumber(colCumulative.totalDays) : '-'}
+              {colCumulative && (
+                <span className="ml-1 text-sm font-normal text-muted-foreground">天</span>
+              )}
+            </div>
+          </div>
+          <div className="space-y-1">
+            <div className="text-xs text-muted-foreground">采集源 / 采集表</div>
+            <div className="font-mono text-2xl font-semibold tabular-nums">
+              {summary ? summary.datasources.readers : '-'}
+              <span className="mx-1 text-sm font-normal text-muted-foreground">源</span>
+              <span className="text-muted-foreground/60">·</span>
+              <span className="ml-1">{summary ? colEligible : '-'}</span>
+              {summary && (
+                <span className="ml-0.5 text-sm font-normal text-muted-foreground">/ {colTotal} 表</span>
+              )}
             </div>
           </div>
         </CardContent>
@@ -395,7 +455,7 @@ export function HomePage() {
                 {summary ? `${summary.executions7d.successRate.toFixed(1)}%` : '-'}
               </div>
               <div className="text-xs text-muted-foreground tabular-nums">
-                {summary?.executions7d.total ?? 0} 表次 · 写入 {formatNumber(summary?.executions7d.totalRows)} 行
+                {summary?.executions7d.total ?? 0} 表次 · {formatNumber(summary?.executions7d.totalRows)} 行
               </div>
             </CardContent>
           </Card>
@@ -412,7 +472,7 @@ export function HomePage() {
                 {summary ? summary.workers.online : '-'}
               </div>
               <div className="text-xs text-muted-foreground tabular-nums">
-                槽位 {summary ? `${summary.workers.activeSlots} / ${summary.workers.totalSlots}` : '-'} · 运行 {formatUptime(summary?.uptimeSec)}
+                槽位 {summary ? `${summary.workers.activeSlots} / ${summary.workers.totalSlots}` : '-'}
               </div>
             </CardContent>
           </Card>
@@ -472,9 +532,17 @@ export function HomePage() {
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
             <Card className="lg:col-span-2">
               <CardHeader className="flex-row items-center justify-between border-b border-border py-3">
-                <CardTitle className="text-sm">近 {days} 日执行趋势（按表·业务日去重）</CardTitle>
+                <CardTitle className="flex items-center gap-1.5 text-sm">
+                  近 {days} 日执行趋势
+                  <InfoHint
+                    title="执行趋势口径"
+                    helpTo="/help?chapter=operations/01-monitoring"
+                  >
+                    <p>按（采集表，业务日）去重保留最后一次执行；无业务日的独立任务单独计入。</p>
+                  </InfoHint>
+                </CardTitle>
                 <span className="text-xs text-muted-foreground tabular-nums">
-                  流量 {formatBytes(summary?.executions7d.totalBytes)}
+                  {formatBytes(summary?.executions7d.totalBytes)}
                 </span>
               </CardHeader>
               <CardContent className="py-5">
@@ -522,8 +590,17 @@ export function HomePage() {
 
             <Card>
               <CardHeader className="flex-row items-center justify-between border-b border-border py-3">
-                <CardTitle className="text-sm">采集表状态分布</CardTitle>
-                <span className="text-[11px] text-muted-foreground tabular-nums">分母：应采 {colEligible}</span>
+                <CardTitle className="flex items-center gap-1.5 text-sm">
+                  采集表状态分布
+                  <InfoHint
+                    title="状态分布口径"
+                    helpTo="/help?chapter=operations/01-monitoring"
+                  >
+                    <p>进度条占比以当期应采表数（{colEligible}）为分母。</p>
+                    <p>停采（X）、源停用、非采集日与已退役表单独列出，不计入分母。</p>
+                  </InfoHint>
+                </CardTitle>
+                <span className="text-[11px] text-muted-foreground tabular-nums">应采 {colEligible}</span>
               </CardHeader>
               <CardContent className="space-y-2.5 py-4">
                 {ELIGIBLE_STATUS_ITEMS.map(it => {
@@ -553,7 +630,7 @@ export function HomePage() {
                   <div className="flex items-center justify-between">
                     <span className="flex items-center gap-1.5">
                       <span className="font-mono text-[11px]">X</span>
-                      <span>已停采（不计入完成率）</span>
+                      <span>已停采</span>
                     </span>
                     <span className="font-mono tabular-nums text-foreground">{colPaused}</span>
                   </div>
@@ -570,12 +647,12 @@ export function HomePage() {
                   )}
                   {colSourceDisabled > 0 && (
                     <div className="flex items-center justify-between">
-                      <span>源已停用（不计入完成率）</span>
+                      <span>源已停用</span>
                       <span className="font-mono tabular-nums text-foreground">{colSourceDisabled}</span>
                     </div>
                   )}
                   <div className="flex items-center justify-between pt-0.5 text-[11px]">
-                    <span>已退役 {colRetired} / 总计 {colTotal} 条</span>
+                    <span>退役 {colRetired} / 总计 {colTotal}</span>
                     <Link to="/table" className="text-primary hover:underline">查看全部</Link>
                   </div>
                 </div>
@@ -586,15 +663,17 @@ export function HomePage() {
           {/* Per-source completion rate sorted ascending to surface risk first */}
           <Card>
             <CardHeader className="flex-row items-center justify-between gap-3 border-b border-border py-3">
-              <div>
-                <CardTitle className="flex items-center gap-1.5 text-sm">
-                  <Database className="size-4 text-primary" />
-                  采集源完成率（按完成率升序）
-                </CardTitle>
-                <div className="mt-0.5 text-[11px] text-muted-foreground">
-                  仅统计当前周期应采表（启用源 · 未停采 X · 未退役 · 日历命中）；未完成时向下取整
-                </div>
-              </div>
+              <CardTitle className="flex items-center gap-1.5 text-sm">
+                <Database className="size-4 text-primary" />
+                采集源完成率
+                <InfoHint
+                  title="采集源完成率口径"
+                  helpTo="/help?chapter=operations/01-monitoring"
+                >
+                  <p>按完成率升序排列，优先暴露风险源。</p>
+                  <p>仅统计启用源、未停采（X）、未退役且命中当期日历的表；未完成时向下取整。</p>
+                </InfoHint>
+              </CardTitle>
               <div className="flex shrink-0 items-center gap-2">
                 {dueSourceRatios.length > SOURCE_RATIO_PREVIEW && (
                   <Button
@@ -681,10 +760,9 @@ export function HomePage() {
               {hiddenDueRatioCount > 0 && !allDueSourcesComplete && (
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
                   <span className="tabular-nums">
-                    已优先显示完成率最低的 {SOURCE_RATIO_PREVIEW} 个当期应采源（共 {dueSourceRatios.length} 个
+                    已显示完成率最低的 {SOURCE_RATIO_PREVIEW} / {dueSourceRatios.length} 个
                     {ratioFailedCount > 0 && <> · <span className="text-destructive">{ratioFailedCount} 个有失败</span></>}
                     {ratioUnfinishedCount > 0 && <> · {ratioUnfinishedCount} 个未完成</>}
-                    ），另有 {hiddenDueRatioCount} 个已折叠
                   </span>
                   <div className="flex items-center gap-3">
                     {ratioUnfinishedCount > 0 && (
@@ -736,7 +814,7 @@ export function HomePage() {
               <DialogHeader>
                 <DialogTitle>采集源完成率</DialogTitle>
                 <DialogDescription className="tabular-nums">
-                  共 {dueSourceRatios.length} 个当期应采源 · {ratioFailedCount} 个有失败 · {ratioUnfinishedCount} 个未完成；仅统计启用源、未停采、未退役且命中当期日历的表，未完成时向下取整
+                  共 {dueSourceRatios.length} 个当期应采源 · {ratioFailedCount} 个有失败 · {ratioUnfinishedCount} 个未完成
                 </DialogDescription>
               </DialogHeader>
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/20 px-5 py-2.5">
@@ -853,7 +931,7 @@ export function HomePage() {
               </DialogBody>
               <DialogFooter className="justify-between">
                 <span className="text-[11px] text-muted-foreground tabular-nums">
-                  显示 {filteredDialogRatios.length} / {dueSourceRatios.length} 个当期应采源 · 点击行跳转至对应采集表
+                  显示 {filteredDialogRatios.length} / {dueSourceRatios.length}
                 </span>
                 <Button variant="outline" size="sm" onClick={() => setRatioDialogOpen(false)}>
                   关闭
@@ -933,9 +1011,14 @@ export function HomePage() {
             <CardHeader className="flex-row items-center justify-between border-b border-border py-3">
               <CardTitle className="flex items-center gap-1.5 text-sm">
                 <Activity className="size-4 text-primary" />
-                近 24 小时执行节奏（按实际启动次数）
+                近 24 小时执行节奏
+                <InfoHint
+                  title="执行节奏口径"
+                  helpTo="/help?chapter=operations/01-monitoring"
+                >
+                  <p>按实际启动次数统计（含重跑），用于识别切日波峰与队列堆积。</p>
+                </InfoHint>
               </CardTitle>
-              <span className="text-xs text-muted-foreground">含重跑，反映日切波峰与堆积</span>
             </CardHeader>
             <CardContent className="py-5">
               {pulse.length === 0 ? (
@@ -970,7 +1053,12 @@ export function HomePage() {
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
             <Card>
               <CardHeader className="border-b border-border py-3">
-                <CardTitle className="text-sm">近 {analyticsDays} 日采集源数据量贡献</CardTitle>
+                <CardTitle className="flex items-center gap-1.5 text-sm">
+                  近 {analyticsDays} 日采集源数据量贡献
+                  <InfoHint>
+                    <p>展示数据量前 8 的采集源，其余合并为「其他」。</p>
+                  </InfoHint>
+                </CardTitle>
               </CardHeader>
               <CardContent className="space-y-3 py-4">
                 {!analytics?.sourceContribution?.length ? (
@@ -998,7 +1086,12 @@ export function HomePage() {
 
             <Card>
               <CardHeader className="flex-row items-center justify-between border-b border-border py-3">
-                <CardTitle className="text-sm">近 {analyticsDays} 日失败表 Top 10（含重跑）</CardTitle>
+                <CardTitle className="flex items-center gap-1.5 text-sm">
+                  近 {analyticsDays} 日失败表 Top 10
+                  <InfoHint helpTo="/help?chapter=operations/01-monitoring">
+                    <p>按实际失败次数统计（不去重），完整反映重试与震荡。</p>
+                  </InfoHint>
+                </CardTitle>
                 <Link to="/failures" className="text-xs text-primary hover:underline">错误中心</Link>
               </CardHeader>
               <CardContent className="divide-y divide-border p-0">
@@ -1034,8 +1127,12 @@ export function HomePage() {
 
           <Card>
             <CardHeader className="flex-row items-center justify-between border-b border-border py-3">
-              <CardTitle className="text-sm">近 {analyticsDays} 日错误行占比（%）</CardTitle>
-              <span className="text-xs text-muted-foreground">脏数据 / 失败行 ÷ (成功行 + 失败行)</span>
+              <CardTitle className="flex items-center gap-1.5 text-sm">
+                近 {analyticsDays} 日错误行占比（%）
+                <InfoHint helpTo="/help?chapter=operations/01-monitoring">
+                  <p>计算公式：失败行 ÷（成功行 + 失败行）。</p>
+                </InfoHint>
+              </CardTitle>
             </CardHeader>
             <CardContent className="py-5">
               {errorTrend.length === 0 ? (
@@ -1143,7 +1240,12 @@ export function HomePage() {
 
             <Card>
               <CardHeader className="border-b border-border py-3">
-                <CardTitle className="text-sm">慢表 Top 10（按平均耗时）</CardTitle>
+                <CardTitle className="flex items-center gap-1.5 text-sm">
+                  慢表 Top 10
+                  <InfoHint helpTo="/help?chapter=operations/01-monitoring">
+                    <p>基于去重后的成功执行记录，按平均耗时降序排列。</p>
+                  </InfoHint>
+                </CardTitle>
               </CardHeader>
               <CardContent className="divide-y divide-border p-0">
                 {!analytics?.slowTopTables?.length ? (

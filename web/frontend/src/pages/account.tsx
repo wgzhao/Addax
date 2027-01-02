@@ -89,7 +89,7 @@ export function AccountPage() {
 
   return (
     <div className="space-y-5">
-      <PageHeader title="我的账号" subtitle="查看账号资料与源级授权，维护登录密码与界面外观。" />
+      <PageHeader title="我的账号" />
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         <div className="space-y-5 lg:col-span-7">
