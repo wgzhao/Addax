@@ -14,6 +14,7 @@ name: Release Go Distribution
 #     bridge/                 optional shared JDBC bridge (prebuilt Java 8+ JAR, docs, drivers/)
 #     conf/core.json          default runtime configuration (auto-discovered)
 #     conf/server.env.example optional addax-server env file template
+#     deploy/                 systemd / supervisord templates (Unix archives)
 #     job/job.json            ready-to-run sample job
 #     LICENSE
 #     README.md
@@ -172,6 +173,8 @@ jobs:
           if [ "${{ matrix.goos }}" != "windows" ]; then
             cp scripts/addax.sh "${stage}/bin/addax.sh"
             chmod +x "${stage}/bin/addax.sh"
+            mkdir -p "${stage}/deploy"
+            cp deploy/README.md deploy/addax-server.service deploy/addax-server.supervisor.conf "${stage}/deploy/"
           fi
           cp LICENSE README.md "${stage}/"
 
@@ -256,6 +259,7 @@ jobs:
               echo "├── bridge/           # Optional shared JDBC bridge (prebuilt JAR, USAGE.md, drivers/)"
               echo "├── conf/core.json    # Default runtime configuration (auto-discovered)"
               echo "├── conf/server.env.example # Optional server env file template"
+              echo "├── deploy/           # systemd & supervisord templates (Unix)"
               echo "├── job/job.json      # Sample job"
               echo "├── LICENSE"
               echo "└── README.md"

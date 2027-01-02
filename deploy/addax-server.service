@@ -1,0 +1,53 @@
+# systemd unit example for addax-server (RHEL/CentOS/Rocky & Debian/Ubuntu).
+#
+# Install:
+#   sudo cp /opt/addax/deploy/addax-server.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now addax-server
+#
+# View logs:
+#   journalctl -u addax-server -f
+#
+# Security note:
+#   Do NOT put secrets (ADDAX_DSN, ADDAX_SECRET_KEY, ADDAX_JWT_SECRET) in this
+#   unit file or in EnvironmentFile= — systemd unit files are world-readable
+#   and EnvironmentFile= exports values into child processes. Put secrets in
+#   /opt/addax/conf/server.env (chmod 600); addax-server auto-discovers it and
+#   keeps its entries out of spawned `addax` child process environments.
+
+[Unit]
+Description=Addax Control Plane Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=addax
+Group=addax
+WorkingDirectory=/opt/addax
+
+# Auto-discovers /opt/addax/conf/server.env. Pass --env-file= to override.
+# Note: boolean flags require `=`, e.g. --local-worker=false
+ExecStart=/opt/addax/bin/addax-server
+
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+LimitNOFILE=65536
+
+# Default: send logs to journald (`journalctl -u addax-server -f`).
+# To write directly to the bundled log/ directory instead, uncomment below
+# (requires systemd >= 236 and addax:addax ownership on /opt/addax/log):
+# StandardOutput=append:/opt/addax/log/addax-server.log
+# StandardError=append:/opt/addax/log/addax-server.log
+
+# Basic hardening (adjust ReadWritePaths if ADDAX_DATA_DIR or logs live elsewhere).
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/addax/data /opt/addax/log
+
+[Install]
+WantedBy=multi-user.target
