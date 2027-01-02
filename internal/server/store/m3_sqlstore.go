@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/wgzhao/addax/internal/exitcode"
 )
 
 func (s *sqlStore) migrateM3() error {
@@ -21,6 +23,7 @@ func (s *sqlStore) migrateM3() error {
 			biz_date TEXT NOT NULL DEFAULT '',
 			stage TEXT NOT NULL,
 			category TEXT NOT NULL,
+			exit_code INTEGER NOT NULL DEFAULT 0,
 			fingerprint TEXT NOT NULL,
 			summary TEXT NOT NULL,
 			detail TEXT NOT NULL DEFAULT '',
@@ -170,21 +173,23 @@ func (s *sqlStore) migrateM3() error {
 	}
 
 	userAlterCols := []struct {
-		col string
-		def string
+		table string
+		col   string
+		def   string
 	}{
-		{"auth_version", "INTEGER NOT NULL DEFAULT 0"},
-		{"must_change_password", "INTEGER NOT NULL DEFAULT 0"},
+		{"users", "auth_version", "INTEGER NOT NULL DEFAULT 0"},
+		{"users", "must_change_password", "INTEGER NOT NULL DEFAULT 0"},
+		{"failure_facts", "exit_code", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, ac := range userAlterCols {
-		has, err := s.hasColumn("users", ac.col)
+		has, err := s.hasColumn(ac.table, ac.col)
 		if err != nil {
-			return fmt.Errorf("check column users.%s: %w", ac.col, err)
+			return fmt.Errorf("check column %s.%s: %w", ac.table, ac.col, err)
 		}
 		if !has {
-			q := fmt.Sprintf("ALTER TABLE users ADD COLUMN %s %s", ac.col, ac.def)
+			q := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", ac.table, ac.col, ac.def)
 			if _, err := s.db.Exec(q); err != nil {
-				return fmt.Errorf("add column users.%s: %w", ac.col, err)
+				return fmt.Errorf("add column %s.%s: %w", ac.table, ac.col, err)
 			}
 		}
 	}
@@ -197,17 +202,17 @@ func (s *sqlStore) CreateFailureFact(ctx context.Context, f *FailureFact) error 
 	_, err := s.exec(ctx, `
 		INSERT INTO failure_facts (
 			id, execution_id, collection_id, source_id, source_name, collection_name,
-			biz_date, stage, category, fingerprint, summary, detail, log_ref, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			biz_date, stage, category, exit_code, fingerprint, summary, detail, log_ref, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, f.ID, f.ExecutionID, f.CollectionID, f.SourceID, f.SourceName, f.CollectionName,
-		f.BizDate, f.Stage, f.Category, f.Fingerprint, f.Summary, f.Detail, f.LogRef, f.CreatedAt)
+		f.BizDate, f.Stage, f.Category, f.ExitCode, f.Fingerprint, f.Summary, f.Detail, f.LogRef, f.CreatedAt)
 	return err
 }
 
 func (s *sqlStore) GetFailureFact(ctx context.Context, id string) (*FailureFact, error) {
 	row := s.queryRow(ctx, `
 		SELECT id, execution_id, collection_id, source_id, source_name, collection_name,
-		       biz_date, stage, category, fingerprint, summary, detail, log_ref, created_at
+		       biz_date, stage, category, exit_code, fingerprint, summary, detail, log_ref, created_at
 		FROM failure_facts WHERE id = ?
 	`, id)
 	f, err := scanFailureFact(row)
@@ -267,7 +272,7 @@ func (s *sqlStore) ListFailureFacts(ctx context.Context, filter FailureFilter) (
 	where, args := buildFailureWhere(filter)
 	args = append(args, limit)
 	query := `SELECT id, execution_id, collection_id, source_id, source_name, collection_name,
-		       biz_date, stage, category, fingerprint, summary, detail, log_ref, created_at
+		       biz_date, stage, category, exit_code, fingerprint, summary, detail, log_ref, created_at
 		FROM failure_facts` + where + ` ORDER BY created_at DESC LIMIT ?`
 	if filter.Offset > 0 {
 		query += ` OFFSET ?`
@@ -407,9 +412,12 @@ func scanFailureFact(r rowScanner) (*FailureFact, error) {
 	var f FailureFact
 	if err := r.Scan(
 		&f.ID, &f.ExecutionID, &f.CollectionID, &f.SourceID, &f.SourceName, &f.CollectionName,
-		&f.BizDate, &f.Stage, &f.Category, &f.Fingerprint, &f.Summary, &f.Detail, &f.LogRef, &f.CreatedAt,
+		&f.BizDate, &f.Stage, &f.Category, &f.ExitCode, &f.Fingerprint, &f.Summary, &f.Detail, &f.LogRef, &f.CreatedAt,
 	); err != nil {
 		return nil, err
+	}
+	if f.ExitCode != 0 {
+		f.ExitCodeName = exitcode.Name(f.ExitCode)
 	}
 	return &f, nil
 }

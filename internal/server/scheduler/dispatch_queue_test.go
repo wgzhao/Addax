@@ -319,6 +319,19 @@ func TestManualAndCancelledRunsDoNotAutoRetry(t *testing.T) {
 	if afterCol.RetryCount != store.DefaultMaxRetries {
 		t.Fatalf("expected retry_count unchanged (%d), got %d", store.DefaultMaxRetries, afterCol.RetryCount)
 	}
+
+	// Scheduled run failing with non-retryable exit code (20 AUTH_FAILED) must NOT enqueue retry.
+	authEx, err := sched.TriggerCollection(ctx, col.ID, store.TriggerSchedule, "2026-12-30", "", nil)
+	if err != nil {
+		t.Fatalf("TriggerCollection schedule auth: %v", err)
+	}
+	<-dispatched
+	sched.applyExecEvent(ctx, "w-nr", workerproto.ExecEventPayload{ExecutionID: authEx.ID, Status: workerproto.StatusFailed, ExitCode: 20, Error: "access denied", FinishedAt: time.Now().UnixMilli()})
+
+	pendingAfterAuth, _ := st.ListPendingExecutions(ctx, time.Now().Add(time.Hour).UnixMilli(), 10)
+	if len(pendingAfterAuth) != 0 {
+		t.Fatalf("expected 0 pending retries for non-retryable exit code 20, got %#v", pendingAfterAuth)
+	}
 }
 
 func TestEnqueueManualExecutionDedupAndFailureTransitions(t *testing.T) {

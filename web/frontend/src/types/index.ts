@@ -766,6 +766,8 @@ export interface FailureFact {
   bizDate?: string;
   stage: string;
   category: string;
+  exitCode?: number;
+  exitCodeName?: string;
   fingerprint: string;
   summary: string;
   detail?: string;
