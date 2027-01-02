@@ -963,6 +963,19 @@ func (s *Scheduler) publish(execID string, ev StreamEvent) {
 	}
 }
 
+func formatLabels(labels map[string]string) string {
+	keys := make([]string, 0, len(labels))
+	for k := range labels {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, len(keys))
+	for i, k := range keys {
+		parts[i] = k + "=" + labels[k]
+	}
+	return strings.Join(parts, ", ")
+}
+
 func (s *Scheduler) selectWorker(required map[string]string, requireFreeSlot bool) (*workerConn, error) {
 	weights := s.loadNodeWeights(context.Background())
 
@@ -974,10 +987,12 @@ func (s *Scheduler) selectWorker(required map[string]string, requireFreeSlot boo
 		eff int
 	}
 	var candidates []scoredCandidate
+	matchedAny := false
 	for _, wc := range s.workers {
 		if !workerproto.MatchLabels(wc.info.Labels, required) {
 			continue
 		}
+		matchedAny = true
 		_, eff := effectiveSlotsForWorker(wc.info, weights)
 		if requireFreeSlot && eff > 0 && wc.info.ActiveSlots >= eff {
 			continue
@@ -989,7 +1004,10 @@ func (s *Scheduler) selectWorker(required map[string]string, requireFreeSlot boo
 			return nil, errors.New("no connected workers available")
 		}
 		if len(required) > 0 {
-			return nil, fmt.Errorf("no available worker matching labels %v", required)
+			if matchedAny {
+				return nil, fmt.Errorf("all workers matching labels %s are currently at full capacity", formatLabels(required))
+			}
+			return nil, fmt.Errorf("no available worker matching labels %s", formatLabels(required))
 		}
 		return nil, errors.New("all connected workers are currently at full capacity")
 	}
