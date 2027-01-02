@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
+  Calendar,
   ChevronDown,
   ChevronUp,
   Copy,
@@ -457,12 +458,34 @@ export function LogsPage() {
             placeholder="按采集表筛选"
             allLabel="全部采集表"
           />
-          <div className="relative flex items-center">
+          <div
+            className={cn(
+              'relative flex h-9 shrink-0 items-center',
+              filterBizDate ? 'w-44' : 'w-32 focus-within:rounded-md focus-within:ring-2 focus-within:ring-ring'
+            )}
+          >
+            {!filterBizDate && (
+              <div className="pointer-events-none flex h-9 w-full items-center gap-1.5 rounded-md border border-input bg-background px-2.5 text-xs text-muted-foreground shadow-2xs">
+                <Calendar className="size-3.5 shrink-0" />
+                <span>全部日期</span>
+              </div>
+            )}
             <Input
               type="date"
               aria-label="按业务日期筛选"
-              className="h-9 w-40 font-mono text-xs"
+              className={cn(
+                'h-9 min-w-0 flex-1 font-mono text-xs',
+                !filterBizDate && 'absolute inset-0 cursor-pointer opacity-0'
+              )}
               value={filterBizDate}
+              onClick={e => {
+                const el = e.currentTarget as HTMLInputElement & { showPicker?: () => void };
+                try {
+                  el.showPicker?.();
+                } catch {
+                  // Ignore browsers that block programmatic picker opening
+                }
+              }}
               onChange={e => setFilterBizDate(e.target.value)}
             />
             {filterBizDate && (
@@ -470,24 +493,26 @@ export function LogsPage() {
                 type="button"
                 aria-label="清除业务日期"
                 onClick={() => setFilterBizDate('')}
-                className="ml-1 cursor-pointer rounded-sm p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+                className="ml-1 shrink-0 cursor-pointer rounded-sm p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
               >
                 <X className="size-3.5" />
               </button>
             )}
           </div>
-          <NativeSelect
-            aria-label="按状态筛选"
-            className="h-9 w-32 text-xs"
-            value={filterStatus}
-            onChange={e => setFilterStatus(e.target.value)}
-          >
-            {STATUS_FILTERS.map(opt => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </NativeSelect>
+          <div className="w-32 shrink-0">
+            <NativeSelect
+              aria-label="按状态筛选"
+              className="h-9 text-xs"
+              value={filterStatus}
+              onChange={e => setFilterStatus(e.target.value)}
+            >
+              {STATUS_FILTERS.map(opt => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </NativeSelect>
+          </div>
           <div className="flex items-center gap-2 px-1 text-xs">
             <Switch id="only-with-logs" checked={onlyWithLogs} onCheckedChange={setOnlyWithLogs} />
             <label htmlFor="only-with-logs" className="cursor-pointer whitespace-nowrap text-muted-foreground">
