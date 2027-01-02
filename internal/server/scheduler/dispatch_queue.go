@@ -181,30 +181,114 @@ func (s *Scheduler) scheduleAutoRetryIfEligible(ctx context.Context, failed *sto
 	}
 }
 
+// EnqueueManualExecution persists a pending manual execution row so batch runs
+// return immediately while slow preparation (such as Hive MAX-value probes) and
+// worker capacity queuing execute asynchronously in the background.
+// Returns (nil, false, nil) when an identical pending manual run already exists.
+func (s *Scheduler) EnqueueManualExecution(
+	ctx context.Context,
+	col *store.Collection,
+	bizDate string,
+) (*store.Execution, bool, error) {
+	if col == nil {
+		return nil, false, errors.New("collection is required")
+	}
+	if col.RetiredAt > 0 {
+		return nil, false, fmt.Errorf("collection %s is retired; restore it before running", col.ID)
+	}
+
+	src, err := s.store.GetDataSource(ctx, col.SourceID)
+	if err != nil {
+		return nil, false, fmt.Errorf("load source datasource %s: %w", col.SourceID, err)
+	}
+	if !src.Enabled {
+		return nil, false, fmt.Errorf("source datasource %s is disabled", src.Name)
+	}
+	if strings.TrimSpace(col.TargetID) != "" {
+		dst, err := s.store.GetDataSource(ctx, col.TargetID)
+		if err != nil {
+			return nil, false, fmt.Errorf("load target datasource %s: %w", col.TargetID, err)
+		}
+		if !dst.Enabled {
+			return nil, false, fmt.Errorf("target datasource %s is disabled", dst.Name)
+		}
+	}
+
+	targetBizDate := strings.TrimSpace(bizDate)
+	if targetBizDate == "" {
+		cal := strings.TrimSpace(col.Calendar)
+		if cal == "" {
+			cal = src.Calendar
+		}
+		targetBizDate = s.calendar.ContextForTable(ctx, NormalizeCalendar(cal), time.Now()).Effective
+	}
+
+	exists, err := s.store.HasPendingExecution(ctx, col.ID, targetBizDate, store.TriggerManual)
+	if err != nil {
+		return nil, false, err
+	}
+	if exists {
+		return nil, false, nil
+	}
+
+	now := time.Now().UnixMilli()
+	ex := &store.Execution{
+		ID:           "exec-" + newID(),
+		JobID:        col.ID,
+		JobName:      col.Name,
+		CollectionID: col.ID,
+		TriggerType:  store.TriggerManual,
+		BizDate:      targetBizDate,
+		Status:       workerproto.StatusPending,
+		CreatedAt:    now,
+	}
+	if err := s.store.CreateExecution(ctx, ex); err != nil {
+		return nil, false, fmt.Errorf("enqueue pending manual execution: %w", err)
+	}
+	s.updateCollectionRunState(ctx, col.ID, store.TriggerManual, ex.Status, ex.ID, targetBizDate, now)
+	s.publish(ex.ID, StreamEvent{Type: "status", Execution: ex})
+	return ex, true, nil
+}
+
+// KickPendingExecutions triggers background dispatch of pending executions
+// detached from any HTTP request context.
+func (s *Scheduler) KickPendingExecutions() {
+	go s.ProcessPendingExecutions(context.Background())
+}
+
 // ProcessPendingExecutions dispatches due pending executions (queued due to
-// worker/source capacity contention or scheduled auto-retry backoff).
+// worker/source capacity contention, manual batch submission, or scheduled
+// auto-retry backoff).
 func (s *Scheduler) ProcessPendingExecutions(ctx context.Context) int {
 	s.pendingMu.Lock()
 	defer s.pendingMu.Unlock()
 
-	nowMs := time.Now().UnixMilli()
-	pending, err := s.store.ListPendingExecutions(ctx, nowMs, 50)
-	if err != nil || len(pending) == 0 {
-		return 0
-	}
-
 	dispatched := 0
-	for i := range pending {
-		ex := pending[i]
-		ok, err := s.tryDispatchPending(ctx, &ex)
-		if err != nil {
-			if s.logger != nil {
-				s.logger.Printf("WARN: pending dispatch exec=%s collection=%s: %v", ex.ID, ex.CollectionID, err)
-			}
-			continue
+	for {
+		nowMs := time.Now().UnixMilli()
+		pending, err := s.store.ListPendingExecutions(ctx, nowMs, 50)
+		if err != nil || len(pending) == 0 {
+			break
 		}
-		if ok {
-			dispatched++
+
+		progressed := 0
+		for i := range pending {
+			ex := pending[i]
+			ok, err := s.tryDispatchPending(ctx, &ex)
+			if err != nil {
+				if s.logger != nil {
+					s.logger.Printf("WARN: pending dispatch exec=%s collection=%s: %v", ex.ID, ex.CollectionID, err)
+				}
+			}
+			if ok {
+				dispatched++
+			}
+			if ex.Status != workerproto.StatusPending {
+				progressed++
+			}
+		}
+		if len(pending) < 50 || progressed == 0 {
+			break
 		}
 	}
 	return dispatched
@@ -322,6 +406,7 @@ func (s *Scheduler) tryDispatchPending(ctx context.Context, ex *store.Execution)
 		ex.FinishedAt = time.Now().UnixMilli()
 		_ = s.store.UpdateExecution(ctx, ex)
 		s.updateCollectionRunState(ctx, col.ID, ex.TriggerType, ex.Status, ex.ID, bizDate, ex.FinishedAt)
+		s.notifyOutcome(ex)
 		s.publish(ex.ID, StreamEvent{Type: "status", Execution: ex})
 		return false, err
 	}
@@ -344,11 +429,24 @@ func (s *Scheduler) tryDispatchPending(ctx context.Context, ex *store.Execution)
 	}); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			// Execution was cancelled or promoted concurrently.
+			ex.Status = workerproto.StatusCancelled
 			return false, nil
 		}
 		if isRetryableDispatchError(err) {
 			s.updatePendingWaitReason(ctx, ex, fmt.Sprintf("waiting for dispatch: %v", err))
 			return false, nil
+		}
+		// Failed before PromotePendingExecution (e.g. snapshot redaction error):
+		// mark terminal so the row does not stay stuck in pending forever.
+		if ex.Status == workerproto.StatusPending {
+			ex.Status = workerproto.StatusFailed
+			ex.NextAttemptAt = 0
+			ex.ErrorMessage = truncateReason(err.Error())
+			ex.FinishedAt = time.Now().UnixMilli()
+			_ = s.store.UpdateExecution(ctx, ex)
+			s.updateCollectionRunState(ctx, col.ID, ex.TriggerType, ex.Status, ex.ID, bizDate, ex.FinishedAt)
+			s.notifyOutcome(ex)
+			s.publish(ex.ID, StreamEvent{Type: "status", Execution: ex})
 		}
 		return false, err
 	}

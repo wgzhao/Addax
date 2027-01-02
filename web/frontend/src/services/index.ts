@@ -203,7 +203,11 @@ export const collectionService = {
       )
     ).mappings || [],
   run: (id: string, bizDate?: string) =>
-    api.post<Execution>(`/collections/${encodeURIComponent(id)}/run`, { bizDate: bizDate || '' }),
+    api.post<Execution>(
+      `/collections/${encodeURIComponent(id)}/run`,
+      { bizDate: bizDate || '' },
+      { timeoutMs: 60000 }
+    ),
   executions: async (id: string, limit = 50) =>
     (await api.get<{ executions?: Execution[] }>(`/collections/${encodeURIComponent(id)}/executions`, { limit }))
       .executions || [],

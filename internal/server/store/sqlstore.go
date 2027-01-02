@@ -1572,17 +1572,21 @@ func (s *sqlStore) ListPendingExecutions(ctx context.Context, nowMs int64, limit
 	return out, rows.Err()
 }
 
-func (s *sqlStore) HasPendingScheduledExecution(ctx context.Context, collectionID, bizDate string) (bool, error) {
+func (s *sqlStore) HasPendingExecution(ctx context.Context, collectionID, bizDate, triggerType string) (bool, error) {
 	var count int
 	err := s.queryRow(ctx, `
 		SELECT COUNT(*)
 		FROM executions
 		WHERE collection_id = ? AND biz_date = ? AND trigger_type = ? AND status = 'pending'
-	`, collectionID, bizDate, TriggerSchedule).Scan(&count)
+	`, collectionID, bizDate, triggerType).Scan(&count)
 	if err != nil {
 		return false, err
 	}
 	return count > 0, nil
+}
+
+func (s *sqlStore) HasPendingScheduledExecution(ctx context.Context, collectionID, bizDate string) (bool, error) {
+	return s.HasPendingExecution(ctx, collectionID, bizDate, TriggerSchedule)
 }
 
 func (s *sqlStore) CreateExecution(ctx context.Context, ex *Execution) error {

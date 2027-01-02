@@ -320,3 +320,102 @@ func TestManualAndCancelledRunsDoNotAutoRetry(t *testing.T) {
 		t.Fatalf("expected retry_count unchanged (%d), got %d", store.DefaultMaxRetries, afterCol.RetryCount)
 	}
 }
+
+func TestEnqueueManualExecutionDedupAndFailureTransitions(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "manual-queue.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	outcomeCh := make(chan store.Execution, 2)
+	sched := New(st, "", log.New(io.Discard, "", 0))
+	defer sched.Close()
+	sched.SetOutcomeHook(func(_ context.Context, ex *store.Execution) {
+		outcomeCh <- *ex
+	})
+
+	col := seedScheduledCollection(t, st, "col-m1", "03:00", 0)
+	curBizDate := sched.currentCollectionBizDate(ctx, col.ID)
+
+	// No workers connected: manual enqueue still succeeds immediately as pending ('W').
+	ex, created, err := sched.EnqueueManualExecution(ctx, col, "")
+	if err != nil || !created || ex == nil {
+		t.Fatalf("EnqueueManualExecution: ex=%v created=%v err=%v", ex, created, err)
+	}
+	if ex.Status != workerproto.StatusPending || ex.TriggerType != store.TriggerManual || ex.BizDate != curBizDate {
+		t.Fatalf("unexpected enqueued execution: %#v (want bizDate=%s)", ex, curBizDate)
+	}
+	afterCol, _ := st.GetCollection(ctx, col.ID)
+	if afterCol.CollectionStatus != store.CollectionStatusWaiting || afterCol.LastExecID != ex.ID {
+		t.Fatalf("expected collection status W and lastExecId=%s, got status=%s lastExecId=%s",
+			ex.ID, afterCol.CollectionStatus, afterCol.LastExecID)
+	}
+
+	// Duplicate manual enqueue for the same (collection, bizDate) is skipped.
+	if dup, created, err := sched.EnqueueManualExecution(ctx, col, curBizDate); err != nil || created || dup != nil {
+		t.Fatalf("expected duplicate manual enqueue skipped, got dup=%v created=%v err=%v", dup, created, err)
+	}
+
+	// Cancelled caller context must not prevent collection run-state updates.
+	cancelledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	sched.updateCollectionRunState(cancelledCtx, col.ID, store.TriggerManual, workerproto.StatusFailed, "exec-cancel-ctx", curBizDate, time.Now().UnixMilli())
+	afterCol, _ = st.GetCollection(ctx, col.ID)
+	if afterCol.CollectionStatus != store.CollectionStatusFailed || afterCol.LastExecID != "exec-cancel-ctx" {
+		t.Fatalf("expected collection transitioned to E despite cancelled ctx, got status=%s lastExecId=%s",
+			afterCol.CollectionStatus, afterCol.LastExecID)
+	}
+
+	// Verify dispatch send failure marks both execution=failed and collection=E
+	// and fires the outcome hook even when the caller context is canceled.
+	col2 := seedScheduledCollection(t, st, "col-m2", "03:00", 0)
+	_, cleanup := connectMockWorker(t, sched, "w-dead", 2)
+	sched.mu.RLock()
+	closedConn := sched.workers["w-dead"].conn
+	sched.mu.RUnlock()
+	cleanup()
+	// Wait briefly for disconnect cleanup, then re-register the already-closed
+	// conn directly (no reader goroutine) so selectWorker deterministically
+	// picks it and sendEnvelope fails.
+	time.Sleep(20 * time.Millisecond)
+	sched.mu.Lock()
+	sched.workers["w-closed"] = &workerConn{
+		info: WorkerInfo{WorkerID: "w-closed", MaxSlots: 2},
+		conn: closedConn,
+	}
+	sched.mu.Unlock()
+	defer func() {
+		sched.mu.Lock()
+		delete(sched.workers, "w-closed")
+		sched.mu.Unlock()
+	}()
+
+	_, err = sched.dispatchExecution(ctx, dispatchSpec{
+		JobID:        col2.ID,
+		JobName:      col2.Name,
+		CollectionID: col2.ID,
+		SourceID:     col2.SourceID,
+		TriggerType:  store.TriggerManual,
+		BizDate:      curBizDate,
+		JobConfig:    json.RawMessage(`{"job":{"content":[{"reader":{"name":"mysqlreader"},"writer":{"name":"streamwriter"}}]}}`),
+	})
+	if err == nil || !strings.Contains(err.Error(), "dispatch execution:") {
+		t.Fatalf("expected sendEnvelope dispatch failure, got err=%v", err)
+	}
+
+	afterCol2, _ := st.GetCollection(ctx, col2.ID)
+	if afterCol2.CollectionStatus != store.CollectionStatusFailed || afterCol2.LastStatus != workerproto.StatusFailed {
+		t.Fatalf("expected col2 transitioned to E on dispatch send failure, got status=%s lastStatus=%s",
+			afterCol2.CollectionStatus, afterCol2.LastStatus)
+	}
+	select {
+	case ev := <-outcomeCh:
+		if ev.CollectionID != col2.ID || ev.Status != workerproto.StatusFailed {
+			t.Fatalf("unexpected outcome hook event: %#v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected outcome hook to fire on dispatch send failure")
+	}
+}

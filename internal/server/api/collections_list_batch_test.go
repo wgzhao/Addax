@@ -374,3 +374,83 @@ func TestCollectionListServerPagination(t *testing.T) {
 		t.Fatalf("expected pageSize clamped to 500, got %d err=%v", clamped.PageSize, err)
 	}
 }
+
+func TestBatchRunAsyncEnqueueDedupAndAuth(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "batch-run.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	sched := scheduler.New(st, "", nil)
+	defer sched.Close()
+	srv := NewServer(st, sched, Options{Version: "test", AuthEnabled: true, JWTSecret: "test-secret-key"})
+
+	pwHash, _ := HashPassword("secret123!")
+	_ = st.CreateUser(ctx, &store.User{ID: "u-op", Username: "op", PasswordHash: pwHash, Role: store.RoleUser, Enabled: true, CreatedAt: 1, UpdatedAt: 1})
+	_ = st.ReplaceSourceGrants(ctx, "u-op", []string{"src-a", "src-disabled"}, "admin", 1)
+	token, _, err := srv.jwt.Sign("u-op", "op", store.RoleUser)
+	if err != nil {
+		t.Fatalf("sign token: %v", err)
+	}
+
+	_ = st.CreateDataSource(ctx, &store.DataSource{ID: "src-a", Name: "src-a", Plugin: "mysqlreader", Kind: "reader", Config: json.RawMessage(`{}`), Enabled: true, CreatedAt: 1, UpdatedAt: 1})
+	_ = st.CreateDataSource(ctx, &store.DataSource{ID: "src-disabled", Name: "src-disabled", Plugin: "mysqlreader", Kind: "reader", Config: json.RawMessage(`{}`), Enabled: false, CreatedAt: 1, UpdatedAt: 1})
+	_ = st.CreateDataSource(ctx, &store.DataSource{ID: "src-b", Name: "src-b", Plugin: "mysqlreader", Kind: "reader", Config: json.RawMessage(`{}`), Enabled: true, CreatedAt: 1, UpdatedAt: 1})
+
+	_ = st.CreateCollection(ctx, &store.Collection{ID: "c1", Name: "c1", SourceID: "src-a", SourceTable: "t1", TargetTable: "t1", CollectionStatus: "N", CreatedAt: 1, UpdatedAt: 1})
+	_ = st.CreateCollection(ctx, &store.Collection{ID: "c-ret", Name: "c-ret", SourceID: "src-a", SourceTable: "t2", TargetTable: "t2", CollectionStatus: "N", RetiredAt: 10, CreatedAt: 1, UpdatedAt: 1})
+	_ = st.CreateCollection(ctx, &store.Collection{ID: "c-dis", Name: "c-dis", SourceID: "src-disabled", SourceTable: "t3", TargetTable: "t3", CollectionStatus: "N", CreatedAt: 1, UpdatedAt: 1})
+	_ = st.CreateCollection(ctx, &store.Collection{ID: "c-unauth", Name: "c-unauth", SourceID: "src-b", SourceTable: "t4", TargetTable: "t4", CollectionStatus: "N", CreatedAt: 1, UpdatedAt: 1})
+
+	// Mixing unauthorized source must return 403 and enqueue nothing.
+	rec := doJSONReq(t, srv, "POST", "/api/v1/collections/batch-run", token, map[string]any{
+		"collectionIds": []string{"c1", "c-unauth"},
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on unauthorized batch-run, got %d %s", rec.Code, rec.Body.String())
+	}
+	if pending, _ := st.ListPendingExecutions(ctx, time.Now().UnixMilli(), 10); len(pending) != 0 {
+		t.Fatalf("expected 0 pending executions after 403, got %d", len(pending))
+	}
+
+	// Valid batch returns 202 immediately with pending execution IDs even with no worker connected.
+	rec = doJSONReq(t, srv, "POST", "/api/v1/collections/batch-run", token, map[string]any{
+		"collectionIds": []string{"c1", "c-ret", "c-dis", "missing-id"},
+	})
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted, got %d %s", rec.Code, rec.Body.String())
+	}
+	var res struct {
+		Total     int                `json:"total"`
+		Submitted int                `json:"submitted"`
+		Skipped   int                `json:"skipped"`
+		Failed    int                `json:"failed"`
+		Items     []batchItemOutcome `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if res.Total != 4 || res.Submitted != 1 || res.Skipped != 2 || res.Failed != 1 {
+		t.Fatalf("unexpected batch-run counts: %+v", res)
+	}
+	c1, _ := st.GetCollection(ctx, "c1")
+	if c1.CollectionStatus != store.CollectionStatusWaiting || c1.LastStatus != "pending" {
+		t.Fatalf("expected c1 status=W lastStatus=pending, got status=%s lastStatus=%s", c1.CollectionStatus, c1.LastStatus)
+	}
+
+	// Submitting c1 again while still pending skips duplicate enqueue.
+	rec = doJSONReq(t, srv, "POST", "/api/v1/collections/batch-run", token, map[string]any{
+		"collectionIds": []string{"c1"},
+	})
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 on duplicate batch-run, got %d %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("decode dup response: %v", err)
+	}
+	if res.Submitted != 0 || res.Skipped != 1 {
+		t.Fatalf("expected duplicate pending submission skipped, got %+v", res)
+	}
+}
