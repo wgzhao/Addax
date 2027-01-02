@@ -95,6 +95,16 @@ export function calendarLabel(calendar?: string | null): string {
   }
 }
 
+export function triggerTypeLabel(triggerType?: string | null): string {
+  switch ((triggerType || '').toLowerCase()) {
+    case 'schedule': return '定时';
+    case 'manual': return '手动';
+    case 'fillback': return '补数';
+    case 'rerun': return '重跑';
+    default: return triggerType || '-';
+  }
+}
+
 export function labelsToList(labels?: Record<string, string> | null): string[] {
   if (!labels) return [];
   return Object.entries(labels).map(([k, v]) => `${k}=${v}`);
