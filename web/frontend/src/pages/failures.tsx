@@ -145,6 +145,12 @@ export function FailuresPage() {
           <div className="flex flex-wrap gap-1">
             <Badge variant="outline" className="font-mono text-[11px]">{row.original.stage}</Badge>
             <Badge variant="destructive" className="font-mono text-[11px]">{row.original.category}</Badge>
+            {row.original.exitCode ? (
+              <Badge variant="secondary" className="font-mono text-[11px]">
+                {row.original.exitCode}
+                {row.original.exitCodeName ? ` ${row.original.exitCodeName}` : ''}
+              </Badge>
+            ) : null}
           </div>
         ),
       },
@@ -377,6 +383,12 @@ export function FailuresPage() {
             <div className="flex flex-wrap items-center gap-2">
               <Badge variant="outline" className="font-mono">{selected?.stage}</Badge>
               <Badge variant="destructive" className="font-mono">{selected?.category}</Badge>
+              {selected?.exitCode ? (
+                <Badge variant="secondary" className="font-mono">
+                  exit {selected.exitCode}
+                  {selected.exitCodeName ? ` (${selected.exitCodeName})` : ''}
+                </Badge>
+              ) : null}
               <span className="font-mono text-muted-foreground">{selected?.fingerprint}</span>
             </div>
             <div className="grid gap-2 rounded-md border border-border bg-muted/40 p-3 sm:grid-cols-2">

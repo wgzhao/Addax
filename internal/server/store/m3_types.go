@@ -88,6 +88,8 @@ type FailureFact struct {
 	BizDate        string `json:"bizDate,omitempty"`
 	Stage          string `json:"stage"`
 	Category       string `json:"category"`
+	ExitCode       int    `json:"exitCode,omitempty"`
+	ExitCodeName   string `json:"exitCodeName,omitempty"`
 	Fingerprint    string `json:"fingerprint"`
 	Summary        string `json:"summary"`
 	Detail         string `json:"detail,omitempty"`

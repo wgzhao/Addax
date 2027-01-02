@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wgzhao/addax/internal/exitcode"
 	"github.com/wgzhao/addax/internal/server/store"
 	"github.com/wgzhao/addax/internal/workerproto"
 )
@@ -132,6 +133,13 @@ func (s *Scheduler) enqueueScheduledPending(
 // executions never trigger automatic retries.
 func (s *Scheduler) scheduleAutoRetryIfEligible(ctx context.Context, failed *store.Execution) {
 	if failed == nil || failed.CollectionID == "" || failed.TriggerType != store.TriggerSchedule {
+		return
+	}
+	if exitcode.IsNonRetryable(failed.ExitCode) {
+		if s.logger != nil {
+			s.logger.Printf("INFO: auto-retry skipped for non-retryable exitCode=%d (%s) execution=%s collection=%s",
+				failed.ExitCode, exitcode.Name(failed.ExitCode), failed.ID, failed.CollectionID)
+		}
 		return
 	}
 	col, err := s.store.GetCollection(ctx, failed.CollectionID)

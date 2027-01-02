@@ -123,6 +123,7 @@ func (eng *AlertEngine) RecordExecutionOutcome(ctx context.Context, ex *store.Ex
 			BizDate:        ex.BizDate,
 			Stage:          cf.Stage,
 			Category:       cf.Category,
+			ExitCode:       ex.ExitCode,
 			Fingerprint:    cf.Fingerprint,
 			Summary:        cf.Summary,
 			Detail:         cf.Detail,

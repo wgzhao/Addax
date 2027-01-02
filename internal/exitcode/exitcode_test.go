@@ -55,3 +55,23 @@ func TestSignalExitCode(t *testing.T) {
 		t.Fatalf("expected 0, got %d", got)
 	}
 }
+
+func TestIsNonRetryable(t *testing.T) {
+	nonRetry := []int{
+		CLIUsage, ConfigError, PluginNotFound, SecretError,
+		AuthFailed, SourceSchemaError, TargetSchemaError,
+		DataError, CheckpointError, SystemResource,
+		InterruptedSIGINT, InterruptedSIGTERM,
+	}
+	for _, code := range nonRetry {
+		if !IsNonRetryable(code) {
+			t.Fatalf("expected exit code %d (%s) to be non-retryable", code, Name(code))
+		}
+	}
+	retry := []int{OK, GeneralError, NetworkError, Timeout, PartitionError, ExecutionError, ExternalProcError, 137}
+	for _, code := range retry {
+		if IsNonRetryable(code) {
+			t.Fatalf("expected exit code %d (%s) not to be marked non-retryable", code, Name(code))
+		}
+	}
+}

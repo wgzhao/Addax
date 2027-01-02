@@ -119,6 +119,30 @@ func Name(code int) string {
 	}
 }
 
+// IsNonRetryable reports whether an exit code denotes a deterministic failure
+// that should not trigger automatic retries (config, auth, schema, data,
+// resource, or explicit signal interruption). Legacy/unknown codes (0, 1, etc.)
+// return false so callers preserve backward-compatible retry behavior.
+func IsNonRetryable(code int) bool {
+	switch code {
+	case CLIUsage,
+		ConfigError,
+		PluginNotFound,
+		SecretError,
+		AuthFailed,
+		SourceSchemaError,
+		TargetSchemaError,
+		DataError,
+		CheckpointError,
+		SystemResource,
+		InterruptedSIGINT,
+		InterruptedSIGTERM:
+		return true
+	default:
+		return false
+	}
+}
+
 // Classify maps an error to a deterministic exit code.
 // Explicit CodedError wrappers win first; otherwise concrete cause codes
 // (auth, timeout, network, data, resource, external process) take precedence
