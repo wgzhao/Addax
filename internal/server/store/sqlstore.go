@@ -1607,6 +1607,38 @@ func (s *sqlStore) ListExecutionsByCollection(ctx context.Context, collectionID 
 	return out, rows.Err()
 }
 
+// ListExecutionsByCollectionsAndBizDate returns execution summaries matching
+// the given collection IDs and biz_date, ordered newest first.
+func (s *sqlStore) ListExecutionsByCollectionsAndBizDate(ctx context.Context, collectionIDs []string, bizDate string) ([]Execution, error) {
+	if len(collectionIDs) == 0 || strings.TrimSpace(bizDate) == "" {
+		return []Execution{}, nil
+	}
+	placeholders := make([]string, len(collectionIDs))
+	args := make([]any, 0, len(collectionIDs)+1)
+	for i, id := range collectionIDs {
+		placeholders[i] = "?"
+		args = append(args, id)
+	}
+	args = append(args, bizDate)
+	query := `SELECT ` + executionListSelectCols + ` FROM executions WHERE collection_id IN (` +
+		strings.Join(placeholders, ",") + `) AND biz_date = ? ORDER BY created_at DESC, id DESC`
+	rows, err := s.query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []Execution{}
+	for rows.Next() {
+		ex, err := scanExecutionSummary(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *ex)
+	}
+	return out, rows.Err()
+}
+
 // ListExecutionsByCollectionPage returns one 0-based page of execution summaries
 // for collectionID ordered deterministically by (created_at DESC, id DESC),
 // together with the total execution count for that collection.
