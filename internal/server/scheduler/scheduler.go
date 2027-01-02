@@ -567,6 +567,7 @@ func (s *Scheduler) TriggerCollection(
 	partitions, _ := s.store.ListPartitionBindings(ctx, col.ID)
 
 	renderOpts := s.LookupIncrementalRenderOptions(ctx, col, dst, mappings, partitions, triggerType, bizDate, extraVars)
+	renderOpts.Templates = s.LoadJobTemplates(ctx)
 	jobCfg, defSnap, err := RenderCollectionJobWithOptions(col, src, dst, mappings, partitions, triggerType, rdc, s.calendar.NowInLocation(ctx, now), extraVars, renderOpts)
 	if err != nil {
 		return nil, err

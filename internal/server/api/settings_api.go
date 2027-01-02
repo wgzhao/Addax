@@ -665,7 +665,7 @@ func (s *Server) validateTemplateContract(ctx context.Context, dictCode int, key
 		return fmt.Errorf("template %s placeholder contract mismatch (missing=%v, extra=%v)", key, missing, extra)
 	}
 
-	masked := maskTemplatePlaceholders(value)
+	masked := scheduler.MaskTemplatePlaceholders(value)
 	var js any
 	if err := json.Unmarshal([]byte(masked), &js); err != nil {
 		return fmt.Errorf("template %s is not valid JSON: %w", key, err)
@@ -681,46 +681,6 @@ func extractPlaceholders(tmpl string) map[string]bool {
 		}
 	}
 	return out
-}
-
-func maskTemplatePlaceholders(text string) string {
-	var out strings.Builder
-	inString := false
-	slot := 0
-	for i := 0; i < len(text); {
-		c := text[i]
-		if inString {
-			if c == '\\' && i+1 < len(text) {
-				out.WriteByte(c)
-				out.WriteByte(text[i+1])
-				i += 2
-				continue
-			}
-			if c == '"' {
-				inString = false
-			}
-			out.WriteByte(c)
-			i++
-			continue
-		}
-		if c == '"' {
-			inString = true
-			out.WriteByte(c)
-			i++
-			continue
-		}
-		if c == '$' && i+1 < len(text) && text[i+1] == '{' {
-			if end := strings.IndexByte(text[i+2:], '}'); end >= 0 {
-				fmt.Fprintf(&out, `"__ADDAX_SLOT_%d__"`, slot)
-				slot++
-				i += 2 + end + 1
-				continue
-			}
-		}
-		out.WriteByte(c)
-		i++
-	}
-	return out.String()
 }
 
 // --- Calendar Endpoints ---

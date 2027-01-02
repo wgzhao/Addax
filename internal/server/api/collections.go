@@ -818,6 +818,7 @@ func (s *Server) renderCollectionJobForPreview(ctx context.Context, col *store.C
 		previewVars = map[string]string{"__refresh_max__": "true"}
 	}
 	renderOpts := s.scheduler.LookupIncrementalRenderOptions(ctx, col, dst, mappings, partitions, store.TriggerManual, resolvedDate, previewVars)
+	renderOpts.Templates = s.scheduler.LoadJobTemplates(ctx)
 	jobCfg, defSnap, err = scheduler.RenderCollectionJobWithOptions(col, src, dst, mappings, partitions, store.TriggerManual, rdc, s.scheduler.Calendar().NowInLocation(ctx, now), nil, renderOpts)
 	if err != nil {
 		return nil, nil, rdc, resolvedDate, "", err

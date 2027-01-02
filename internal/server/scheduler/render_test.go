@@ -3,6 +3,7 @@ package scheduler
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/wgzhao/addax/internal/server/store"
 )
@@ -104,5 +105,155 @@ func TestRenderCollectionJobMongoDBUsesCollectionKey(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRenderCollectionJobAppliesRdbmsWriterTemplatePreSql(t *testing.T) {
+	wR := `{
+  "name": "${name}",
+  "parameter": {
+    "username": "${username}",
+    "password": "${password}",
+    "writeMode": "insert",
+    "column": [
+      ${column}
+    ],
+    "preSql": [
+      "truncate table @table"
+    ],
+    "connection": {
+      "jdbcUrl": "${jdbcUrl}",
+      "table": [
+        "${table}"
+      ]
+    }
+  }
+}`
+	src := &store.DataSource{
+		ID:     "src-1",
+		Plugin: "mysqlreader",
+		Kind:   "reader",
+		Config: json.RawMessage(`{"username":"ro","password":"pw","connection":[{"jdbcUrl":["jdbc:mysql://src/db"]}]}`),
+	}
+	dst := &store.DataSource{
+		ID:           "dst-1",
+		Plugin:       "postgresqlwriter",
+		Kind:         "writer",
+		TargetFamily: store.TargetFamilyRDBMS,
+		Config:       json.RawMessage(`{"username":"rw","password":"pw","connection":[{"jdbcUrl":"jdbc:postgresql://dst/db"}]}`),
+	}
+	col := &store.Collection{
+		ID:           "col-1",
+		Name:         "demo.orders",
+		SourceID:     src.ID,
+		SourceSchema: "demo",
+		SourceTable:  "orders",
+		TargetID:     dst.ID,
+		TargetSchema: "public",
+		TargetTable:  "orders",
+		WriteMode:    "overwrite",
+	}
+	rdc := RunDateContext{Effective: "2026-12-30", Natural: "2026-12-30", Work: "2026-12-30", Trade: "2026-12-30"}
+	opts := RenderOptions{
+		Templates: &JobTemplates{
+			R2RJob:      store.DefaultRdbms2RdbmsJobTemplate,
+			RdbmsReader: store.DefaultRdbmsReaderTemplate,
+			RdbmsWriter: wR,
+		},
+	}
+
+	jobRaw, _, err := RenderCollectionJobWithOptions(col, src, dst, nil, nil, store.TriggerManual, rdc, time.Unix(0, 0).UTC(), nil, opts)
+	if err != nil {
+		t.Fatalf("RenderCollectionJobWithOptions: %v", err)
+	}
+	wp := parseWriterParam(t, jobRaw)
+	preSQL, ok := wp["preSql"].([]any)
+	if !ok || len(preSQL) != 1 || preSQL[0] != "truncate table @table" {
+		t.Fatalf("expected writer preSql=[truncate table @table], got %#v", wp["preSql"])
+	}
+	if wp["writeMode"] != "insert" {
+		t.Fatalf("expected writeMode=insert, got %#v", wp["writeMode"])
+	}
+	if wp["username"] != "rw" {
+		t.Fatalf("expected datasource username=rw preserved, got %#v", wp["username"])
+	}
+
+	// Verify untouched R2R seed does not inject speed.byte=-1.
+	var doc struct {
+		Job struct {
+			Setting map[string]any `json:"setting"`
+		} `json:"job"`
+	}
+	if err := json.Unmarshal(jobRaw, &doc); err != nil {
+		t.Fatalf("unmarshal job: %v", err)
+	}
+	if _, hasSpeed := doc.Job.Setting["speed"]; hasSpeed {
+		t.Fatalf("unexpected speed injected from untouched R2R template: %#v", doc.Job.Setting)
+	}
+
+	// Verify per-table WriterOverrides can explicitly clear preSql to [].
+	col.WriterOverrides = json.RawMessage(`{"preSql":[]}`)
+	jobRaw, _, err = RenderCollectionJobWithOptions(col, src, dst, nil, nil, store.TriggerManual, rdc, time.Unix(0, 0).UTC(), nil, opts)
+	if err != nil {
+		t.Fatalf("RenderCollectionJobWithOptions with override: %v", err)
+	}
+	wp = parseWriterParam(t, jobRaw)
+	preSQL, ok = wp["preSql"].([]any)
+	if !ok || len(preSQL) != 0 {
+		t.Fatalf("expected writer override preSql=[], got %#v", wp["preSql"])
+	}
+
+	// Verify wR is not applied to non-RDBMS writers (e.g. streamwriter / mongodbwriter).
+	col.WriterOverrides = nil
+	mongoDst := &store.DataSource{ID: "dst-m", Plugin: "mongodbwriter", Kind: "writer", Config: json.RawMessage(`{"address":["127.0.0.1:27017"]}`)}
+	jobRaw, _, err = RenderCollectionJobWithOptions(col, src, mongoDst, nil, nil, store.TriggerManual, rdc, time.Unix(0, 0).UTC(), nil, RenderOptions{Templates: &JobTemplates{RdbmsWriter: wR}})
+	if err != nil {
+		t.Fatalf("RenderCollectionJobWithOptions mongo: %v", err)
+	}
+	wp = parseWriterParam(t, jobRaw)
+	if _, exists := wp["preSql"]; exists {
+		t.Fatalf("wR preSql must not be applied to mongodbwriter, got %#v", wp["preSql"])
+	}
+}
+
+func TestRenderCollectionJobSkipsUntouchedHdfsTemplateAndFailsOnBadJSON(t *testing.T) {
+	src := &store.DataSource{ID: "src-1", Plugin: "mysqlreader", Kind: "reader", Config: json.RawMessage(`{"connection":[{"jdbcUrl":["jdbc:mysql://src/db"]}]}`)}
+	hdfsDst := &store.DataSource{
+		ID:           "dst-h",
+		Plugin:       "hdfswriter",
+		Kind:         "writer",
+		TargetFamily: store.TargetFamilyHDFS,
+		Config:       json.RawMessage(`{"defaultFS":"hdfs://mycluster","storageFormat":"orc","compressFormat":"snappy"}`),
+	}
+	col := &store.Collection{
+		ID:           "col-h",
+		Name:         "ods.orders",
+		SourceID:     src.ID,
+		SourceTable:  "orders",
+		TargetID:     hdfsDst.ID,
+		TargetSchema: "ods",
+		TargetTable:  "orders",
+	}
+	rdc := RunDateContext{Effective: "2026-12-30", Natural: "2026-12-30", Work: "2026-12-30", Trade: "2026-12-30"}
+
+	jobRaw, _, err := RenderCollectionJobWithOptions(col, src, hdfsDst, nil, nil, store.TriggerManual, rdc, time.Unix(0, 0).UTC(), nil, RenderOptions{
+		Templates: &JobTemplates{HdfsWriter: store.DefaultHdfsWriterTemplate},
+	})
+	if err != nil {
+		t.Fatalf("RenderCollectionJobWithOptions hdfs: %v", err)
+	}
+	wp := parseWriterParam(t, jobRaw)
+	if wp["fileName"] != "orders" {
+		t.Fatalf("untouched wH should keep fileName=orders, got %#v", wp["fileName"])
+	}
+	if _, hasSite := wp["hdfsSitePath"]; hasSite {
+		t.Fatalf("untouched wH should not inject hdfsSitePath, got %#v", wp["hdfsSitePath"])
+	}
+
+	rdbmsDst := &store.DataSource{ID: "dst-r", Plugin: "mysqlwriter", Kind: "writer", Config: json.RawMessage(`{"connection":[{"jdbcUrl":["jdbc:mysql://dst/db"]}]}`)}
+	if _, _, err := RenderCollectionJobWithOptions(col, src, rdbmsDst, nil, nil, store.TriggerManual, rdc, time.Unix(0, 0).UTC(), nil, RenderOptions{
+		Templates: &JobTemplates{RdbmsWriter: `{invalid json`},
+	}); err == nil {
+		t.Fatalf("expected error for malformed wR template JSON")
 	}
 }
