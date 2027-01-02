@@ -95,7 +95,7 @@ export function FillbackDialog({
         </DialogHeader>
         <DialogBody className="space-y-4">
           <Alert variant="info">
-            对选中的采集表在指定日期范围内逐日重新采集，使用补数日期作为业务日期。退役或无分区的表按后端策略跳过。
+            对选中的采集表在指定日期范围内逐日重新采集，使用补数日期作为业务日期。已下线或无分区的表按后端策略跳过。
           </Alert>
 
           <div className="grid gap-4 sm:grid-cols-2">

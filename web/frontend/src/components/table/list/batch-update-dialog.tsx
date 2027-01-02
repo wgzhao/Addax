@@ -85,7 +85,7 @@ export function BatchUpdateDialog({
         </DialogHeader>
         <DialogBody className="space-y-4">
           <Alert variant="info">
-            勾选需要覆盖的字段，提交后会批量应用于选中的非退役采集表；停采与恢复请使用列表上的暂停/恢复操作。
+            勾选需要覆盖的字段，提交后会批量应用于选中的未下线采集表；停采与恢复请使用列表上的暂停/恢复操作。
           </Alert>
 
           <div className="grid gap-4 sm:grid-cols-2">

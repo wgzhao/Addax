@@ -450,16 +450,16 @@ export function TableListPage() {
     try {
       if (retireTargets.length === 1) {
         await collectionService.retire(retireTargets[0].id);
-        toast.info(`已退役「${retireTargets[0].name}」`);
+        toast.info(`已下线「${retireTargets[0].name}」`);
       } else {
         const res = await collectionService.batchRetire(retireTargets.map(c => c.id));
-        toast.info(`已批量退役 ${res.updated} 条${res.skipped > 0 ? `（跳过 ${res.skipped} 条）` : ''}`);
+        toast.info(`已批量下线 ${res.updated} 条${res.skipped > 0 ? `（跳过 ${res.skipped} 条）` : ''}`);
         setRowSelection({});
       }
       setRetireTargets(null);
       invalidate();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '退役失败');
+      toast.error(err instanceof Error ? err.message : '下线失败');
     } finally {
       setRetireBusy(false);
     }
@@ -564,8 +564,8 @@ export function TableListPage() {
       writeMode: r.writeMode || 'overwrite',
       schemaMode: r.schemaMode || 'MANAGED',
       filter: r.filter || '',
-      status: r.retiredAt ? '已退役' : r.paused ? '已停采' : STATUS_SHORT_LABELS[r.collectionStatus || 'N'] || r.collectionStatus || 'N',
-      lifecycle: r.retiredAt ? '已退役' : '使用中',
+      status: r.retiredAt ? '已下线' : r.paused ? '已停采' : STATUS_SHORT_LABELS[r.collectionStatus || 'N'] || r.collectionStatus || 'N',
+      lifecycle: r.retiredAt ? '已下线' : '使用中',
       sourceEnabled: r.sourceEnabled ? '已启用' : '已停用',
       durationSec: r.lastDurationSec ?? '',
       lastFinishedAt: formatTimestamp(r.lastFinishedAt || r.lastRunAt),
@@ -638,7 +638,7 @@ export function TableListPage() {
               </Link>
               {c.retiredAt ? (
                 <Badge variant="secondary" className="text-[10px]">
-                  已退役{c.retiredBy ? ` · ${c.retiredBy}` : ''}
+                  已下线{c.retiredBy ? ` · ${c.retiredBy}` : ''}
                 </Badge>
               ) : !c.sourceEnabled ? (
                 <Badge variant="warning" className="text-[10px]" title="采集源停用仅影响自动调度，仍可查看和手动执行">
@@ -864,8 +864,8 @@ export function TableListPage() {
                 <Button
                   variant="ghost"
                   size="icon"
-                  title="退役此采集表"
-                  aria-label={`退役 ${c.name}`}
+                  title="下线此采集表"
+                  aria-label={`下线 ${c.name}`}
                   onClick={() => setRetireTargets([c])}
                 >
                   <ArchiveX className="text-destructive" />
@@ -902,7 +902,7 @@ export function TableListPage() {
         {chips.length > 0
           ? '没有匹配的采集表'
           : filters.scope === 'retired'
-            ? '暂无已退役采集表'
+            ? '暂无已下线采集表'
             : filters.scope === 'paused'
               ? '暂无暂停中的采集表'
               : '暂无采集表'}
@@ -911,7 +911,7 @@ export function TableListPage() {
         {chips.length > 0
           ? '当前筛选条件下没有匹配结果，可以放宽条件或清除筛选。'
           : filters.scope === 'retired'
-            ? '退役采集表会保留在当前历史入口中，统计、流水和日志不会随退役消失。'
+            ? '已下线采集表会保留在当前历史入口中，统计、流水和日志不会随下线消失。'
             : filters.scope === 'paused'
               ? '没有因表停采或采集源/目标端停用而暂停的采集定义。'
               : '当前还没有配置任何采集表。点击下方按钮新增采集表后，即可进行批量采集、调度与结构维护。'}
@@ -1258,7 +1258,7 @@ export function TableListPage() {
                       onClick={() => setRetireTargets(selectedRows)}
                     >
                       <ArchiveX />
-                      批量退役
+                      批量下线
                     </Button>
                   </>
                 )}
@@ -1370,13 +1370,13 @@ export function TableListPage() {
       <ConfirmDialog
         open={Boolean(retireTargets?.length)}
         onOpenChange={val => !val && setRetireTargets(null)}
-        title={retireTargets && retireTargets.length > 1 ? '批量退役采集路由' : '退役采集路由'}
+        title={retireTargets && retireTargets.length > 1 ? '批量下线采集路由' : '下线采集路由'}
         description={
           retireTargets && retireTargets.length > 1
-            ? `确定要退役选中的 ${retireTargets.length} 张采集表吗？退役后路由、历史统计和日志仍保留，可在「已退役」视图中恢复。`
-            : `确定要退役「${retireTargets?.[0]?.name}」(${retireTargets?.[0]?.id}) 吗？退役后路由仍保留，可在「已退役」视图中恢复。`
+            ? `确定要下线选中的 ${retireTargets.length} 张采集表吗？下线后路由、历史统计和日志仍保留，可在「已下线」视图中重新上线。`
+            : `确定要下线「${retireTargets?.[0]?.name}」(${retireTargets?.[0]?.id}) 吗？下线后路由仍保留，可在「已下线」视图中重新上线。`
         }
-        confirmText="确认退役"
+        confirmText="确认下线"
         destructive
         loading={retireBusy}
         onConfirm={handleRetireConfirm}
