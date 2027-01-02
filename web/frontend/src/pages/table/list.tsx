@@ -76,6 +76,7 @@ const HIDDEN_COLS_KEY = 'addax.table.hiddenColumns';
 const GROUP_BY_SOURCE_KEY = 'addax.table.groupBySource';
 
 const OPTIONAL_COLUMNS = [
+  { key: 'sourceName', title: '采集源' },
   { key: 'modes', title: '写模式 / DDL' },
   { key: 'filter', title: '过滤规则' },
   { key: 'duration', title: '耗时(s)' },
@@ -618,42 +619,43 @@ export function TableListPage() {
       });
     }
 
-    cols.push(
-      {
-        id: 'sourceTable',
-        header: '源表 / ID',
-        enableSorting: true,
-        cell: ({ row }) => {
-          const c = row.original;
-          const isGroupStart = groupStartIds.has(c.id);
-          return (
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <Link
-                  to={`/table/detail/${encodeURIComponent(c.id)}`}
-                  className="truncate font-mono font-medium text-primary hover:underline"
-                  title={fmtRoute(c.sourceSchema, c.sourceTable)}
-                >
-                  {fmtRoute(c.sourceSchema, c.sourceTable)}
-                </Link>
-                {c.retiredAt ? (
-                  <Badge variant="secondary" className="text-[10px]">
-                    已退役{c.retiredBy ? ` · ${c.retiredBy}` : ''}
-                  </Badge>
-                ) : !c.sourceEnabled ? (
-                  <Badge variant="warning" className="text-[10px]" title="采集源停用仅影响自动调度，仍可查看和手动执行">
-                    源已停用
-                  </Badge>
-                ) : null}
-              </div>
-              <div className={`font-mono text-xs ${isGroupStart ? 'font-semibold text-foreground' : 'text-muted-foreground'}`}>
-                {c.id}
-              </div>
+    cols.push({
+      id: 'sourceTable',
+      header: '源表 / ID',
+      enableSorting: true,
+      cell: ({ row }) => {
+        const c = row.original;
+        const isGroupStart = groupStartIds.has(c.id);
+        return (
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Link
+                to={`/table/detail/${encodeURIComponent(c.id)}`}
+                className="truncate font-mono font-medium text-primary hover:underline"
+                title={fmtRoute(c.sourceSchema, c.sourceTable)}
+              >
+                {fmtRoute(c.sourceSchema, c.sourceTable)}
+              </Link>
+              {c.retiredAt ? (
+                <Badge variant="secondary" className="text-[10px]">
+                  已退役{c.retiredBy ? ` · ${c.retiredBy}` : ''}
+                </Badge>
+              ) : !c.sourceEnabled ? (
+                <Badge variant="warning" className="text-[10px]" title="采集源停用仅影响自动调度，仍可查看和手动执行">
+                  源已停用
+                </Badge>
+              ) : null}
             </div>
-          );
-        },
+            <div className={`font-mono text-xs ${isGroupStart ? 'font-semibold text-foreground' : 'text-muted-foreground'}`}>
+              {c.id}
+            </div>
+          </div>
+        );
       },
-      {
+    });
+
+    if (!hiddenCols.includes('sourceName')) {
+      cols.push({
         id: 'sourceName',
         header: '采集源',
         enableSorting: true,
@@ -666,42 +668,43 @@ export function TableListPage() {
             </span>
           );
         },
-      },
-      {
-        id: 'targetTable',
-        header: '目标表',
-        enableSorting: true,
-        cell: ({ row }) => {
-          const c = row.original;
-          const fullTarget = fmtRoute(c.targetSchema, c.targetTable);
-          const isDefaultTarget = Boolean(c.targetId && defaultTargetIds.has(c.targetId));
-          const targetLabel = c.targetName || c.targetId || '未绑定';
-          const targetTitle = c.targetFamily ? `${targetLabel} (${c.targetFamily})` : targetLabel;
-          return (
-            <div className="min-w-0 space-y-0.5">
-              {!isDefaultTarget && (
-                <div className="truncate text-xs text-muted-foreground" title={targetTitle}>
-                  {targetLabel}
-                </div>
-              )}
-              <div
-                className="truncate font-mono text-xs"
-                title={isDefaultTarget ? `${targetTitle} · ${fullTarget}` : fullTarget}
-              >
-                {c.targetSchema ? (
-                  <>
-                    <span className="text-muted-foreground">{c.targetSchema}.</span>
-                    <span className="text-foreground">{c.targetTable}</span>
-                  </>
-                ) : (
-                  <span className="text-foreground">{c.targetTable || '-'}</span>
-                )}
+      });
+    }
+
+    cols.push({
+      id: 'targetTable',
+      header: '目标表',
+      enableSorting: true,
+      cell: ({ row }) => {
+        const c = row.original;
+        const fullTarget = fmtRoute(c.targetSchema, c.targetTable);
+        const isDefaultTarget = Boolean(c.targetId && defaultTargetIds.has(c.targetId));
+        const targetLabel = c.targetName || c.targetId || '未绑定';
+        const targetTitle = c.targetFamily ? `${targetLabel} (${c.targetFamily})` : targetLabel;
+        return (
+          <div className="min-w-0 space-y-0.5">
+            {!isDefaultTarget && (
+              <div className="truncate text-xs text-muted-foreground" title={targetTitle}>
+                {targetLabel}
               </div>
+            )}
+            <div
+              className="truncate font-mono text-xs"
+              title={isDefaultTarget ? `${targetTitle} · ${fullTarget}` : fullTarget}
+            >
+              {c.targetSchema ? (
+                <>
+                  <span className="text-muted-foreground">{c.targetSchema}.</span>
+                  <span className="text-foreground">{c.targetTable}</span>
+                </>
+              ) : (
+                <span className="text-foreground">{c.targetTable || '-'}</span>
+              )}
             </div>
-          );
-        },
-      }
-    );
+          </div>
+        );
+      },
+    });
 
     if (!hiddenCols.includes('modes')) {
       cols.push({
