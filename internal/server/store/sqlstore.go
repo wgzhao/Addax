@@ -839,7 +839,11 @@ func buildCollectionWhere(filter CollectionFilter) (string, []any) {
 	}
 	if q := strings.ToLower(strings.TrimSpace(filter.Query)); q != "" {
 		like := "%" + escapeLikePattern(q) + "%"
-		conds = append(conds, `(LOWER(c.id) LIKE ? ESCAPE '\' OR LOWER(c.name) LIKE ? ESCAPE '\' OR LOWER(c.description) LIKE ? ESCAPE '\' OR LOWER(c.source_table) LIKE ? ESCAPE '\' OR LOWER(c.target_table) LIKE ? ESCAPE '\' OR LOWER(c.source_schema) LIKE ? ESCAPE '\' OR LOWER(c.target_schema) LIKE ? ESCAPE '\' OR LOWER(COALESCE(src.name, '')) LIKE ? ESCAPE '\' OR LOWER(COALESCE(dst.name, '')) LIKE ? ESCAPE '\')`)
+		// Match addax-admin's filterColumn semantics using portable SQL: qualify
+		// schema.table so queries like "ods.orders" match, omit the dot when a
+		// schema is empty, and check partition_bindings via EXISTS to avoid
+		// multiplying rows in list/count queries.
+		conds = append(conds, `(LOWER(c.id) LIKE ? ESCAPE '\' OR LOWER(c.name) LIKE ? ESCAPE '\' OR LOWER(c.description) LIKE ? ESCAPE '\' OR LOWER(CASE WHEN c.source_schema <> '' THEN c.source_schema || '.' || c.source_table ELSE c.source_table END) LIKE ? ESCAPE '\' OR LOWER(CASE WHEN c.target_schema <> '' THEN c.target_schema || '.' || c.target_table ELSE c.target_table END) LIKE ? ESCAPE '\' OR LOWER(COALESCE(src.name, '')) LIKE ? ESCAPE '\' OR LOWER(COALESCE(dst.name, '')) LIKE ? ESCAPE '\' OR LOWER(c.target_id) LIKE ? ESCAPE '\' OR EXISTS (SELECT 1 FROM partition_bindings pb WHERE pb.collection_id = c.id AND LOWER(pb.partition_name) LIKE ? ESCAPE '\'))`)
 		args = append(args, like, like, like, like, like, like, like, like, like)
 	}
 
