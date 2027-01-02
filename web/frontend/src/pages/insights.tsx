@@ -14,6 +14,7 @@ import {
   Undo2,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { InfoHint } from '@/components/common/info-hint';
 import { PageHeader } from '@/components/common/page-header';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -281,11 +282,23 @@ export function InsightsPage() {
         title="数据洞察"
         subtitle={
           data
-            ? `业务日窗口 ${data.from} ~ ${data.to}（共 ${data.days} 天）· 监控有效表 ${summary?.monitoredTables ?? 0} 张 · 默认阈值：低 ${thresholds?.lowChangeRatePct ?? 2}% / 高 ${thresholds?.highChangeRatePct ?? 40}% / 耗时 ${thresholds?.timeChangeRatePct ?? 40}% / 最少 ${thresholds?.minDays ?? 2} 天`
-            : '基于成功执行记录检测缺采、空采、静态无变化、行数波动与耗时异常。'
+            ? `业务日窗口 ${data.from} ~ ${data.to}（${data.days} 天）· 有效表 ${summary?.monitoredTables ?? 0} 张`
+            : undefined
         }
         actions={
           <div className="flex items-center gap-2">
+            <InfoHint
+              title="检测规则与默认阈值"
+              helpTo="/help?chapter=operations/01-monitoring"
+              align="end"
+            >
+              <p>基于成功执行记录检测缺采、空采、静态无变化、行数波动与耗时异常。</p>
+              <p>
+                默认阈值：低波动 {thresholds?.lowChangeRatePct ?? 2}% / 高波动{' '}
+                {thresholds?.highChangeRatePct ?? 40}% / 耗时 {thresholds?.timeChangeRatePct ?? 40}% / 最少{' '}
+                {thresholds?.minDays ?? 2} 天。
+              </p>
+            </InfoHint>
             <Button variant="outline" size="sm" onClick={() => setAcksOpen(true)}>
               <BellOff className="size-3.5" />
               已忽略{summary?.ackedCount ? ` (${summary.ackedCount})` : ''}

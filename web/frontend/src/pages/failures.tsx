@@ -242,7 +242,6 @@ export function FailuresPage() {
     <div className="space-y-4">
       <PageHeader
         title="错误中心"
-        subtitle="跨采集源检索失败事实，按阶段、类别和错误指纹聚合定位问题。"
         actions={
           <div className="flex items-center gap-2">
             {isAdmin && (

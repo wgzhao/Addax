@@ -1,9 +1,10 @@
 import { useMemo } from 'react';
 import { AlertTriangle, Plus, Trash2 } from 'lucide-react';
+import { InfoHint } from '@/components/common/info-hint';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { NativeSelect } from '@/components/ui/native-select';
@@ -195,11 +196,15 @@ export function BatchConfigStep({
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
         <Card className="lg:col-span-7">
           <CardHeader className="border-b border-border py-3">
-            <CardTitle className="text-sm">表结构管理模式与目标表命名</CardTitle>
-            <CardDescription className="text-xs">
-              支持占位符 <code className="rounded bg-muted px-1">{'${table}'}</code>（源表名）与{' '}
-              <code className="rounded bg-muted px-1">{'${db}'}</code>（源库名）
-            </CardDescription>
+            <CardTitle className="flex items-center gap-1.5 text-sm">
+              表结构管理模式与目标表命名
+              <InfoHint>
+                <p>
+                  目标表名模板支持占位符 <code className="rounded bg-muted px-1">{'${table}'}</code>（源表名）与{' '}
+                  <code className="rounded bg-muted px-1">{'${db}'}</code>（源库名）。
+                </p>
+              </InfoHint>
+            </CardTitle>
           </CardHeader>
           <CardContent className="space-y-4 py-4">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -368,11 +373,11 @@ export function BatchConfigStep({
 
             <div className="space-y-2 border-t border-border pt-3">
               <div className="flex items-center justify-between">
-                <div>
+                <div className="flex items-center gap-1.5">
                   <Label>分区键绑定</Label>
-                  <p className="text-xs text-muted-foreground">
-                    最多 1 个日期型分区键，可叠加多个常量分区键
-                  </p>
+                  <InfoHint>
+                    <p>最多 1 个日期型分区键，可叠加多个常量分区键。</p>
+                  </InfoHint>
                 </div>
                 <Button type="button" variant="outline" size="sm" onClick={addPartition}>
                   <Plus className="mr-1 size-3.5" />
@@ -479,18 +484,15 @@ export function BatchConfigStep({
                     }
                     placeholder="如 logdate（写入 yyyyMMdd）"
                   />
-                  <p className="text-xs text-muted-foreground">
-                    留空则不注入；配置后 MANAGED 模式自动建 VARCHAR(8) 列，EXTERNAL 模式校验目标表存在字符型同名列。
-                  </p>
                 </div>
 
                 {targetKind === 'RDBMS' && config.schemaMode === 'MANAGED' && (
                   <div className="flex items-center justify-between rounded-md border border-border px-3 py-2.5">
-                    <div>
+                    <div className="flex items-center gap-1.5">
                       <Label>建表时保留源端主键</Label>
-                      <p className="text-xs text-muted-foreground">
-                        按源表主键自动生成 PRIMARY KEY 约束
-                      </p>
+                      <InfoHint>
+                        <p>按源表主键自动生成 PRIMARY KEY 约束。</p>
+                      </InfoHint>
                     </div>
                     <Switch
                       checked={config.rdbms.createPrimaryKey}

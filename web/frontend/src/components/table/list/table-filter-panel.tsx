@@ -159,7 +159,7 @@ export function TableFilterPanel({
       <DialogContent className="max-w-2xl">
         <DialogHeader>
           <DialogTitle>高级筛选</DialogTitle>
-          <DialogDescription>按目标端、采集源、采集行为及时间范围组合过滤（AND 逻辑，修改即时生效）。</DialogDescription>
+          <DialogDescription>多条件组合过滤（AND 逻辑，即时生效）。</DialogDescription>
         </DialogHeader>
         <DialogBody className="space-y-5">
           <section className="space-y-2.5">

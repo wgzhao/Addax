@@ -81,7 +81,7 @@ export function AccountsPage() {
   if (!isAdmin) {
     return (
       <div className="space-y-4">
-        <PageHeader title="账号与权限" subtitle="管理平台用户、角色与采集源 OPERATE 授权。" />
+        <PageHeader title="账号与权限" />
         <Alert variant="warning">仅管理员可访问账号与权限管理。</Alert>
       </div>
     );
@@ -179,7 +179,6 @@ export function AccountsPage() {
     <div className="space-y-4">
       <PageHeader
         title="账号与权限"
-        subtitle="管理平台账号、角色及采集源级 OPERATE 授权。"
         actions={
           <>
             <Button variant="outline" size="sm" onClick={() => void refetch()} disabled={isFetching}>

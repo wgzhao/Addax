@@ -478,7 +478,6 @@ export function BatchAddPage() {
     <div className="space-y-4 pb-20">
       <PageHeader
         title="批量新增采集表"
-        subtitle="通过 5 步向导完成路由确认、源表选择、目标策略配置、建表/契约预检与同步初始化。"
         actions={
           <Button variant="outline" size="sm" onClick={handleLeave}>
             <ArrowLeft />

@@ -127,7 +127,7 @@ export function AuditPage() {
   if (!isAdmin) {
     return (
       <div className="space-y-4">
-        <PageHeader title="审计日志" subtitle="检索平台变更与安全审计记录。" />
+        <PageHeader title="审计日志" />
         <Alert variant="warning">仅管理员可查看审计日志。</Alert>
       </div>
     );
@@ -137,7 +137,6 @@ export function AuditPage() {
     <div className="space-y-4">
       <PageHeader
         title="审计日志"
-        subtitle="检索登录、配置变更、授权与权限拒绝记录。"
         actions={
           <Button variant="outline" size="sm" onClick={() => void refetch()} disabled={isFetching}>
             <RefreshCw className={isFetching ? 'animate-spin' : ''} />

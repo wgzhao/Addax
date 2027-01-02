@@ -193,7 +193,6 @@ export function LogsPage() {
     <div className="space-y-4">
       <PageHeader
         title="实时日志"
-        subtitle="通过 SSE 流实时查看执行状态与 stdout/stderr 输出，支持取消与重跑。"
         actions={
           <>
             {isAdmin && (

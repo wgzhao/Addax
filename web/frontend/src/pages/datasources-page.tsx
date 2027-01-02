@@ -277,11 +277,6 @@ export function DataSourcesPage({ kind }: { kind: 'reader' | 'writer' }) {
     <div className="space-y-4">
       <PageHeader
         title={kind === 'writer' ? '目标端管理' : '采集源管理'}
-        subtitle={
-          kind === 'writer'
-            ? '配置数据写入端（HDFS/Hive 或 RDBMS/OLAP）。'
-            : '配置数据读取端连接与默认调度，支持连通性测试与表探测。'
-        }
         actions={
           <>
             <Button variant="outline" size="sm" onClick={() => { void refetch(); void refetchWorkers(); }} disabled={isFetching}>
