@@ -31,8 +31,13 @@ build:
 	@mkdir -p $(BIN_DIR)
 	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/addax$(BIN_EXT) ./cmd/addax
 
-## build-web: Build Vue frontend into web/static for embedding into addax-server
+## build-web: Build frontend into web/static for embedding into addax-server
 build-web:
+	@if [ ! -x "$(WEB_DIR)/node_modules/.bin/tsc" ] || [ ! -x "$(WEB_DIR)/node_modules/.bin/vite" ] || \
+		{ [ -f "$(WEB_DIR)/node_modules/.package-lock.json" ] && \
+		  [ -n "$$(find $(WEB_DIR)/package.json $(WEB_DIR)/package-lock.json -newer $(WEB_DIR)/node_modules/.package-lock.json 2>/dev/null)" ]; }; then \
+		cd $(WEB_DIR) && $(NPM) ci; \
+	fi
 	cd $(WEB_DIR) && $(NPM) run build
 
 ## build-server: Build frontend into web/static and compile addax-server with embedded UI
