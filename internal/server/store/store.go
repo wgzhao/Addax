@@ -39,8 +39,8 @@ const (
 )
 
 // Collection daily status codes (aligned with addax-admin TableStatus).
-// Lifecycle pause/retire remain authoritative in Paused/RetiredAt so manual
-// runs or fillbacks can never silently clear a paused ('X') state.
+// Lifecycle pause/retire are tracked separately in Paused/RetiredAt so manual
+// runs or fillbacks can never silently overwrite them.
 const (
 	CollectionStatusNotCollected = "N"
 	CollectionStatusWaiting      = "W"
@@ -48,7 +48,6 @@ const (
 	CollectionStatusCollected    = "Y"
 	CollectionStatusFailed       = "E"
 	CollectionStatusWaitSchema   = "U"
-	CollectionStatusPaused       = "X"
 
 	DefaultMaxRetries = 3
 

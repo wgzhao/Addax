@@ -130,9 +130,13 @@ func TestCollectionListAdvancedFiltersAndSort(t *testing.T) {
 			t.Fatalf("paged partition search want len=1 total=1 [c1], got len=%d total=%d %+v", len(out.Collections), out.Total, out.Collections)
 		}
 	}
-	// Multi-status mixing paused ('X') and failed ('E').
-	if got := listIDs("?statuses=E,X&sortField=id&sortOrder=asc"); len(got) != 2 || got[0] != "c2" || got[1] != "c3" {
-		t.Fatalf("statuses=E,X want [c2 c3], got %v", got)
+	// Multi-status filter operates purely on daily collection_status (independent of paused).
+	if got := listIDs("?statuses=E,N&sortField=id&sortOrder=asc"); len(got) != 2 || got[0] != "c2" || got[1] != "c3" {
+		t.Fatalf("statuses=E,N want [c2 c3], got %v", got)
+	}
+	// Legacy status 'X' is no longer matched as a collection_status.
+	if got := listIDs("?statuses=X"); len(got) != 0 {
+		t.Fatalf("statuses=X want [], got %v", got)
 	}
 	// Duration range excludes unrun (0s) and includes retired only in scope=all.
 	if got := listIDs("?durationFrom=60&durationTo=150"); len(got) != 1 || got[0] != "c1" {
@@ -207,27 +211,50 @@ func TestCollectionBatchActionsAndAuthAtomicity(t *testing.T) {
 		t.Fatalf("ca1 must not be partially mutated on 403: %+v", ca1)
 	}
 
-	// Authorized batch status update to 'X' sets paused=true without wiping collection_status.
+	// Legacy status 'X' is rejected by batch-status; pausing uses batch-pause.
 	rec = doJSONReq(t, srv, "POST", "/api/v1/collections/batch-status", token, map[string]any{
 		"collectionIds": []string{"ca1", "ca2"},
 		"status":        "X",
 		"retryCount":    2,
 	})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("batch-status X: %d %s", rec.Code, rec.Body.String())
-	}
-	ca2, _ := st.GetCollection(ctx, "ca2")
-	if !ca2.Paused || ca2.RetryCount != 2 {
-		t.Fatalf("expected ca2 paused=true retry=2, got %+v", ca2)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for legacy batch-status X, got %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Updating to 'N' clears paused.
+	// Batch pause sets paused=true without altering collection_status.
+	rec = doJSONReq(t, srv, "POST", "/api/v1/collections/batch-pause", token, map[string]any{
+		"collectionIds": []string{"ca1", "ca2"},
+		"paused":        true,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("batch-pause true: %d %s", rec.Code, rec.Body.String())
+	}
+	ca2, _ := st.GetCollection(ctx, "ca2")
+	if !ca2.Paused || ca2.CollectionStatus != "E" {
+		t.Fatalf("expected ca2 paused=true status preserved=E, got %+v", ca2)
+	}
+
+	// Updating collection_status to 'N' and retryCount preserves paused=true (orthogonal lifecycle).
 	rec = doJSONReq(t, srv, "POST", "/api/v1/collections/batch-status", token, map[string]any{
 		"collectionIds": []string{"ca1", "ca2"},
 		"status":        "N",
+		"retryCount":    2,
 	})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("batch-status N: %d %s", rec.Code, rec.Body.String())
+	}
+	ca2, _ = st.GetCollection(ctx, "ca2")
+	if !ca2.Paused || ca2.CollectionStatus != "N" || ca2.RetryCount != 2 {
+		t.Fatalf("expected ca2 paused preserved=true status=N retry=2, got %+v", ca2)
+	}
+
+	// Unpause explicitly via batch-pause.
+	rec = doJSONReq(t, srv, "POST", "/api/v1/collections/batch-pause", token, map[string]any{
+		"collectionIds": []string{"ca1", "ca2"},
+		"paused":        false,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("batch-pause false: %d %s", rec.Code, rec.Body.String())
 	}
 	ca2, _ = st.GetCollection(ctx, "ca2")
 	if ca2.Paused || ca2.CollectionStatus != "N" || ca2.RetryCount != 2 {

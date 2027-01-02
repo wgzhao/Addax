@@ -208,7 +208,6 @@ func (s *Server) summarizeDashboardCollections(
 			store.CollectionStatusCollected:    0,
 			store.CollectionStatusFailed:       0,
 			store.CollectionStatusWaitSchema:   0,
-			store.CollectionStatusPaused:       0,
 		},
 	}
 
@@ -244,7 +243,6 @@ func (s *Server) summarizeDashboardCollections(
 		summary.Active++
 		if c.Paused {
 			summary.Paused++
-			summary.ByStatus[store.CollectionStatusPaused]++
 			continue
 		}
 		if !c.SourceEnabled {

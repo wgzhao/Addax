@@ -92,8 +92,11 @@ func TestDashboardSummaryAPI(t *testing.T) {
 	if body.Collections.CompletionRate != 100.0 {
 		t.Fatalf("expected completionRate=100.0 (excluding paused & disabled source), got %v", body.Collections.CompletionRate)
 	}
-	if body.Collections.ByStatus["Y"] != 1 || body.Collections.ByStatus["X"] != 1 || body.Collections.ByStatus["E"] != 0 {
+	if body.Collections.ByStatus["Y"] != 1 || body.Collections.ByStatus["E"] != 0 {
 		t.Fatalf("unexpected byStatus: %+v", body.Collections.ByStatus)
+	}
+	if _, hasX := body.Collections.ByStatus["X"]; hasX {
+		t.Fatalf("byStatus must not contain legacy X key: %+v", body.Collections.ByStatus)
 	}
 	if len(body.SourceRatios) != 1 || body.SourceRatios[0].SourceID != "s1" || body.SourceRatios[0].CompletionRate != 100.0 {
 		t.Fatalf("expected only enabled source s1 at 100%% in sourceRatios, got %+v", body.SourceRatios)

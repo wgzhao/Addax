@@ -688,7 +688,7 @@ func collectionOrderBy(sortField, sortOrder string) string {
 	case "filter":
 		return fmt.Sprintf("c.filter %s, c.id DESC", dir)
 	case "status":
-		return fmt.Sprintf("CASE WHEN c.paused = 1 THEN 'X' ELSE c.collection_status END %s, c.id DESC", dir)
+		return fmt.Sprintf("c.collection_status %s, c.id DESC", dir)
 	case "duration":
 		return fmt.Sprintf("CASE WHEN %s IS NULL THEN 1 ELSE 0 END ASC, %s %s, c.id DESC", lastDurationExpr, lastDurationExpr, dir)
 	case "endTime":
@@ -764,7 +764,6 @@ func buildCollectionWhere(filter CollectionFilter) (string, []any) {
 
 	rawStatuses := uniqueNonEmpty(filter.Status, filter.Statuses)
 	if len(rawStatuses) > 0 {
-		includePaused := false
 		var normal []string
 		seenSt := make(map[string]bool)
 		for _, raw := range rawStatuses {
@@ -774,25 +773,20 @@ func buildCollectionWhere(filter CollectionFilter) (string, []any) {
 			}
 			seenSt[st] = true
 			switch st {
-			case CollectionStatusPaused:
-				includePaused = true
 			case CollectionStatusNotCollected, CollectionStatusWaiting, CollectionStatusRunning,
 				CollectionStatusCollected, CollectionStatusFailed, CollectionStatusWaitSchema:
 				normal = append(normal, st)
 			}
 		}
-		if includePaused && len(normal) > 0 {
-			conds = append(conds, "(c.paused = 1 OR (c.paused = 0 AND c.collection_status IN ("+makePlaceholders(len(normal))+")))")
+		if len(normal) > 0 {
+			conds = append(conds, "c.collection_status IN ("+makePlaceholders(len(normal))+")")
 			for _, st := range normal {
 				args = append(args, st)
 			}
-		} else if includePaused {
-			conds = append(conds, "c.paused = 1")
-		} else if len(normal) > 0 {
-			conds = append(conds, "c.paused = 0 AND c.collection_status IN ("+makePlaceholders(len(normal))+")")
-			for _, st := range normal {
-				args = append(args, st)
-			}
+		} else {
+			// Explicit status filter with no valid values must match nothing
+			// instead of silently widening to all collections.
+			conds = append(conds, "1 = 0")
 		}
 	}
 
@@ -1367,9 +1361,8 @@ func (s *sqlStore) ClearCollectionWaitSchema(ctx context.Context, id string, upd
 	return err
 }
 
-// BatchUpdateCollectionStatus atomically updates status/paused and/or retry
-// budget across active (non-retired) collections. Setting status to 'X' sets
-// paused=1 while preserving collection_status; any other status clears paused.
+// BatchUpdateCollectionStatus atomically updates daily collection_status and/or
+// retry budget across active (non-retired) collections without altering paused.
 func (s *sqlStore) BatchUpdateCollectionStatus(ctx context.Context, ids []string, status *string, retryCount *int, updatedAt int64) (int64, error) {
 	cleaned := uniqueNonEmpty("", ids)
 	if len(cleaned) == 0 || (status == nil && retryCount == nil) {
@@ -1379,12 +1372,8 @@ func (s *sqlStore) BatchUpdateCollectionStatus(ctx context.Context, ids []string
 	var args []any
 	if status != nil {
 		st := strings.ToUpper(strings.TrimSpace(*status))
-		if st == CollectionStatusPaused {
-			setClauses = append(setClauses, "paused = 1")
-		} else {
-			setClauses = append(setClauses, "paused = 0", "collection_status = ?")
-			args = append(args, st)
-		}
+		setClauses = append(setClauses, "collection_status = ?")
+		args = append(args, st)
 	}
 	if retryCount != nil {
 		setClauses = append(setClauses, "retry_count = ?")

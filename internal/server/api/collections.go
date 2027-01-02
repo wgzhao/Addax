@@ -1132,8 +1132,7 @@ func isValidCollectionStatus(st string) bool {
 		store.CollectionStatusRunning,
 		store.CollectionStatusCollected,
 		store.CollectionStatusFailed,
-		store.CollectionStatusWaitSchema,
-		store.CollectionStatusPaused:
+		store.CollectionStatusWaitSchema:
 		return true
 	default:
 		return false
