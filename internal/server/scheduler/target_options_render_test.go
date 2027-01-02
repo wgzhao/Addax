@@ -54,11 +54,38 @@ func TestRenderCollectionJob_RDBMSBusinessDateColumnInjection(t *testing.T) {
 	}
 	rCols := doc.Job.Content[0].Reader.Parameter.Column
 	wCols := doc.Job.Content[0].Writer.Parameter.Column
-	if len(rCols) != 3 || rCols[2] != "'20261230'" {
-		t.Fatalf("expected reader columns [id name '20261230'], got %v", rCols)
+	if len(rCols) != 3 || rCols[2] != "'20261230' as logdate" {
+		t.Fatalf("expected reader columns [id name '20261230' as logdate], got %v", rCols)
 	}
 	if len(wCols) != 3 || wCols[2] != "logdate" {
 		t.Fatalf("expected writer columns [id name logdate], got %v", wCols)
+	}
+
+	// Non-simple alias uses dialect quoting for MySQL readers.
+	colSpecial := *col
+	colSpecial.TargetOptions = json.RawMessage(`{"rdbms":{"businessDateColumn":"log date"}}`)
+	jobRawSpecial, _, err := RenderCollectionJobWithContext(&colSpecial, src, dst, mappings, nil, store.TriggerManual, rdc, genAt, nil)
+	if err != nil {
+		t.Fatalf("RenderCollectionJobWithContext special alias: %v", err)
+	}
+	if err := json.Unmarshal(jobRawSpecial, &doc); err != nil {
+		t.Fatalf("unmarshal special job: %v", err)
+	}
+	if got := doc.Job.Content[0].Reader.Parameter.Column[2]; got != "'20261230' as `log date`" {
+		t.Fatalf("expected dialect-quoted alias for MySQL, got %q", got)
+	}
+
+	// Non-RDBMS reader (MongoDB) keeps the bare quoted literal without SQL "as".
+	mongoSrc := &store.DataSource{ID: "src-mongo", Plugin: "mongodbreader", Config: json.RawMessage(`{"connection":[{"address":["127.0.0.1:27017"]}]}`)}
+	jobRawMongo, _, err := RenderCollectionJobWithContext(col, mongoSrc, dst, mappings, nil, store.TriggerManual, rdc, genAt, nil)
+	if err != nil {
+		t.Fatalf("RenderCollectionJobWithContext mongo: %v", err)
+	}
+	if err := json.Unmarshal(jobRawMongo, &doc); err != nil {
+		t.Fatalf("unmarshal mongo job: %v", err)
+	}
+	if got := doc.Job.Content[0].Reader.Parameter.Column[2]; got != "'20261230'" {
+		t.Fatalf("expected bare literal for MongoDB reader, got %q", got)
 	}
 
 	// Source already has logdate -> do not duplicate inject.

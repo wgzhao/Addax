@@ -458,7 +458,13 @@ func RenderCollectionJobWithOptions(
 				if bizDateCol != "" {
 					dstCols = append(dstCols, bizDateCol)
 					if srcCols, ok := readerParam["column"].([]string); ok {
-						readerParam["column"] = append(srcCols, fmt.Sprintf("'%s'", vars["biz_date_short"]))
+						expr := fmt.Sprintf("'%s'", vars["biz_date_short"])
+						if isRDBMSReader(src.Plugin) {
+							// RDBMS readers need an explicit SQL alias so the literal is
+							// not quoted as a column identifier (matching addax-admin RdbmsSourceAdapter).
+							expr = fmt.Sprintf("'%s' as %s", vars["biz_date_short"], formatSQLOutputAlias(src.Plugin, bizDateCol))
+						}
+						readerParam["column"] = append(srcCols, expr)
 					}
 				}
 				writerParam["column"] = dstCols
@@ -1005,6 +1011,14 @@ func isNonRDBMSPlugin(plugin string) bool {
 
 func isRDBMSReader(plugin string) bool {
 	return !isNonRDBMSPlugin(plugin)
+}
+
+func formatSQLOutputAlias(plugin, name string) string {
+	trimmed := strings.TrimSpace(name)
+	if isSimpleIdent(trimmed) {
+		return trimmed
+	}
+	return quoteIncrementalIdent(plugin, trimmed)
 }
 
 func isRDBMSWriter(plugin, targetFamily string) bool {
