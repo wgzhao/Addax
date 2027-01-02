@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CheckCircle2,
@@ -62,9 +63,30 @@ const EVENT_TYPES = [
   { value: 'SYSTEM', label: '系统告警' },
 ];
 
+const ALERT_TABS = new Set(['channels', 'rules', 'silences', 'events', 'deliveries']);
+
 export function AlertConfigPage() {
   const { isAdmin } = useAuth();
-  const [tab, setTab] = useState('channels');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const paramTab = searchParams.get('tab');
+  const [tab, setTab] = useState(() => (paramTab && ALERT_TABS.has(paramTab) ? paramTab : 'channels'));
+
+  useEffect(() => {
+    if (paramTab && ALERT_TABS.has(paramTab)) {
+      setTab(paramTab);
+    }
+  }, [paramTab]);
+
+  const handleTabChange = (nextTab: string) => {
+    setTab(nextTab);
+    const next = new URLSearchParams(searchParams);
+    if (nextTab === 'channels') {
+      next.delete('tab');
+    } else {
+      next.set('tab', nextTab);
+    }
+    setSearchParams(next, { replace: true });
+  };
 
   return (
     <div className="space-y-4">
@@ -77,7 +99,7 @@ export function AlertConfigPage() {
         <Alert variant="warning">当前账号为只读权限，仅管理员可修改告警配置或执行测试/重试。</Alert>
       )}
 
-      <Tabs value={tab} onValueChange={setTab}>
+      <Tabs value={tab} onValueChange={handleTabChange}>
         <TabsList>
           <TabsTrigger value="channels">通知通道</TabsTrigger>
           <TabsTrigger value="rules">路由规则</TabsTrigger>

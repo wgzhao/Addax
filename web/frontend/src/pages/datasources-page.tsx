@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useEffect, useMemo, useState } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { ColumnDef } from '@tanstack/react-table';
 import {
@@ -32,6 +32,7 @@ import type { DataSource } from '@/types';
 export function DataSourcesPage({ kind }: { kind: 'reader' | 'writer' }) {
   const { isAdmin, canOperateSource } = useAuth();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const queryClient = useQueryClient();
   const kindLabel = kind === 'writer' ? '目标端' : '采集源';
 
@@ -42,6 +43,15 @@ export function DataSourcesPage({ kind }: { kind: 'reader' | 'writer' }) {
   const [deleting, setDeleting] = useState<DataSource | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (searchParams.get('action') !== 'create' || !isAdmin) return;
+    setEditing(null);
+    setDialogOpen(true);
+    const next = new URLSearchParams(searchParams);
+    next.delete('action');
+    setSearchParams(next, { replace: true });
+  }, [isAdmin, searchParams, setSearchParams]);
 
   const { data: allSources = [], isFetching, refetch } = useQuery({
     queryKey: ['datasources'],

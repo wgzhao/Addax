@@ -1,14 +1,17 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
   Activity,
   AlertTriangle,
+  ArrowRight,
   Bell,
+  CheckCircle2,
   Clock,
   Database,
   Gauge,
   RefreshCw,
+  Search,
   Server,
   Table2,
   TrendingUp,
@@ -19,9 +22,20 @@ import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import {
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { formatBytes, formatNumber, formatTimestamp, formatUptime } from '@/lib/format';
 import { systemService } from '@/services';
+import type { DashboardSourceRatio } from '@/types';
 
 const ELIGIBLE_STATUS_ITEMS: { code: string; label: string; tone: string }[] = [
   { code: 'Y', label: '已采集', tone: 'bg-success' },
@@ -48,6 +62,29 @@ function formatPctText(count: number, total: number): string {
 }
 
 const RANGE_OPTIONS = [7, 14, 30] as const;
+const SOURCE_RATIO_PREVIEW = 9;
+
+type SourceRatioFilter = 'all' | 'unfinished' | 'failed';
+type SourceRatioSort = 'rate' | 'name';
+
+function getSourceRatioMeta(sr: DashboardSourceRatio) {
+  const gap = Math.max(0, sr.total - sr.done);
+  const rest = Math.max(0, sr.total - sr.done - sr.failed);
+  const pctValue = sr.total > 0 ? floorPct(sr.done, sr.total) : 0;
+  const pctText = formatPctText(sr.done, sr.total);
+  const valueTone =
+    gap === 0 ? 'text-success' : sr.failed > 0 ? 'text-destructive' : 'text-warning';
+  const gapText =
+    sr.failed > 0
+      ? `失败 ${sr.failed}`
+      : sr.running > 0
+        ? `进行中 ${sr.running}`
+        : gap > 0
+          ? `差 ${gap} 张`
+          : '全部完成';
+  const tooltip = `${sr.sourceName}：当期已完成 ${sr.done} / ${sr.total}，失败 ${sr.failed}，待采 ${sr.pending}，排队/进行中 ${sr.running}${sr.offDay ? `，另有休市 ${sr.offDay} 张` : ''}`;
+  return { gap, rest, pctValue, pctText, valueTone, gapText, tooltip };
+}
 
 function formatSec(sec?: number | null): string {
   if (sec == null || !Number.isFinite(sec) || sec <= 0) return '-';
@@ -63,6 +100,10 @@ function formatSec(sec?: number | null): string {
 export function HomePage() {
   const [tab, setTab] = useState('overview');
   const [days, setDays] = useState<number>(7);
+  const [ratioDialogOpen, setRatioDialogOpen] = useState(false);
+  const [ratioFilter, setRatioFilter] = useState<SourceRatioFilter>('all');
+  const [ratioSort, setRatioSort] = useState<SourceRatioSort>('rate');
+  const [ratioSearch, setRatioSearch] = useState('');
 
   const {
     data: summary,
@@ -144,9 +185,45 @@ export function HomePage() {
     }
     return { label: '健康', variant: 'success' as const, message: '当期应采表全部完成' };
   })();
-  const sourceRatios = summary?.sourceRatios || [];
-  const dueSourceRatios = sourceRatios.filter(sr => sr.dueToday !== false && sr.total > 0);
-  const offDaySourceRatios = sourceRatios.filter(sr => sr.total === 0 && (sr.offDay || 0) > 0);
+  const sourceRatios = useMemo(() => summary?.sourceRatios || [], [summary?.sourceRatios]);
+  const dueSourceRatios = useMemo(
+    () => sourceRatios.filter(sr => sr.dueToday !== false && sr.total > 0),
+    [sourceRatios]
+  );
+  const offDaySourceRatios = useMemo(
+    () => sourceRatios.filter(sr => sr.total === 0 && (sr.offDay || 0) > 0),
+    [sourceRatios]
+  );
+  const ratioFailedCount = useMemo(
+    () => dueSourceRatios.filter(sr => sr.failed > 0).length,
+    [dueSourceRatios]
+  );
+  const ratioUnfinishedCount = useMemo(
+    () => dueSourceRatios.filter(sr => sr.done < sr.total).length,
+    [dueSourceRatios]
+  );
+  const filteredDialogRatios = useMemo(() => {
+    const q = ratioSearch.trim().toLowerCase();
+    const filtered = dueSourceRatios.filter(sr => {
+      if (ratioFilter === 'failed' && sr.failed <= 0) return false;
+      if (ratioFilter === 'unfinished' && sr.done >= sr.total) return false;
+      if (q && !sr.sourceName.toLowerCase().includes(q)) return false;
+      return true;
+    });
+    if (ratioSort === 'name') {
+      return [...filtered].sort((a, b) => a.sourceName.localeCompare(b.sourceName, 'zh-CN'));
+    }
+    return filtered;
+  }, [dueSourceRatios, ratioFilter, ratioSearch, ratioSort]);
+  const hiddenDueRatioCount = Math.max(0, dueSourceRatios.length - SOURCE_RATIO_PREVIEW);
+  const allDueSourcesComplete =
+    dueSourceRatios.length > SOURCE_RATIO_PREVIEW && ratioUnfinishedCount === 0;
+  const openRatioDialog = (initialFilter: SourceRatioFilter = 'all') => {
+    setRatioFilter(initialFilter);
+    setRatioSearch('');
+    setRatioSort('rate');
+    setRatioDialogOpen(true);
+  };
 
   const pulse = analytics?.hourlyPulse24h || [];
   const maxPulse = Math.max(1, ...pulse.map(p => p.total));
@@ -508,7 +585,7 @@ export function HomePage() {
 
           {/* Per-source completion rate sorted ascending to surface risk first */}
           <Card>
-            <CardHeader className="flex-row items-center justify-between border-b border-border py-3">
+            <CardHeader className="flex-row items-center justify-between gap-3 border-b border-border py-3">
               <div>
                 <CardTitle className="flex items-center gap-1.5 text-sm">
                   <Database className="size-4 text-primary" />
@@ -518,32 +595,42 @@ export function HomePage() {
                   仅统计当前周期应采表（启用源 · 未停采 X · 未退役 · 日历命中）；未完成时向下取整
                 </div>
               </div>
-              <Link to="/table" className="text-xs text-primary hover:underline">前往采集表</Link>
+              <div className="flex shrink-0 items-center gap-2">
+                {dueSourceRatios.length > SOURCE_RATIO_PREVIEW && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => openRatioDialog('all')}
+                  >
+                    查看全部 {dueSourceRatios.length}
+                    <ArrowRight className="size-3.5" />
+                  </Button>
+                )}
+                <Link to="/table" className="text-xs text-primary hover:underline">前往采集表</Link>
+              </div>
             </CardHeader>
             <CardContent className="space-y-3 py-3">
               {dueSourceRatios.length === 0 ? (
                 <div className="py-6 text-center text-xs text-muted-foreground">当前周期暂无应采采集源数据。</div>
+              ) : allDueSourcesComplete ? (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-success/30 bg-success/5 px-4 py-3 text-xs">
+                  <div className="flex items-center gap-2 font-medium text-success">
+                    <CheckCircle2 className="size-4 shrink-0" />
+                    <span>全部 {dueSourceRatios.length} 个当期应采源已完成（100%）</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openRatioDialog('all')}
+                    className="cursor-pointer text-xs text-primary hover:underline"
+                  >
+                    查看明细
+                  </button>
+                </div>
               ) : (
                 <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
-                  {dueSourceRatios.slice(0, 9).map(sr => {
-                    const gap = Math.max(0, sr.total - sr.done);
-                    const rest = Math.max(0, sr.total - sr.done - sr.failed);
-                    const pctText = formatPctText(sr.done, sr.total);
-                    const valueTone =
-                      gap === 0
-                        ? 'text-success'
-                        : sr.failed > 0
-                          ? 'text-destructive'
-                          : 'text-warning';
-                    const gapText =
-                      sr.failed > 0
-                        ? `失败 ${sr.failed}`
-                        : sr.running > 0
-                          ? `进行中 ${sr.running}`
-                          : gap > 0
-                            ? `差 ${gap} 张`
-                            : '全部完成';
-                    const tooltip = `${sr.sourceName}：当期已完成 ${sr.done} / ${sr.total}，失败 ${sr.failed}，待采 ${sr.pending}，排队/进行中 ${sr.running}${sr.offDay ? `，另有休市 ${sr.offDay} 张` : ''}`;
+                  {dueSourceRatios.slice(0, SOURCE_RATIO_PREVIEW).map(sr => {
+                    const { gap, rest, pctValue, pctText, valueTone, gapText, tooltip } =
+                      getSourceRatioMeta(sr);
                     return (
                       <Link
                         key={sr.sourceId}
@@ -559,7 +646,14 @@ export function HomePage() {
                             {pctText}
                           </span>
                         </div>
-                        <div className="mt-2 flex h-2 gap-0.5 overflow-hidden rounded-full bg-muted">
+                        <div
+                          className="mt-2 flex h-2 gap-0.5 overflow-hidden rounded-full bg-muted"
+                          role="progressbar"
+                          aria-label={`${sr.sourceName} 完成率`}
+                          aria-valuenow={pctValue}
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                        >
                           {sr.done > 0 && (
                             <div className="bg-success" style={{ flexGrow: sr.done, flexBasis: 0 }} />
                           )}
@@ -584,9 +678,32 @@ export function HomePage() {
                   })}
                 </div>
               )}
-              {dueSourceRatios.length > 9 && (
-                <div className="text-right text-xs text-muted-foreground">
-                  已优先显示完成率最低的 9 个当期应采源（共 {dueSourceRatios.length} 个）
+              {hiddenDueRatioCount > 0 && !allDueSourcesComplete && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                  <span className="tabular-nums">
+                    已优先显示完成率最低的 {SOURCE_RATIO_PREVIEW} 个当期应采源（共 {dueSourceRatios.length} 个
+                    {ratioFailedCount > 0 && <> · <span className="text-destructive">{ratioFailedCount} 个有失败</span></>}
+                    {ratioUnfinishedCount > 0 && <> · {ratioUnfinishedCount} 个未完成</>}
+                    ），另有 {hiddenDueRatioCount} 个已折叠
+                  </span>
+                  <div className="flex items-center gap-3">
+                    {ratioUnfinishedCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => openRatioDialog('unfinished')}
+                        className="cursor-pointer text-primary hover:underline"
+                      >
+                        仅看未完成 ({ratioUnfinishedCount})
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => openRatioDialog('all')}
+                      className="cursor-pointer text-primary hover:underline"
+                    >
+                      展开全部
+                    </button>
+                  </div>
                 </div>
               )}
               {offDaySourceRatios.length > 0 && (
@@ -613,6 +730,137 @@ export function HomePage() {
               )}
             </CardContent>
           </Card>
+
+          <Dialog open={ratioDialogOpen} onOpenChange={setRatioDialogOpen}>
+            <DialogContent className="max-w-3xl">
+              <DialogHeader>
+                <DialogTitle>采集源完成率</DialogTitle>
+                <DialogDescription className="tabular-nums">
+                  共 {dueSourceRatios.length} 个当期应采源 · {ratioFailedCount} 个有失败 · {ratioUnfinishedCount} 个未完成；仅统计启用源、未停采、未退役且命中当期日历的表，未完成时向下取整
+                </DialogDescription>
+              </DialogHeader>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/20 px-5 py-2.5">
+                <div className="inline-flex rounded-md border border-border bg-muted p-0.5 text-xs">
+                  {([
+                    { key: 'all', label: `全部 (${dueSourceRatios.length})` },
+                    { key: 'unfinished', label: `未完成 (${ratioUnfinishedCount})` },
+                    { key: 'failed', label: `有失败 (${ratioFailedCount})` },
+                  ] as const).map(opt => (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      onClick={() => setRatioFilter(opt.key)}
+                      className={`cursor-pointer rounded-sm px-2.5 py-1 font-medium tabular-nums transition-colors ${
+                        ratioFilter === opt.key
+                          ? 'bg-card text-foreground shadow-2xs'
+                          : 'text-muted-foreground hover:text-foreground'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center gap-2">
+                  <div className="relative">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                    <Input
+                      value={ratioSearch}
+                      onChange={e => setRatioSearch(e.target.value)}
+                      placeholder="搜索源名…"
+                      aria-label="搜索采集源名称"
+                      className="h-8 w-44 pl-8 text-xs sm:w-52"
+                    />
+                  </div>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setRatioSort(prev => (prev === 'rate' ? 'name' : 'rate'))}
+                  >
+                    {ratioSort === 'rate' ? '完成率升序' : '按名称排序'}
+                  </Button>
+                </div>
+              </div>
+              <DialogBody className="divide-y divide-border p-0">
+                {filteredDialogRatios.length === 0 ? (
+                  <div className="py-10 text-center text-xs text-muted-foreground">
+                    {ratioSearch.trim()
+                      ? `未找到匹配「${ratioSearch.trim()}」的采集源`
+                      : ratioFilter === 'failed'
+                        ? '当前没有失败的采集源'
+                        : ratioFilter === 'unfinished'
+                          ? '当前没有未完成的采集源'
+                          : '暂无当期应采采集源数据'}
+                  </div>
+                ) : (
+                  filteredDialogRatios.map(sr => {
+                    const { gap, rest, pctValue, pctText, valueTone, gapText, tooltip } =
+                      getSourceRatioMeta(sr);
+                    return (
+                      <Link
+                        key={sr.sourceId}
+                        to={`/table?sourceId=${encodeURIComponent(sr.sourceId)}`}
+                        onClick={() => setRatioDialogOpen(false)}
+                        title={tooltip}
+                        className={`grid grid-cols-1 items-center gap-2 px-5 py-2.5 text-xs transition-colors hover:bg-accent/60 sm:grid-cols-[minmax(0,1fr)_140px_76px_76px_58px] sm:gap-3 ${
+                          sr.failed > 0 ? 'bg-destructive/5' : ''
+                        }`}
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span className="truncate font-medium text-foreground">{sr.sourceName}</span>
+                          {(sr.offDay || 0) > 0 && (
+                            <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">
+                              休市 {sr.offDay}
+                            </span>
+                          )}
+                        </div>
+                        <div
+                          className="flex h-2 gap-0.5 overflow-hidden rounded-full bg-muted"
+                          role="progressbar"
+                          aria-label={`${sr.sourceName} 完成率`}
+                          aria-valuenow={pctValue}
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                        >
+                          {sr.done > 0 && (
+                            <div className="bg-success" style={{ flexGrow: sr.done, flexBasis: 0 }} />
+                          )}
+                          {sr.failed > 0 && (
+                            <div className="min-w-[4px] bg-destructive" style={{ flexGrow: sr.failed, flexBasis: 0 }} />
+                          )}
+                          {rest > 0 && (
+                            <div className="min-w-[3px] bg-muted-foreground/30" style={{ flexGrow: rest, flexBasis: 0 }} />
+                          )}
+                        </div>
+                        <div className="flex items-center justify-between gap-2 tabular-nums sm:contents">
+                          <span className="font-mono text-[11px] text-muted-foreground sm:text-right">
+                            {sr.done} / {sr.total}
+                          </span>
+                          <span
+                            className={`text-[11px] sm:text-right ${
+                              sr.failed > 0 ? 'text-destructive' : gap > 0 ? 'text-warning' : 'text-success'
+                            }`}
+                          >
+                            {gapText}
+                          </span>
+                          <span className={`font-mono font-semibold sm:text-right ${valueTone}`}>
+                            {pctText}
+                          </span>
+                        </div>
+                      </Link>
+                    );
+                  })
+                )}
+              </DialogBody>
+              <DialogFooter className="justify-between">
+                <span className="text-[11px] text-muted-foreground tabular-nums">
+                  显示 {filteredDialogRatios.length} / {dueSourceRatios.length} 个当期应采源 · 点击行跳转至对应采集表
+                </span>
+                <Button variant="outline" size="sm" onClick={() => setRatioDialogOpen(false)}>
+                  关闭
+                </Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
 
           {/* Top failures & recent executions */}
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
