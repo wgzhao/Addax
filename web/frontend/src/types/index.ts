@@ -231,6 +231,21 @@ export interface CollectionListParams {
   pageSize?: number;
 }
 
+export interface CollectionOption {
+  id: string;
+  name: string;
+  sourceId: string;
+  sourceName?: string;
+  sourceSchema?: string;
+  sourceTable: string;
+  retiredAt?: number;
+}
+
+export interface CollectionOptionsResponse {
+  options: CollectionOption[];
+  hasMore: boolean;
+}
+
 export interface CollectionPageResponse {
   collections: Collection[];
   page: number;

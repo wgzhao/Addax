@@ -1,13 +1,17 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronsUpDown, Loader2, Search, X } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
 import { collectionService } from '@/services';
-import type { Collection } from '@/types';
+import type { CollectionOption } from '@/types';
+
+const PRELOAD_LIMIT = 500;
+const REMOTE_SEARCH_LIMIT = 50;
+const REMOTE_DEBOUNCE_MS = 120;
 
 interface CollectionPickerProps {
   value: string;
-  onChange: (collectionId: string, collection?: Collection | null) => void;
+  onChange: (collectionId: string, collection?: CollectionOption | null) => void;
   placeholder?: string;
   allLabel?: string;
   allowClear?: boolean;
@@ -15,6 +19,18 @@ interface CollectionPickerProps {
   sourceId?: string;
   disabled?: boolean;
   className?: string;
+}
+
+function matchesOption(opt: CollectionOption, keyword: string): boolean {
+  if (!keyword) return true;
+  const kw = keyword.toLowerCase();
+  const qualified = opt.sourceSchema ? `${opt.sourceSchema}.${opt.sourceTable}` : opt.sourceTable;
+  return (
+    opt.id.toLowerCase().includes(kw) ||
+    opt.name.toLowerCase().includes(kw) ||
+    qualified.toLowerCase().includes(kw) ||
+    (opt.sourceName || '').toLowerCase().includes(kw)
+  );
 }
 
 export function CollectionPicker({
@@ -30,12 +46,15 @@ export function CollectionPicker({
 }: CollectionPickerProps) {
   const [open, setOpen] = useState(false);
   const [keyword, setKeyword] = useState('');
-  const [items, setItems] = useState<Collection[]>([]);
-  const [total, setTotal] = useState(0);
+  const [preloaded, setPreloaded] = useState<CollectionOption[] | null>(null);
+  const [remoteItems, setRemoteItems] = useState<CollectionOption[]>([]);
+  const [remoteHasMore, setRemoteHasMore] = useState(false);
+  const [mode, setMode] = useState<'loading' | 'local' | 'remote'>('loading');
   const [loading, setLoading] = useState(false);
-  const [selected, setSelected] = useState<Collection | null>(null);
+  const [selected, setSelected] = useState<CollectionOption | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const skipInitialRemoteRef = useRef(false);
 
   // Close popover when clicking outside.
   useEffect(() => {
@@ -63,7 +82,9 @@ export function CollectionPicker({
       return;
     }
     if (selected?.id === value) return;
-    const cached = items.find(c => c.id === value);
+    const cached =
+      preloaded?.find(c => c.id === value) ||
+      remoteItems.find(c => c.id === value);
     if (cached) {
       setSelected(cached);
       return;
@@ -72,7 +93,17 @@ export function CollectionPicker({
     collectionService
       .get(value)
       .then(col => {
-        if (!cancelled) setSelected(col);
+        if (!cancelled) {
+          setSelected({
+            id: col.id,
+            name: col.name,
+            sourceId: col.sourceId,
+            sourceName: col.sourceName,
+            sourceSchema: col.sourceSchema,
+            sourceTable: col.sourceTable,
+            retiredAt: col.retiredAt,
+          });
+        }
       })
       .catch(() => {
         if (!cancelled) setSelected(null);
@@ -83,41 +114,95 @@ export function CollectionPicker({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value]);
 
-  // Debounced server-side search whenever open.
+  // Load lightweight options once per open/(scope, sourceId). Small datasets
+  // (<= PRELOAD_LIMIT) switch to instant client-side filtering with zero latency;
+  // larger datasets fall back to lightweight remote search without COUNT(*).
   useEffect(() => {
     if (!open) return;
-    let cancelled = false;
+    const controller = new AbortController();
+    setMode('loading');
     setLoading(true);
-    const timer = window.setTimeout(() => {
-      void collectionService
-        .listPage({
+    setPreloaded(null);
+    setRemoteItems([]);
+    setRemoteHasMore(false);
+
+    collectionService
+      .listOptions(
+        {
           scope,
           sourceId: sourceId || undefined,
-          q: keyword.trim() || undefined,
-          page: 0,
-          pageSize: 20,
-          sortField: 'sourceTable',
-          sortOrder: 'asc',
-        })
+          limit: PRELOAD_LIMIT,
+        },
+        { signal: controller.signal }
+      )
+      .then(res => {
+        if (controller.signal.aborted) return;
+        if (!res.hasMore) {
+          setPreloaded(res.options);
+          setMode('local');
+        } else {
+          setRemoteItems(res.options.slice(0, REMOTE_SEARCH_LIMIT));
+          setRemoteHasMore(true);
+          skipInitialRemoteRef.current = true;
+          setMode('remote');
+        }
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        setPreloaded([]);
+        setRemoteItems([]);
+        setMode('local');
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [open, scope, sourceId]);
+
+  // Lightweight remote search only when dataset exceeds PRELOAD_LIMIT.
+  useEffect(() => {
+    if (!open || mode !== 'remote') return;
+    const trimmed = keyword.trim();
+    if (skipInitialRemoteRef.current) {
+      skipInitialRemoteRef.current = false;
+      if (!trimmed) return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      setLoading(true);
+      void collectionService
+        .listOptions(
+          {
+            scope,
+            sourceId: sourceId || undefined,
+            q: trimmed || undefined,
+            limit: REMOTE_SEARCH_LIMIT,
+          },
+          { signal: controller.signal }
+        )
         .then(res => {
-          if (cancelled) return;
-          setItems(res.collections);
-          setTotal(res.total);
+          if (controller.signal.aborted) return;
+          setRemoteItems(res.options);
+          setRemoteHasMore(res.hasMore);
         })
         .catch(() => {
-          if (cancelled) return;
-          setItems([]);
-          setTotal(0);
+          if (controller.signal.aborted) return;
+          setRemoteItems([]);
+          setRemoteHasMore(false);
         })
         .finally(() => {
-          if (!cancelled) setLoading(false);
+          if (!controller.signal.aborted) setLoading(false);
         });
-    }, 180);
+    }, REMOTE_DEBOUNCE_MS);
+
     return () => {
-      cancelled = true;
       window.clearTimeout(timer);
+      controller.abort();
     };
-  }, [open, keyword, scope, sourceId]);
+  }, [open, mode, keyword, scope, sourceId]);
 
   useEffect(() => {
     if (open) {
@@ -126,6 +211,15 @@ export function CollectionPicker({
     }
     setKeyword('');
   }, [open]);
+
+  const visibleItems = useMemo(() => {
+    if (mode === 'local') {
+      const trimmed = keyword.trim();
+      const base = preloaded || [];
+      return trimmed ? base.filter(opt => matchesOption(opt, trimmed)) : base;
+    }
+    return remoteItems;
+  }, [mode, preloaded, remoteItems, keyword]);
 
   const displayLabel = value
     ? selected
@@ -197,12 +291,12 @@ export function CollectionPicker({
                 {!value && <Check className="size-3.5 text-primary" />}
               </button>
             )}
-            {items.length === 0 ? (
+            {visibleItems.length === 0 ? (
               <div className="px-2 py-6 text-center text-xs text-muted-foreground">
                 {loading ? '正在搜索…' : '未找到匹配的采集表'}
               </div>
             ) : (
-              items.map(col => {
+              visibleItems.map(col => {
                 const active = col.id === value;
                 return (
                   <button
@@ -235,9 +329,9 @@ export function CollectionPicker({
               })
             )}
           </div>
-          {total > items.length && (
+          {mode === 'remote' && remoteHasMore && (
             <div className="border-t border-border px-2.5 py-1.5 text-[11px] text-muted-foreground">
-              仅显示前 {items.length} / {total} 项，请输入关键字缩小范围
+              仅显示前 {visibleItems.length} 项，请输入关键字缩小范围
             </div>
           )}
         </div>

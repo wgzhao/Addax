@@ -418,6 +418,43 @@ func (s *Server) handleListCollections(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+const (
+	defaultCollectionOptionLimit = 200
+	maxCollectionOptionLimit     = 1000
+)
+
+func (s *Server) handleListCollectionOptions(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit := defaultCollectionOptionLimit
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid limit %q (expected positive integer)", raw))
+			return
+		}
+		if v > maxCollectionOptionLimit {
+			v = maxCollectionOptionLimit
+		}
+		limit = v
+	}
+
+	filter := store.CollectionFilter{
+		Scope:    strings.TrimSpace(q.Get("scope")),
+		SourceID: strings.TrimSpace(q.Get("sourceId")),
+		Query:    strings.TrimSpace(q.Get("q")),
+	}
+	options, hasMore, err := s.store.ListCollectionOptions(r.Context(), filter, limit)
+	if err != nil {
+		s.logf("ERROR: collections.options failed (scope=%s): %v", filter.Scope, err)
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"options": options,
+		"hasMore": hasMore,
+	})
+}
+
 func (s *Server) handleGetCollection(w http.ResponseWriter, r *http.Request) {
 	col, err := s.store.GetCollection(r.Context(), r.PathValue("id"))
 	if errors.Is(err, store.ErrNotFound) {

@@ -17,6 +17,7 @@ import {
   roleLabel,
   shortDigest,
   statusLabel,
+  triggerTypeLabel,
 } from '@/lib/format';
 
 describe('format helpers', () => {
@@ -73,6 +74,12 @@ describe('status, label and JSON helpers', () => {
     expect(calendarLabel('TRADE_DAY')).toBe('交易日');
     expect(calendarLabel('WORK_DAY')).toBe('工作日');
     expect(calendarLabel('')).toBe('自然日');
+    expect(triggerTypeLabel('schedule')).toBe('定时');
+    expect(triggerTypeLabel('MANUAL')).toBe('手动');
+    expect(triggerTypeLabel('fillback')).toBe('补数');
+    expect(triggerTypeLabel('rerun')).toBe('重跑');
+    expect(triggerTypeLabel('custom')).toBe('custom');
+    expect(triggerTypeLabel('')).toBe('-');
   });
 
   it('round-trips worker labels and ignores malformed entries', () => {

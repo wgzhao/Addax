@@ -549,3 +549,81 @@ func TestCollectionKeywordSearchEmptySchema(t *testing.T) {
 		t.Fatalf("want both collections matching table name, got %v", got)
 	}
 }
+
+func TestListCollectionOptions(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.OpenSQLite(filepath.Join(tmp, "options.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	sched := scheduler.New(st, "", nil)
+	defer sched.Close()
+	srv := NewServer(st, sched, Options{Version: "test"})
+
+	_ = st.CreateDataSource(ctx, &store.DataSource{ID: "src-1", Name: "mysql-alpha", Plugin: "mysqlreader", Kind: "reader", Config: json.RawMessage(`{}`), Enabled: true, CreatedAt: 1, UpdatedAt: 1})
+	_ = st.CreateDataSource(ctx, &store.DataSource{ID: "src-2", Name: "pg-beta", Plugin: "postgresreader", Kind: "reader", Config: json.RawMessage(`{}`), Enabled: true, CreatedAt: 1, UpdatedAt: 1})
+
+	seed := func(id, srcID, schema, tbl string, retiredAt int64) {
+		if err := st.CreateCollection(ctx, &store.Collection{
+			ID: id, Name: tbl, SourceID: srcID, SourceSchema: schema, SourceTable: tbl,
+			TargetID: "dst-1", TargetSchema: "ods", TargetTable: tbl,
+			WriteMode: "overwrite", SchemaMode: "MANAGED", RetiredAt: retiredAt,
+			CollectionStatus: "Y", RetryCount: 3, MaxRetries: 3, CreatedAt: 1, UpdatedAt: 1,
+		}); err != nil {
+			t.Fatalf("seed %s: %v", id, err)
+		}
+	}
+	seed("c1", "src-1", "sales", "orders_100%", 0)
+	seed("c2", "src-1", "sales", "orders_ext", 0)
+	seed("c3", "src-2", "core", "users", 0)
+	seed("c4", "src-1", "sales", "orders_old", 123456)
+
+	getOpts := func(qs string) ([]store.CollectionOption, bool) {
+		t.Helper()
+		rec := doJSON(t, srv, "GET", "/api/v1/collections/options"+qs, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/collections/options%s -> %d %s", qs, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Options []store.CollectionOption `json:"options"`
+			HasMore bool                     `json:"hasMore"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		return out.Options, out.HasMore
+	}
+
+	if rec := doJSON(t, srv, "GET", "/api/v1/collections/options?limit=0", nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid limit, got %d", rec.Code)
+	}
+
+	all, hasMore := getOpts("?scope=all&limit=2")
+	if len(all) != 2 || !hasMore {
+		t.Fatalf("expected 2 items with hasMore=true, got len=%d hasMore=%v", len(all), hasMore)
+	}
+
+	active, hasMore := getOpts("?scope=active&sourceId=src-1")
+	if len(active) != 2 || hasMore {
+		t.Fatalf("expected 2 active items for src-1 with hasMore=false, got len=%d hasMore=%v", len(active), hasMore)
+	}
+
+	// Literal '%' must be escaped so it matches only orders_100%.
+	escaped, _ := getOpts("?scope=active&q=100%25")
+	if len(escaped) != 1 || escaped[0].ID != "c1" {
+		t.Fatalf("expected [c1] for escaped LIKE query, got %+v", escaped)
+	}
+
+	// Match by source name and qualified schema.table.
+	bySrc, _ := getOpts("?scope=active&q=pg-beta")
+	if len(bySrc) != 1 || bySrc[0].ID != "c3" {
+		t.Fatalf("expected [c3] for source name match, got %+v", bySrc)
+	}
+	byQual, _ := getOpts("?scope=all&q=sales.orders_old")
+	if len(byQual) != 1 || byQual[0].ID != "c4" || byQual[0].RetiredAt != 123456 {
+		t.Fatalf("expected [c4] for qualified retired match, got %+v", byQual)
+	}
+}

@@ -156,6 +156,18 @@ func (c *Collection) EffectiveTimeoutSec() int {
 	return DefaultCollectionTimeoutSec
 }
 
+// CollectionOption is a lightweight projection used by searchable pickers
+// without joining executions, partition bindings, or large JSON override blobs.
+type CollectionOption struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	SourceID     string `json:"sourceId"`
+	SourceName   string `json:"sourceName,omitempty"`
+	SourceSchema string `json:"sourceSchema,omitempty"`
+	SourceTable  string `json:"sourceTable"`
+	RetiredAt    int64  `json:"retiredAt,omitempty"`
+}
+
 // CollectionFilter narrows ListCollections queries.
 type CollectionFilter struct {
 	Scope         string // active (default) | paused | retired | all
@@ -403,6 +415,7 @@ type Store interface {
 	// Collections (Route Lifecycle)
 	ListCollections(ctx context.Context, filter CollectionFilter) ([]Collection, error)
 	ListCollectionsPage(ctx context.Context, filter CollectionFilter, page, pageSize int) ([]Collection, int64, error)
+	ListCollectionOptions(ctx context.Context, filter CollectionFilter, limit int) ([]CollectionOption, bool, error)
 	GetCollection(ctx context.Context, id string) (*Collection, error)
 	GetCollectionSourceIDs(ctx context.Context, ids []string) (map[string]string, error)
 	GetCollectionByRoute(ctx context.Context, sourceID, sourceSchema, sourceTable, targetID, targetSchema string) (*Collection, error)

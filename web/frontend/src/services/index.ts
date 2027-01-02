@@ -23,6 +23,7 @@ import type {
   CollectableTableView,
   Collection,
   CollectionListParams,
+  CollectionOptionsResponse,
   CollectionPageResponse,
   CollectionPayload,
   CollectionPlanCommitResponse,
@@ -172,6 +173,30 @@ export const collectionService = {
       pageSize,
       total,
       totalPages: res.totalPages ?? (pageSize > 0 ? Math.ceil(total / pageSize) : 0),
+    };
+  },
+  listOptions: async (
+    params: {
+      scope?: 'active' | 'all' | 'retired';
+      sourceId?: string;
+      q?: string;
+      limit?: number;
+    } = {},
+    opts?: { signal?: AbortSignal }
+  ): Promise<CollectionOptionsResponse> => {
+    const res = await api.get<Partial<CollectionOptionsResponse>>(
+      '/collections/options',
+      {
+        scope: params.scope,
+        sourceId: params.sourceId || undefined,
+        q: params.q || undefined,
+        limit: params.limit,
+      },
+      opts
+    );
+    return {
+      options: res.options || [],
+      hasMore: Boolean(res.hasMore),
     };
   },
   get: (id: string) => api.get<Collection>(`/collections/${encodeURIComponent(id)}`),
